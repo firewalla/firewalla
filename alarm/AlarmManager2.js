@@ -1681,7 +1681,8 @@ module.exports = class {
 
   async archiveAlarmByExceptionAsync(exceptionID) {
     const exception = await exceptionManager.getException(exceptionID);
-    const alarms = await this.findSimilarAlarmsByException(exception);
+    // only archives, which an event never is, so a result there would only keep it from a later block or mute
+    const alarms = await this.findSimilarAlarmsByException(exception, undefined, false);
     for (const alarm of alarms) {
       // not a block or an allow, so resultRefOf leaves it alone
       await this.resolveAlarm(alarm, { result: 'archiveByException', ref: 'result_exception', refId: exception.eid });
@@ -1883,8 +1884,9 @@ module.exports = class {
 
   // the alarms a rule is compared against: the latest active alarms and events. Resolving one archives
   // a regular alarm, archiveAlarm leaves an event in place
-  async loadSimilarCandidates() {
+  async loadSimilarCandidates(withEvents = true) {
     const active = await this.loadActiveAlarmsAsync(200);
+    if (!withEvents) return active;
     const events = await this.loadActiveAlarmsAsync({ count: 200, type: 'event' });
     return active.concat(events);
   }
@@ -1951,8 +1953,8 @@ module.exports = class {
     return { policy, alreadyExists }
   }
 
-  async findSimilarAlarmsByException(exception, curAlarmID) {
-    let alarms = await this.loadSimilarCandidates();
+  async findSimilarAlarmsByException(exception, curAlarmID, withEvents = true) {
+    let alarms = await this.loadSimilarCandidates(withEvents);
     return alarms.filter((alarm) => {
       if (alarm.aid === curAlarmID) {
         return false // ignore current alarm id, since it's already blocked
