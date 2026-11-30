@@ -138,6 +138,23 @@ class Alarm {
     return null;
   }
 
+  shouldGenerateEvent() {
+    return false;
+  }
+
+  shouldGenerateAlarm() {
+    return true;
+  }
+
+  shouldNotify() {
+    return this.shouldGenerateAlarm();
+  }
+
+  // stored and listed as an event instead of an alarm
+  isEventOnly() {
+    return this.shouldGenerateEvent() && !this.shouldGenerateAlarm();
+  }
+
   getIdentitySuffix() {
     if (this["p.device.guid"]) {
       const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
@@ -678,6 +695,23 @@ class AcaAlarm extends Alarm {
     return 3600;
   }
 
+  // a new country has its own sentence with the country's name, other findings show dap or zssids' message
+  getI18NCategory() {
+    if (this["p.aca.type"] !== "new_country") {
+      return super.getI18NCategory();
+    }
+
+    let evidence = this["p.aca.evidence"];
+    if (_.isString(evidence)) {
+      evidence = JSON.parse(evidence);
+    }
+    this["p.aca.countryLocalized"] = getCountryName(evidence.country) || evidence.country;
+    if (evidence.blocked) {
+      return `${this.type}_NEW_COUNTRY_BLOCKED`;
+    }
+    return `${this.type}_NEW_COUNTRY`;
+  }
+
   localizedNotificationContentArray() {
     return [this.getDeviceNameInNotification(), this["p.aca.message"]];
   }
@@ -947,8 +981,16 @@ class BroNoticeAlarm extends Alarm {
     return fc.getTimingConfig("alarm.sshPwdGuess.cooldown") || 60 * 60
   }
 
+  shouldGenerateEvent() {
+    return this['p.noticeType'] == 'SSL::Invalid_Server_Cert';
+  }
+
+  shouldGenerateAlarm() {
+    return !this.shouldGenerateEvent();
+  }
+
   toActionEvent() {
-    if (this['p.noticeType'] != 'SSL::Invalid_Server_Cert')
+    if (!this.shouldGenerateEvent())
       return null;
     const labels = {
       aid: this.aid,
