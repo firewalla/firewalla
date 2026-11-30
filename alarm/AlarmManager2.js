@@ -815,7 +815,7 @@ module.exports = class {
   }
 
   // eventOnly: whether the alarm gets the event TTL, decided from the alarm itself by default
-  async saveAlarm(alarm, eventOnly) {
+  async saveAlarm(alarm, eventOnly, expireBaseTs) {
     if (!(alarm instanceof Alarm.Alarm)) alarm = this.jsonToAlarm(alarm)
     if (!alarm) return
     if (eventOnly === undefined) eventOnly = alarm.isEventOnly()
@@ -846,8 +846,8 @@ module.exports = class {
 
     await rclient.hmsetAsync(alarmKey, basic)
 
-    let expiring = (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;  // a month, 14 days for an event
-    await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
+    const expireAt = parseInt(expireBaseTs || (+new Date) / 1000) + this.getAlarmExpires(eventOnly);
+    await rclient.expireatAsync(alarmKey, expireAt);
 
     // add extended info, extended info are optional
     (async () => {
@@ -855,7 +855,7 @@ module.exports = class {
       // if there is any extended info
       if (Object.keys(extended).length !== 0 && extended.constructor === Object) {
         await rclient.hmsetAsync(extendedAlarmKey, extended);
-        await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
+        await rclient.expireatAsync(extendedAlarmKey, expireAt);
       }
 
     })().catch((err) => {
@@ -1061,10 +1061,17 @@ module.exports = class {
     }
 
     try {
+      const eventOnly = this.jsonToAlarm(orig_alarm).isEventOnly();
+      const nowTs = Date.now() / 1000;
+      const createdTs = Math.min(parseFloat(orig_alarm.alarmTimestamp) || nowTs, nowTs);
+      if (createdTs + this.getAlarmExpires(eventOnly) <= nowTs) {
+        log.warn('alarm already past its retention, skip applying changes', alarm.aid);
+        return;
+      }
       alarm['applyTimestamp'] = Date.now()/1000;
       alarm['type'] = orig_alarm.type;
       // a partial update, so the stored alarm decides the TTL
-      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly());
+      await this.saveAlarm(alarm, eventOnly, createdTs);
     } catch (err) {
       log.warn('fail to save alarm changes', alarm, err.message);
     }
@@ -1744,6 +1751,10 @@ module.exports = class {
 
   getEventExpires() {
     return fConfig.sensors.OldDataCleanSensor.alarm.eventExpires || 24 * 60 * 60 * EVENT_WINDOW_DAYS;
+  }
+
+  getAlarmExpires(eventOnly) {
+    return (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;
   }
 
   // the calendar days an event is kept, same as its TTL
