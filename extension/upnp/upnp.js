@@ -44,6 +44,7 @@ const ipUtil = require('../../util/IPUtil.js');
 const mode = require('../../net2/Mode.js');
 
 const sem = require('../../sensor/SensorEventManager.js').getInstance();
+const scheduler = require('../../util/scheduler.js');
 
 let registeredUpnpMappings = [];
 const upnpCheckInterval = 15 * 60 * 1000 // 15 mins
@@ -62,6 +63,7 @@ module.exports = class {
       this.refreshTimers = {};
       // bumped on every client rebuild, which drops the registered mappings
       this.generation = 0;
+      this.clientGate = new scheduler.ChangeGate("upnp", () => this.clientInputs(), () => sysManager.isInputGateOn());
 
       if (f.isMain()) {
         this.scheduleReload();
@@ -98,6 +100,7 @@ module.exports = class {
 
         sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
           log.info("Schedule reload upnp clients since network info is reloaded");
+          this.clientGate.touch();
           this.scheduleReload();
         })
       }
@@ -105,10 +108,18 @@ module.exports = class {
     return instance;
   }
 
+  async clientInputs() {
+    return {
+      routerMode: await mode.isRouterModeOn(),
+      defaultWan: { ip: sysManager.myDefaultWanIp(), gateway: sysManager.myDefaultGateway() },
+      monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'ip_address', 'gateway'])
+    };
+  }
+
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
-    this.reloadTask = setTimeout(async () => {
+    this.reloadTask = setTimeout(() => this.clientGate.run(async () => {
       if (this.wanNatPmpClient)
         this.wanNatPmpClient.close();
       this.wanNatPmpClient = null;
@@ -167,7 +178,9 @@ module.exports = class {
         });
       }
       
-    }, 5000);
+    }).catch((err) => {
+      log.error("Failed to reload UPnP clients", err.message);
+    }), 5000);
   }
 
   addPortMapping(protocol, localPort, externalPort, description, callback) {
