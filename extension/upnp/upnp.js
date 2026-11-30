@@ -245,8 +245,14 @@ module.exports = class {
    
     client.portMapping({ type: protocol, private: localPort, public: externalPort, ttl: natpmpTimeout }, (err, info) => {
       if (err == null) {
-        this.refreshTimers[localPort + ":" + externalPort] = setTimeout(() => {
-          this.addPortMappingNATPMP(protocol, localPort, externalPort, description, () => {
+        const key = localPort + ":" + externalPort;
+        if (this.refreshTimers[key])
+          clearTimeout(this.refreshTimers[key]);
+        this.refreshTimers[key] = setTimeout(() => {
+          // the client may have been rebuilt or dropped since
+          if (!this.wanNatPmpClient)
+            return;
+          this.addPortMappingNATPMP(this.wanNatPmpClient, protocol, localPort, externalPort, description, () => {
           });
         }, natpmpTimeout / 2 * 1000);
       }
@@ -272,6 +278,13 @@ module.exports = class {
   removePortMapping(protocol, localPort, externalPort, callback) {
     protocol = protocol.toLowerCase()
     callback = callback || function () { };
+
+    // the service no longer wants this mapping, so its renewal must not outlive it, whether or not a client is up
+    const key = localPort + ":" + externalPort;
+    if (this.refreshTimers[key]) {
+      clearTimeout(this.refreshTimers[key]);
+      delete this.refreshTimers[key];
+    }
 
     try {
       if (this.wanUpnpClient) {
