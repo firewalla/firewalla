@@ -57,6 +57,8 @@ const crypto = require('crypto');
 const moment = require('moment');
 
 const { isValidCommonName } = require('../util/util.js');
+const Dnsmasq = require('../extension/dnsmasq/dnsmasq.js');
+const dnsmasq = new Dnsmasq();
 
 const INSTANCE_NAME = "server";
 const VPN_INTF = "tun_fwvpn";
@@ -582,6 +584,9 @@ class VpnManager {
   }
 
   async _openvpnUnit(op) {
+    // before the unit command, not after: the command takes tun_fwvpn down, and firerouter only
+    // drops its conf ~4s later, so a firerouter_dns start in between binds to a gone interface
+    await dnsmasq.removeFireRouterInterfaceConf(VPN_INTF);
     await execAsync(util.format("sudo systemctl %s openvpn@%s", op, this.instanceName));
   }
 
