@@ -46,8 +46,6 @@ module.exports = {
   TRUST_IP_SET: "trust:ip",
   TRUST_DOMAIN_SET: "trust:domain",
 
-  PORT_DNS_TEST_SRC: 8855,
-
   REDIS_KEY_EID_REVOKE_SET: "sys:ept:members:revoked",
   REDIS_KEY_EPT_MEMBER_EMAILS: "sys:ept:memberEmails",
   REDIS_KEY_EPT_PAIRED_PENDING: "sys:ept:pairedPending",

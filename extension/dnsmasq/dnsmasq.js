@@ -50,6 +50,7 @@ const systemLevelMac = "FF:FF:FF:FF:FF:FF";
 
 const UPSTREAM_SERVER_FILE = FILTER_DIR + "/upstream_server.conf";
 const { isHashDomain } = require('../../util/util.js');
+const dnsHealth = require('../../util/DNSUpstreamHealthCheck.js');
 
 const FILTER_FILE = {
   adblock: FILTER_DIR + "/adblock_filter.conf",
@@ -2394,36 +2395,13 @@ module.exports = class DNSMASQ {
         return { uuid: intf.uuid || '', resolved: false };
       const intfIP = intf.ip_address;
       const uuid = intf.uuid;
-      let resolved = false;
-      for (const domain of VERIFICATION_DOMAINS) {
-        // if there are 3 verification domains and each takes at most 6 seconds to fail the test, it will take 18 seconds to fail the test on one network interface
-        const digArgs = ['-4', 'A', '+short', '+time=3', '+tries=2', '-p', String(MASQ_PORT), '-b', `${intfIP}#${Constants.PORT_DNS_TEST_SRC}`, `@${intfIP}`, domain];
-        log.debug(`Verifying DNS resolution to ${domain} on ${intfIP} ...`);
-        try {
-          let { stdout, stderr } = await execFile('dig', digArgs);
-          if (!stdout || !stdout.trim().split('\n').some(line => new Address4(line).isValid())) {
-            log.warn(`Error verifying dns resolution to ${domain} on ${intfIP}`, stderr, stdout);
-          } else {
-            log.debug(`DNS resolution succeeds to ${domain} on ${intfIP}`);
-            resolved = true;
-            break;
-          }
-        } catch (err) {
-          // usually fall into catch clause if dns resolution is failed
-          log.error(`Failed to resolve ${domain} on ${intfIP}`, err.stdout, err.stderr);
-          if ((err.stdout && err.stdout.includes('address in use')) 
-            || (err.stderr && err.stderr.includes('address in use'))) {
-            let { stdout: netstatResult } = await execFile("sudo", ["netstat", "-4uanp"]).catch(err => {
-              return { stdout: '' };
-            });
-            netstatResult = netstatResult.split('\n').filter(line => line.includes(`${intfIP}:${Constants.PORT_DNS_TEST_SRC}`)).join('\n');
-            log.error(`Address in use on ${intfIP}. Diagnostic info: netstat=${netstatResult}`);
-          }
-        }
-      }
-      if (!resolved)
-        log.error(`Failed to resolve all domains on ${intfIP}.`);
-      return { uuid, resolved };
+      // if there are 3 verification domains and each takes at most 6 seconds to fail the test, it will take 18 seconds to fail the test on one network interface
+      const result = await dnsHealth.probeServerOverUDP(intfIP, MASQ_PORT, { srcIP: intfIP, domains: VERIFICATION_DOMAINS });
+      if (!result.healthy)
+        log.error(`Failed to resolve all domains on ${intfIP}.`, result.error);
+      else
+        log.debug(`DNS resolution succeeds to ${result.domain} on ${intfIP}`);
+      return { uuid, resolved: result.healthy };
     }));
 
     const result = {};

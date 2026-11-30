@@ -17,6 +17,7 @@
 const log = require('../net2/logger.js')(__filename);
 
 const net = require('net');
+const dgram = require('dgram');
 const { execFile } = require('child-process-promise');
 const fc = require('../net2/config.js');
 
@@ -94,6 +95,135 @@ function parseAddresses(stdout) {
     .split('\n')
     .map(line => line.trim())
     .filter(line => net.isIP(line) !== 0);
+}
+
+// A stub resolver retransmits a timed-out query on the same socket with the same query id.
+// dnsmasq only recognizes that as a retry and moves on to the next upstream, so a probe of a
+// local dnsmasq has to behave the same way or it never sees the failover a real client gets.
+// dig cannot: it binds a new socket per try, which also makes a fixed source port unusable.
+function encodeQuery(id, domain) {
+  const labels = String(domain).split('.').filter(Boolean);
+  const header = Buffer.alloc(12);
+  header.writeUInt16BE(id, 0);
+  header.writeUInt16BE(0x0100, 2); // standard query, recursion desired
+  header.writeUInt16BE(1, 4); // one question
+  const question = Buffer.concat(labels.map(label => {
+    const name = Buffer.from(label, 'ascii');
+    return Buffer.concat([Buffer.from([name.length]), name]);
+  }).concat([Buffer.alloc(1)]));
+  const trailer = Buffer.alloc(4);
+  trailer.writeUInt16BE(1, 0); // A
+  trailer.writeUInt16BE(1, 2); // IN
+  return Buffer.concat([header, question, trailer]);
+}
+
+function skipName(msg, offset) {
+  while (offset < msg.length) {
+    const length = msg[offset];
+    if (length === 0)
+      return offset + 1;
+    if ((length & 0xc0) === 0xc0) // compression pointer, always the last label
+      return offset + 2;
+    offset += length + 1;
+  }
+  return msg.length;
+}
+
+function parseAnswerAddresses(msg, id) {
+  if (!Buffer.isBuffer(msg) || msg.length < 12 || msg.readUInt16BE(0) !== id)
+    return [];
+  if ((msg[2] & 0x80) === 0 || (msg[3] & 0x0f) !== 0) // not a response, or not NOERROR
+    return [];
+  const questions = msg.readUInt16BE(4);
+  const answers = msg.readUInt16BE(6);
+  let offset = 12;
+  for (let i = 0; i < questions; i++)
+    offset = skipName(msg, offset) + 4;
+  const addresses = [];
+  for (let i = 0; i < answers; i++) {
+    offset = skipName(msg, offset);
+    if (offset + 10 > msg.length) // a truncated or malformed record, nothing more to read
+      break;
+    const type = msg.readUInt16BE(offset);
+    const rdLength = msg.readUInt16BE(offset + 8);
+    const rdOffset = offset + 10;
+    if (rdOffset + rdLength > msg.length)
+      break;
+    if (type === 1 && rdLength === 4)
+      addresses.push(Array.from(msg.slice(rdOffset, rdOffset + 4)).join('.'));
+    offset = rdOffset + rdLength;
+  }
+  return addresses;
+}
+
+// resolves to { addresses, error }, never rejects
+function queryAOverUDP({ host, port, srcIP, domain, timeout = DEFAULT_TIMEOUT, tries = DEFAULT_TRIES }) {
+  return new Promise(resolve => {
+    const id = Math.floor(Math.random() * 65536);
+    const query = encodeQuery(id, domain);
+    const socket = dgram.createSocket('udp4');
+    let triesLeft = Number(tries);
+    let timer = null;
+    let settled = false;
+    const done = (addresses, error) => {
+      if (settled)
+        return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close(() => resolve({ addresses, error }));
+    };
+    const send = () => {
+      if (triesLeft-- <= 0)
+        return done([], `no response from ${host}#${port} for ${domain}`);
+      socket.send(query, 0, query.length, Number(port), host, err => {
+        if (err)
+          done([], err.message);
+      });
+      timer = setTimeout(send, Number(timeout) * 1000);
+    };
+    socket.on('error', err => done([], err.message));
+    socket.on('message', (msg, rinfo) => {
+      if (rinfo.address !== host) // the socket is not connected, so anyone on the network can send here
+        return;
+      const addresses = parseAnswerAddresses(msg, id);
+      if (addresses.length > 0)
+        done(addresses, null);
+    });
+    // source address matters: dnsmasq answers per network, and binding fails once the
+    // interface is gone, which is the answer the caller wants anyway
+    socket.bind(0, srcIP, send);
+  });
+}
+
+// same result shape as probeServer, but over a socket instead of dig
+async function probeServerOverUDP(host, port, options = {}) {
+  const domains = getVerificationDomains(options.domains);
+  const timeout = options.timeout || DEFAULT_TIMEOUT;
+  const tries = options.tries || DEFAULT_TRIES;
+  const result = {
+    server: `${host}#${port}`,
+    host,
+    port,
+    healthy: false,
+    domain: null,
+    addresses: [],
+    error: null
+  };
+
+  for (const domain of domains) {
+    const { addresses, error } = await queryAOverUDP({ host, port, srcIP: options.srcIP, domain, timeout, tries });
+    if (addresses.length > 0) {
+      result.healthy = true;
+      result.domain = domain;
+      result.addresses = addresses;
+      result.error = null;
+      return result;
+    }
+    result.error = error;
+    log.debug(`Probe failed on ${result.server} for ${domain}`, error);
+  }
+
+  return result;
 }
 
 async function probeServer(serverSpec, options = {}) {
@@ -177,9 +307,13 @@ module.exports = {
   DEFAULT_TRIES,
   DEFAULT_VERIFICATION_DOMAINS,
   buildDigArgs,
+  encodeQuery,
   getVerificationDomains,
   normalizeServerSpec,
   parseAddresses,
+  parseAnswerAddresses,
+  probeServerOverUDP,
+  queryAOverUDP,
   probeLocalServer,
   probeServer,
   probeServers,
