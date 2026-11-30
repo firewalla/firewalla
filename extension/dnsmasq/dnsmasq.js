@@ -153,6 +153,8 @@ module.exports = class DNSMASQ {
       // in progress: a slow start on a busy box no longer queues one more start per reload event
       this.startNeedsIptablesUpdate = false
       this.startJob = new scheduler.UpdateJob(this._startJob.bind(this), 5000)
+      // only a start from a network info reload can be skipped, every other caller requests a force
+      this.startGate = new scheduler.ChangeGate("dnsmasq", () => this.startInputs(), () => sysManager.isInputGateOn())
       // dnsmasq reads its lease file only at startup, so a lease record deleted from the file takes
       // effect at the next DHCP restart. Starts true, so the first DHCP check after every FireMain start
       // restarts DHCP whatever the hashes say: dnsmasq then reloads everything from disk, and nothing a
@@ -206,10 +208,11 @@ module.exports = class DNSMASQ {
           });
 
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
+            this.startGate.touch();
             const started = await this.isDNSServiceActive();
             if (started) {
               log.info("sys:network:info is reloaded, schedule refreshing dnsmasq and DNS redirect rules ...");
-              this.scheduleStart();
+              this.startOnNetworkReload();
             }
           })
 
@@ -251,6 +254,28 @@ module.exports = class DNSMASQ {
     this.start(false).catch((err) => {
       log.error("Failed to start dnsmasq", err.message);
     });
+  }
+
+  // like scheduleStart(), but skipped when nothing the start is built on has changed
+  startOnNetworkReload() {
+    this._queueStart(false).catch((err) => {
+      log.error("Failed to start dnsmasq", err.message);
+    });
+  }
+
+  async startInputs() {
+    const macs = sysManager.getLogicInterfaces().concat(Object.values(sysManager.nicinfo || {}))
+      .map(i => i && i.mac_address && i.mac_address.toUpperCase()).filter(Boolean);
+    const defaultWan = sysManager.getDefaultWanInterface();
+    return {
+      mode: this.mode,
+      // ip4_subnets: writeHostsFile() keeps a reservation only if it is inside one of them
+      monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'uuid', 'ip_address', 'ip4_subnets', 'ip6_addresses', 'resolver', 'mac_address']),
+      macs: _.uniq(macs).sort(),
+      defaultWan: { name: defaultWan && defaultWan.name, dns: sysManager.myDefaultDns(), dns6: sysManager.myDefaultDns6() },
+      nameServers: this.getAllDefaultNameServers(),
+      interfaceNameServers: _.cloneDeep(interfaceNameServers)
+    };
   }
 
   async install() {
@@ -2313,16 +2338,26 @@ module.exports = class DNSMASQ {
 
   // a call that finds a run already pending is merged into it and returns without waiting for it
   async start(skipIptablesUpdate) {
+    this.startGate.requestForce();
+    await this._queueStart(skipIptablesUpdate);
+  }
+
+  _queueStart(skipIptablesUpdate) {
     if (!skipIptablesUpdate)
       this.startNeedsIptablesUpdate = true;
-    await this.startJob.exec();
+    return this.startJob.exec();
   }
 
   async _startJob() {
     // read and cleared before the run, so a request that comes in during it is kept for the next one
     const skipIptablesUpdate = !this.startNeedsIptablesUpdate;
     this.startNeedsIptablesUpdate = false;
-    await lock.acquire("LOCK_DNSMASQ_START", async () => {
+    return this.startGate.run(() => this._start(skipIptablesUpdate));
+  }
+
+  // resolves false when the start failed, or left the iptables rules built on older inputs
+  async _start(skipIptablesUpdate) {
+    const ok = await lock.acquire("LOCK_DNSMASQ_START", async () => {
       // 0. update resolv.conf
       // 1. update filter (by default only update filter once per configured interval, unless force is true)
       // 2. start dnsmasq service
@@ -2334,7 +2369,7 @@ module.exports = class DNSMASQ {
         await this.rawStart();
       } catch (err) {
         log.error('Error when raw start dnsmasq', err);
-        return;
+        return false;
       }
 
       if (!skipIptablesUpdate) {
@@ -2347,14 +2382,17 @@ module.exports = class DNSMASQ {
           log.error('Error when add iptables rules', err);
           await this._remove_all_iptables_rules();
           log.error("Dnsmasq start is aborted due to failed to add iptables rules");
-          return;
+          return false;
         }
       }
 
       log.info("DNSMASQ is started successfully");
+      return true;
     }).catch((err) => {
       log.error(`Failed to start dnsmasq`, err.message);
+      return false;
     });
+    return ok && !skipIptablesUpdate;
   }
 
   async stop() {
