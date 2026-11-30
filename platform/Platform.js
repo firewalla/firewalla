@@ -779,7 +779,7 @@ class Platform {
     return !_.isEmpty(integratedAssets);
   }
 
-  getInterfacesRedirectedToPcapTap(intfNameMap) {
+  getInterfacesRedirectedToPcapTap(intfNameMap, quiet = false, monitoringIntfNames = null) {
     return {};
   }
 
