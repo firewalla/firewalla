@@ -33,6 +33,11 @@ const policyIDKey = "policy:id";
 const policyPrefix = "policy:";
 const initID = 1;
 const POLICY_MAX_ID = 65535; // iptables log use last 16 bit MARK as rule id
+// check and write atomically, so a policy deleted by another process is never written back
+const HMSET_IF_EXISTS_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HMSET', KEYS[1], unpack(ARGV))
+return 1`;
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_POLICY_ID = "LOCK_POLICY_ID";
@@ -484,7 +489,9 @@ class PolicyManager2 {
     const policyKey = policyPrefix + policy.pid;
 
     if (policy instanceof Policy) {
-      await rclient.hmsetAsync(policyKey, policy.redisfy());
+      const written = await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyKey, ..._.flatten(Object.entries(policy.redisfy())));
+      if (written != 1)
+        throw new Error("Policy not exist");
       return;
     }
 
@@ -1509,7 +1516,7 @@ class PolicyManager2 {
       targets = [target];
     }
 
-    const commonOptions = { pid, affectedPids, targets, type, tags, intfs, scope, guids, action };
+    const commonOptions = { pid, affectedPids, targets, type, tags, intfs, scope, guids, action, newDeviceTagUids: this.getNewDeviceTagUids(tags) };
 
     let needBypassDNS = false;
     let needBypassIptables = false;
@@ -2350,6 +2357,19 @@ class PolicyManager2 {
     }
   }
 
+  // the quarantine groups among a rule's tags: their rules are rendered once more for devices on a
+  // quarantine-on network the box has not decided about yet
+  getNewDeviceTagUids(tags) {
+    if (_.isEmpty(tags))
+      return [];
+    if (!hostManager) {
+      const HostManager = require('../net2/HostManager.js');
+      hostManager = new HostManager();
+    }
+    const { tagUids } = hostManager.getNewDeviceTagConfig();
+    return tags.filter(uid => tagUids.has(String(uid)));
+  }
+
   async _applyRules(options) {
     const { tags, intfs, scope, guids, parentRgId, type } = options || {};
     const ruleOptions = _.omit(options, 'tags', 'intfs', 'scope', 'guids', 'parentRgId')
@@ -2363,7 +2383,7 @@ class PolicyManager2 {
 
     if (!_.isEmpty(tags) || !_.isEmpty(intfs) || !_.isEmpty(scope) || !_.isEmpty(guids) || !_.isEmpty(parentRgId)) {
       if (!_.isEmpty(tags))
-        await Block.setupTagsRules({ ...ruleOptions, uids: tags, fwScope: targetScopeIfMoreSpecificThan(GROUP) });
+        await Block.setupTagsRules({ ...ruleOptions, uids: tags, newDeviceTagUids: this.getNewDeviceTagUids(tags), fwScope: targetScopeIfMoreSpecificThan(GROUP) });
       if (!_.isEmpty(intfs))
         await Block.setupIntfsRules({ ...ruleOptions, uuids: intfs, fwScope: targetScopeIfMoreSpecificThan(NETWORK) });
       if (!_.isEmpty(scope))
