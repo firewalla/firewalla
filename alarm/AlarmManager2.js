@@ -1881,8 +1881,16 @@ module.exports = class {
 
   // }
 
+  // the alarms a rule is compared against: the latest active alarms and events. Resolving one archives
+  // a regular alarm, archiveAlarm leaves an event in place
+  async loadSimilarCandidates() {
+    const active = await this.loadActiveAlarmsAsync(200);
+    const events = await this.loadActiveAlarmsAsync({ count: 200, type: 'event' });
+    return active.concat(events);
+  }
+
   async findSimilarAlarmsByPolicy(policy) {
-    let alarms = await this.loadActiveAlarmsAsync(200); // load 200 alarms for comparison
+    let alarms = await this.loadSimilarCandidates();
     return alarms.filter((alarm) => {
       if (alarm.result && alarm.result !== "") {
         return false
@@ -1944,7 +1952,7 @@ module.exports = class {
   }
 
   async findSimilarAlarmsByException(exception, curAlarmID) {
-    let alarms = await this.loadActiveAlarmsAsync(200);
+    let alarms = await this.loadSimilarCandidates();
     return alarms.filter((alarm) => {
       if (alarm.aid === curAlarmID) {
         return false // ignore current alarm id, since it's already blocked
@@ -2216,10 +2224,6 @@ module.exports = class {
     // alarm:block records block even for a rule that allows
     const { policy, alreadyExists } = await this.saveAlarmRule(alarm, p, { result: 'block', auto: value.method === "auto" });
 
-    // a rule from an event covers only the event
-    if (await this.isEventAlarm(alarm.aid))
-      return { policy, blockedAlarms: [], alreadyExists }
-
     log.info("Trying to find if any other active alarms are covered by this new policy")
     const alarms = await this.findSimilarAlarmsByPolicy(p)
     const blockedAlarms = await this.resolveRelatedAlarms(alarms.filter(a => a.aid != alarm.aid), async a => {
@@ -2249,8 +2253,6 @@ module.exports = class {
     const { exception, alreadyExists } = await exceptionManager.checkAndSave(e)
 
     await this.resolveAlarm(alarm, { result: 'allow', ref: 'result_exception', refId: exception.eid });
-    if (await this.isEventAlarm(alarm.aid))
-      return { exception, alreadyExists }
     log.info("Trying to find if any other active alarms are covered by this new exception")
     let alarms = await this.findSimilarAlarmsByException(exception, alarm.aid)
     if (alarms && alarms.length > 0) {
@@ -2306,8 +2308,6 @@ module.exports = class {
 
     // the user decided on this alarm, so it is archived even when an auto block left it active
     const { policy, alreadyExists } = await this.saveAlarmRule(alarm, p, { archive: true });
-    if (await this.isEventAlarm(alarm.aid))
-      return { policy, otherAlarms: [], ...this.ruleSaveFlags(alreadyExists) }
 
     log.info("Trying to find if any other active alarms are covered by this new policy")
     // from the saved rule, a duplicate returns the one in place. The exception is only a matcher and is not saved
