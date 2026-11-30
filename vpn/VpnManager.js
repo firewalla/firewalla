@@ -59,6 +59,7 @@ const moment = require('moment');
 const { isValidCommonName } = require('../util/util.js');
 
 const INSTANCE_NAME = "server";
+const VPN_INTF = "tun_fwvpn";
 
 class VpnManager {
   constructor() {
@@ -391,12 +392,12 @@ class VpnManager {
       this.instanceName = INSTANCE_NAME;
       this.needRestart = true;
     }
-    var mydns = (sysManager.myResolver("tun_fwvpn") && sysManager.myResolver("tun_fwvpn")[0]) || sysManager.myDefaultDns()[0];
-    var mydns6 = (sysManager.myResolver6("tun_fwvpn") && sysManager.myResolver6("tun_fwvpn")[0]) || sysManager.myDefaultDns6()[0];
+    var mydns = (sysManager.myResolver(VPN_INTF) && sysManager.myResolver(VPN_INTF)[0]) || sysManager.myDefaultDns()[0];
+    var mydns6 = (sysManager.myResolver6(VPN_INTF) && sysManager.myResolver6(VPN_INTF)[0]) || sysManager.myDefaultDns6()[0];
     const myip  = ip.subnet(this.serverNetwork, this.netmask).firstAddress;
     this.ipv6Addr = this.firstIpv6Address(this.serverNetwork6);
 
-    const vpnIntf = sysManager.getInterface("tun_fwvpn");
+    const vpnIntf = sysManager.getInterface(VPN_INTF);
     // push vpn local IP as DNS option if resolver is from WAN, i.e. no dedicated DNS server specified on vpn network
     if (vpnIntf && vpnIntf.resolverFromWan) {
       mydns = myip;
@@ -580,6 +581,10 @@ class VpnManager {
     })
   }
 
+  async _openvpnUnit(op) {
+    await execAsync(util.format("sudo systemctl %s openvpn@%s", op, this.instanceName));
+  }
+
   async stop() {
     try {
       if (this.refreshTask)
@@ -587,7 +592,7 @@ class VpnManager {
       await this.removeUpnpPortMapping();
       this.portmapped = false;
       log.info("Stopping OpenVPN ...");
-      await execAsync("sudo systemctl stop openvpn@" + this.instanceName);
+      await this._openvpnUnit("stop");
       this.started = false;
       await this.unsetIptables();
       await this.unsetIp6tables();
@@ -657,7 +662,7 @@ class VpnManager {
     }
     log.info("VpnManager:Start:" + this.instanceName);
     try {
-      await execAsync(util.format("sudo systemctl %s openvpn@%s", op, this.instanceName));
+      await this._openvpnUnit(op);
       if(this.localPortOrProtocolChanged) {
         // no need to await this
         platform.onVPNPortProtocolChanged(); 
