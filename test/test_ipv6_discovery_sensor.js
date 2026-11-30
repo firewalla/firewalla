@@ -154,6 +154,59 @@ describe('IPv6DiscoverySensor', () => {
       ])
     })
 
+    it('should report a MAC recent on two interfaces only on the one it was seen on last', async () => {
+      const { sensor, events } = loadSensor([[
+        // moved from br0 to br1: the br0 entries were confirmed 400 s ago and one of them aged to STALE
+        // 20 s ago, the br1 entry was confirmed 100 s ago
+        '2001:db8::10 dev br0 lladdr 00:00:5e:00:53:10  used 400/400/400probes 0 STALE',
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 400/400/20probes 0 STALE',
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 100/100/100probes 0 REACHABLE',
+        '',
+      ].join('\n')])
+
+      await sensor.neighborDiscoveryV6()
+
+      expect(events).to.deep.equal([
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br1),
+      ])
+    })
+
+    it('should report a MAC on neither interface when both entries were confirmed in the same second', async () => {
+      const { sensor, events } = loadSensor([[
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 100/100/100probes 0 REACHABLE',
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 100/100/100probes 0 REACHABLE',
+        '2001:db8:1::40 dev br1 lladdr 00:00:5e:00:53:40  used 100/100/100probes 0 REACHABLE',
+        '',
+      ].join('\n')])
+
+      await sensor.neighborDiscoveryV6()
+
+      expect(events).to.deep.equal([
+        deviceUpdate(['2001:db8:1::40'], '00:00:5E:00:53:40', br1),
+      ])
+    })
+
+    it('should follow the latest confirmation when the MAC has an older entry on both interfaces', async () => {
+      const { sensor, events } = loadSensor([
+        '2001:db8::10 dev br0 lladdr 00:00:5e:00:53:10  used 2/2/2probes 1 REACHABLE\n' +
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 3000/3000/3000probes 0 STALE\n',
+        // 900 s later: back on br1, confirmed there 100 s ago, last confirmed on br0 850 s ago
+        '2001:db8::10 dev br0 lladdr 00:00:5e:00:53:10  used 850/850/300probes 0 STALE\n' +
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 100/100/100probes 0 REACHABLE\n',
+      ])
+      let clock = 0
+      sensor.now = () => clock
+
+      await sensor.neighborDiscoveryV6()
+      clock += 900 * 1000
+      await sensor.neighborDiscoveryV6()
+
+      expect(events).to.deep.equal([
+        deviceUpdate(['2001:db8::10'], '00:00:5E:00:53:10', br0),
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br1),
+      ])
+    })
+
     it('should not report an entry again when nothing was heard from it since the previous scan', async () => {
       const { sensor, events } = loadSensor([
         '2001:db8::10 dev br0 lladdr 00:00:5e:00:53:10  used 2/2/2probes 1 REACHABLE\n' +
