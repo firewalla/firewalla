@@ -61,6 +61,7 @@ const { exec, execFile } = require('child-process-promise');
 const era = require('../event/EventRequestApi.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 const Constants = require("./Constants.js");
+const scheduler = require('../util/scheduler.js');
 const lock = new AsyncLock();
 const LOCK_INIT = "LOCK_INIT";
 
@@ -409,6 +410,9 @@ class FireRouter {
   constructor() {
     log.info(`platform is: ${platform.constructor.name}`);
 
+    // triggers during a running init collapse into one follow-up init
+    this.reloadJob = new scheduler.UpdateJob(this.reloadInit.bind(this));
+
     const fwConfig = Config.getConfig();
 
     if (!fwConfig.firerouter || !fwConfig.firerouter.interface) return null
@@ -520,14 +524,21 @@ class FireRouter {
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
-    this.reloadTaskOngoing = true;
     this.reloadTask = setTimeout(() => {
-      this.init().catch((err) => {
-        log.error("Failed to reload init", err.message);
-      }).finally(() => {
-        this.reloadTaskOngoing = false;
-      });
+      this.reloadTask = null;
+      this.reloadJob.exec();
     }, 3000);
+  }
+
+  async reloadInit() {
+    await this.init().catch((err) => {
+      log.error("Failed to reload init", err.message);
+    });
+  }
+
+  // a reload is scheduled, running or queued
+  get reloadTaskOngoing() {
+    return !!this.reloadTask || this.reloadJob.isRunning();
   }
 
   async init(first = false) {
