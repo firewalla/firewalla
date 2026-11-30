@@ -23,6 +23,8 @@ const sem = require('../sensor/SensorEventManager.js').getInstance();
 const Sensor = require('./Sensor.js').Sensor;
 
 const Message = require('../net2/Message.js');
+const scheduler = require('../util/scheduler.js');
+const sysManager = require('../net2/SysManager.js');
 
 class DHCPSensor extends Sensor {
   constructor(config) {
@@ -34,50 +36,61 @@ class DHCPSensor extends Sensor {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
     this.reloadTask = setTimeout(() => {
-      this.dhcpDump.start(false, (obj) => {
-        if (obj && obj.mac) {
-          // dedup
-          if (this.cache[obj.mac])
-            return;
-
-          // only process DHCP packets from the client, so DHCPOFFER and DHCPACK do not count
-          if (obj.mtype !== "DHCPDISCOVER" && obj.mtype !== "DHCPREQUEST")
-            return;
-
-          this.cache[obj.mac] = 1;
-          setTimeout(() => {
-            delete this.cache[obj.mac];
-          }, 60 * 1000); // cache for one minute
-
-          log.verbose(util.format("New Device Found: %s (%s)", obj.name, obj.mac));
-          let eventMessage = {
-            type: "NewDeviceWithMacOnly",
-            mac: obj.mac,
-            intf_mac: obj.intf_mac,
-            intf_uuid: obj.intf_uuid,
-            mtype: obj.mtype,
-            from: 'dhcp',
-            message: "may found a new device by dhcp",
-            suppressEventLogging: true,
-          }
-          if (!obj.ignoreName) {
-            eventMessage.name = obj.name;
-          }
-          sem.emitEvent(eventMessage);
-        }
+      this.restartGate.run(() => this.startDhcpDump()).catch((err) => {
+        log.error("Failed to start dhcpdump", err.message);
       });
     }, 5000);
+  }
+
+  startDhcpDump() {
+    return this.dhcpDump.start(false, (obj) => {
+      if (obj && obj.mac) {
+        // dedup
+        if (this.cache[obj.mac])
+          return;
+
+        // only process DHCP packets from the client, so DHCPOFFER and DHCPACK do not count
+        if (obj.mtype !== "DHCPDISCOVER" && obj.mtype !== "DHCPREQUEST")
+          return;
+
+        this.cache[obj.mac] = 1;
+        setTimeout(() => {
+          delete this.cache[obj.mac];
+        }, 60 * 1000); // cache for one minute
+
+        log.verbose(util.format("New Device Found: %s (%s)", obj.name, obj.mac));
+        let eventMessage = {
+          type: "NewDeviceWithMacOnly",
+          mac: obj.mac,
+          intf_mac: obj.intf_mac,
+          intf_uuid: obj.intf_uuid,
+          mtype: obj.mtype,
+          from: 'dhcp',
+          message: "may found a new device by dhcp",
+          suppressEventLogging: true,
+        }
+        if (!obj.ignoreName) {
+          eventMessage.name = obj.name;
+        }
+        sem.emitEvent(eventMessage);
+      }
+    }, () => {
+      // a dhcpdump of the current run that exited is respawned by the next run, whatever the inputs say
+      this.restartGate.requestForce();
+    });
   }
 
   run() {
     let DhcpDump = require("../extension/dhcpdump/dhcpdump.js");
     this.dhcpDump = new DhcpDump();
+    this.restartGate = new scheduler.ChangeGate("DHCPSensor", () => sysManager.monitoredCaptureInputs(), () => sysManager.isInputGateOn());
     this.dhcpDump.install((obj) => {
       log.info("DHCPDUMP is installed");
       this.scheduleReload();
 
       sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
         log.info("Schedule reload DHCPSensor since network info is reloaded");
+        this.restartGate.touch();
         this.scheduleReload();
       })
     });

@@ -43,6 +43,8 @@ class ICMP6Sensor extends Sensor {
   }
 
   async restart() {
+    // the children killed below belong to earlier runs, their exit does not count
+    const runId = ++this.runId;
     this.cache.reset();
     for (const intf in this.intfPidMap) {
       const pid = this.intfPidMap[intf];
@@ -74,15 +76,21 @@ class ICMP6Sensor extends Sensor {
       });
       tcpdumpSpawn.on('close', (code) => {
         if (code) log.warn("TCPDump icmp6 exited with code: ", code, '\n  cmd:', tcpdumpSpawn.spawnargs.join(' '));
+        // a tcpdump of the current run that exited is respawned by the next run, whatever the inputs say
+        if (runId === this.runId)
+          this.restartGate.requestForce();
       });
     }
   }
 
   run() {
-    const reloadJob = new scheduler.UpdateJob(this.restart.bind(this), 5000);
+    this.runId = 0;
+    this.restartGate = new scheduler.ChangeGate("ICMP6Sensor", () => sysManager.monitoredCaptureInputs(), () => sysManager.isInputGateOn());
+    const reloadJob = new scheduler.UpdateJob(() => this.restartGate.run(() => this.restart()), 5000);
     reloadJob.exec();
     sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
       log.info("Schedule reload ICMP6Sensor since network info is reloaded");
+      this.restartGate.touch();
       reloadJob.exec();
     })
     // trigger NDP for known public IPv6 addresses to keep OS ipv6 neighbor cache up-to-date
