@@ -87,15 +87,6 @@ class CategoryUpdateSensor extends Sensor {
   constructor(config) {
     super(config)
 
-    // parts updateCategory() is currently working on, see getBfUpdateCallback(). Counted, not a
-    // plain set: regularJob() and the Policy:CategoryActivated handler can be in the same part at
-    // the same time, and the first one to finish must not drop the other's claim.
-    this.inlineBfParts = new Map();
-    // parts whose cloudcache callback was dropped because the part was claimed at the time
-    this.bfPartsMissedUpdate = new Set();
-    // categories waiting for a REFRESH_CATEGORY_FILTER, see scheduleCategoryFilterRefresh()
-    this.pendingFilterRefresh = new Set();
-
     this.resetCategoryHashsetMapping()
 
     sem.on(Message.MSG_DEBUG, event => {
@@ -364,25 +355,13 @@ class CategoryUpdateSensor extends Sensor {
         await categoryUpdater.setCategoryBfParts(category, parts);
         for (const part of parts) {
           const hashsetName = `bf:app.${part}`;
-          const onUpdate = this.getBfUpdateCallback(category, part);
-          // download() invokes the callback inline when it pulls new content, which would do the
-          // same work this loop is about to do. Let the loop own the part while it is in here.
-          this.claimBfPart(part);
           try {
             let currentCacheItem = cloudcache.getCacheItem(hashsetName);
             if (currentCacheItem) {
-              // the item outlives this round, but the callback is only set by enableCache(), so
-              // re-attach it here. Without it only the very first round of a part carries one and
-              // the cloudcache job has no way to push a new filter out.
-              currentCacheItem.onUpdate(onUpdate);
               await currentCacheItem.download();
             } else {
               log.debug("Add category data item to cloud cache:", part);
-              await cloudcache.enableCache(hashsetName, onUpdate);
-              // enableCache fires the callback once whether or not it downloaded anything, and
-              // the claim above turned that into a missed-update mark. Nothing was missed: this
-              // round reads the very content that callback carried, a few lines down.
-              this.bfPartsMissedUpdate.delete(part);
+              await cloudcache.enableCache(hashsetName);
               currentCacheItem = cloudcache.getCacheItem(hashsetName);
             }
             const content = await currentCacheItem.getLocalCacheContent();
@@ -408,32 +387,15 @@ class CategoryUpdateSensor extends Sensor {
             // under-blocking one new part beats pointing dnsmasq at files that are gone.
             log.error(`Fail to update filter data for ${category}.`, e);
             break;
-          } finally {
-            this.releaseBfPart(part);
-          }
-          // a download landed while this round owned the part, so what the round applied above may
-          // already be one version behind. Re-run against the current cache content; updateData()
-          // is idempotent, so this is a no-op whenever the round did pick up the new copy. Leave
-          // the mark alone if another round still owns the part - that one will consume it.
-          if (this.bfPartsMissedUpdate.has(part) && !this.inlineBfParts.has(part)) {
-            this.bfPartsMissedUpdate.delete(part);
-            const item = cloudcache.getCacheItem(hashsetName);
-            const latest = item ? await item.getLocalCacheContent() : null;
-            // only content means "re-apply". A missed callback always carries content, so an empty
-            // read here is a local glitch, not the cloud dropping the part - passing it on would
-            // make applyBfUpdate() delete the data this round just wrote.
-            if (latest) {
-              log.info(`Re-applying bf part ${part} of category ${category}, a refresh landed mid-round`);
-              await this.applyBfUpdate(category, part, latest).catch((err) => {
-                log.error(`Failed to re-apply bf update of part ${part}`, err.message);
-              });
-            } else {
-              log.warn(`Missed bf refresh of part ${part} but its cache content is unreadable, skip`);
-            }
           }
         }
         if (updated) {
-          this.scheduleCategoryFilterRefresh(category);
+          const filterRefreshEvent = {
+            type: "REFRESH_CATEGORY_FILTER",
+            category: category,
+            toProcess: "FireMain"
+          };
+          sem.emitEvent(filterRefreshEvent);
         } else {
           log.debug("Skip sending REFRESH_CATEGORY_FILTER event");
         }
@@ -461,37 +423,6 @@ class CategoryUpdateSensor extends Sensor {
     sem.sendEventToAll(event);
   }
 
-  // cloudcache refreshes every registered item every 3 hours, but without a callback a new bf only
-  // lands in the data file and in redis on the next updateCategory(), i.e. up to 8 hours later
-  // (regularInterval). This closure is what turns a cloudcache download into an immediate update.
-  getBfUpdateCallback(category, part) {
-    return (content) => {
-      // updateCategory() is already handling this part and will do the same work inline. Record
-      // it though: the round may have read the cache content before this download replaced it,
-      // in which case it applies the older copy and cloudcache never calls back again (it only
-      // does so when it writes new content), stranding the new filter until the next regularJob.
-      if (this.inlineBfParts.has(part)) {
-        this.bfPartsMissedUpdate.add(part);
-        return;
-      }
-      this.applyBfUpdate(category, part, content).catch((err) => {
-        log.error(`Failed to apply bf update of part ${part} for category ${category}`, err.message);
-      });
-    };
-  }
-
-  claimBfPart(part) {
-    this.inlineBfParts.set(part, (this.inlineBfParts.get(part) || 0) + 1);
-  }
-
-  releaseBfPart(part) {
-    const claims = (this.inlineBfParts.get(part) || 0) - 1;
-    if (claims > 0)
-      this.inlineBfParts.set(part, claims);
-    else
-      this.inlineBfParts.delete(part);
-  }
-
   scheduleBfRestart() {
     if (this.bfRestartTask)
       clearTimeout(this.bfRestartTask);
@@ -501,75 +432,6 @@ class CategoryUpdateSensor extends Sensor {
       // byte-identical when a filter is rebuilt with the same entry count
       dnsmasq.scheduleRestartDNSService(true, true);
     }, BF_RESTART_DELAY * 1000);
-  }
-
-  // Every part of a category used to share one event per updateCategory() round; now that parts
-  // refresh independently, emitting per part would run CategoryExaminerPlugin.refreshCategoryFilter()
-  // once per part - and that walks the whole hit/passthrough set with an intelproxy call per
-  // domain. Collapse them back to one event per category.
-  scheduleCategoryFilterRefresh(category) {
-    this.pendingFilterRefresh.add(category);
-    if (this.filterRefreshTask)
-      return;
-    this.filterRefreshTask = setTimeout(() => {
-      delete this.filterRefreshTask;
-      const categories = Array.from(this.pendingFilterRefresh);
-      this.pendingFilterRefresh.clear();
-      for (const c of categories) {
-        sem.emitEvent({
-          type: "REFRESH_CATEGORY_FILTER",
-          category: c,
-          toProcess: "FireMain"
-        });
-      }
-    }, 5000);
-  }
-
-  async applyBfUpdate(category, part, content) {
-    // a part can be reassigned to another category while this callback stays attached to the
-    // cache item, so trust the current mapping over the one captured when it was created
-    const owner = categoryUpdater.getCategoryByBfPart(part) || category;
-    // updateCategory() can drop a part while cloudcache is downloading it, and the part-to-category
-    // mapping keeps removed parts. Applying that late download would put the data file and its meta
-    // back for a part no round will ever list as removed again, so they would never be cleaned up.
-    if (!categoryUpdater.getCategoryBfParts(owner).includes(part)) {
-      log.info(`Part ${part} is no longer a part of category ${owner}, ignore its bf update`);
-      return;
-    }
-    // Category:Delete drops the category and its dnsmasq config but leaves the bf cache item
-    // registered, so this callback outlives the category it was created for. Without this check
-    // the next filter the cloud publishes would recreate the conf of a target list the user
-    // deleted - and force a dnsmasq restart to put it back into service. Both structures below
-    // are what that handler clears; a native category with no rule behind it is in neither
-    // activeCategories nor deleted, which is why the hashset mapping is checked too.
-    if (!categoryUpdater.isActivated(owner) && !this.categoryHashsetMapping[owner]) {
-      log.info(`Category ${owner} is gone, ignore bf update of part ${part}`);
-      return;
-    }
-    const strategy = await categoryUpdater.getStrategy(owner);
-    if (!_.get(strategy, "dnsmasq.useFilter")) {
-      log.info(`Category ${owner} no longer uses a bloom filter, ignore update of part ${part}`);
-      return;
-    }
-
-    if (!content) {
-      // cloudcache gives up on the item: expired, or never served by the cloud at all. The latter
-      // repeats on every job round, so only act when there was something left to remove.
-      if (!await this.removeData(part))
-        return;
-      log.error(`Bf data of part ${part} of category ${owner} is gone, removed it`);
-      this.scheduleCategoryFilterRefresh(owner);
-      await this.updateDnsmasqConfig(owner, true, true);
-      return;
-    }
-
-    const { dataChanged, metaChanged } = await this.updateData(part, content);
-    if (!dataChanged && !metaChanged)
-      return;
-
-    log.info(`Bf part ${part} of category ${owner} refreshed by cloudcache, data changed: ${dataChanged}`);
-    this.scheduleCategoryFilterRefresh(owner);
-    await this.updateDnsmasqConfig(owner, dataChanged);
   }
 
   // returns { dataChanged, metaChanged }:
@@ -606,8 +468,8 @@ class CategoryUpdateSensor extends Sensor {
       return unchanged;
     }
 
-    // the cloudcache job and updateCategory() can both land here for the same part, and they
-    // share the temp file path, so serialize per part
+    // regularJob() and the Policy:CategoryActivated handler can both land here for the same
+    // part, and they share the temp file path, so serialize per part
     return lock.acquire(`${LOCK_BF_DATA}:${category}`, async () => {
       let currentFileContent;
       try {
@@ -654,8 +516,8 @@ class CategoryUpdateSensor extends Sensor {
   }
 
   // returns true if anything was actually removed. Callers use it to tell a real change from a
-  // repeated no-op: cloudcache keeps calling back for a part the cloud does not serve, and
-  // forcing a dnsmasq restart on every one of those rounds is exactly what this feature avoids.
+  // repeated no-op: a part the cloud does not serve takes the invalid-data branch on every round,
+  // and forcing a dnsmasq restart on every one of those rounds is exactly what this avoids.
   async removeData(category) {
     log.debug("Remove category filter data", category);
     const uid = `category:${category}`;
@@ -674,10 +536,9 @@ class CategoryUpdateSensor extends Sensor {
   }
 
   async updateDnsmasqConfig(category, bfDataChanged = false, bfDataRemoved = false) {
-    // the parts of a multi-part category (porn_bf, intel_bf and allcat_bf each have a base and a
-    // diff part) refresh independently and their cloudcache callbacks land here concurrently,
-    // while writeConfig() truncates in place: two overlapping writes of different lengths can
-    // leave a fragment of the longer one behind, which dnsmasq then fails to parse on restart
+    // regularJob() and the Policy:CategoryActivated handler can both land here for the same
+    // category, while writeConfig() truncates in place: two overlapping writes of different
+    // lengths can leave a fragment of the longer one behind, which dnsmasq then fails to parse
     return lock.acquire(`${LOCK_BF_CONF}:${category}`, async () => {
       const strategy = await categoryUpdater.getStrategy(category);
       if (strategy.dnsmasq.useFilter) {
