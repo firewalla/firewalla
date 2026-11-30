@@ -60,6 +60,8 @@ module.exports = class {
 
       instance = this;
       this.refreshTimers = {};
+      // bumped on every client rebuild, which drops the registered mappings
+      this.generation = 0;
 
       if (f.isMain()) {
         this.scheduleReload();
@@ -118,6 +120,7 @@ module.exports = class {
       }
       this.monitoredUpnpClients = [];
       registeredUpnpMappings = [];
+      this.generation++;
       // check availability of UPnP
       const defaultWanIp = sysManager.myDefaultWanIp();
       if (defaultWanIp && ipUtil.isPrivate(defaultWanIp) && !(await mode.isRouterModeOn())) {
