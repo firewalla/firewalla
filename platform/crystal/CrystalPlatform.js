@@ -118,7 +118,12 @@ class CrystalPlatform extends Platform {
   }
 
   getLSBCodeName() {
-    return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    try {
+      return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
   }
 
   getSubnetCapacity() {
