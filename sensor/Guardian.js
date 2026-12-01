@@ -53,6 +53,7 @@ const { REDIS_KEY_MSP_DATA, REDIS_KEY_MSP_SYNC_OPS, FEATURE_MSP_SYNC_OPS, REDIS_
 const { execFile } = require('child-process-promise');
 
 const RECONNECT_DELAY_MAX = 5 * 60 * 1000; // socket.io defaults to 5s, way too aggressive for a server that is gone for good
+const RECONNECT_NOW_MIN_INTERVAL = 10 * 1000; // a flapping network may restart a disconnected session at most this often
 const SESSION_TTL = 24 * 60 * 60 * 1000; // idle lifetime of a non-msp (my.firewalla) session
 const READONLY_ACCESS_PROFILE = "readonly_access"; // msp mobileAccess profile denied set/cmd via the eid blacklist
 
@@ -391,6 +392,18 @@ module.exports = class {
 
   isSocketConnected() {
     return this.socketConnected;
+  }
+
+  // The box's own network came back (a WAN up, a network config applied or reverted), but a disconnected
+  // session keeps waiting out its socket.io backoff, up to RECONNECT_DELAY_MAX: MSP shows the box offline
+  // for that long (firecommit#11576). Restart it, so it dials now and its backoff starts over.
+  async reconnectNow(reason) {
+    if (!this.socket || this.socketConnected) return;
+    const now = Date.now();
+    if (now - (this.lastReconnectNowTs || 0) < RECONNECT_NOW_MIN_INTERVAL) return;
+    this.lastReconnectNowTs = now;
+    log.info(`Socket IO reconnecting to ${this.name} now, ${reason}`);
+    await this.start();
   }
 
   async setAndStartGuardianService(data) {
