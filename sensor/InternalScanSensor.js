@@ -463,17 +463,7 @@ class InternalScanSensor extends Sensor {
    */
   async _emitScanEvent(eventType, labels) {
     log.info(`Fire ${eventType} event`, labels);
-    await era.addActionEvent(eventType, 1, labels);
-    sem.sendEventToFireApi({
-      type: "Event:NewEvent",
-      message: "A new event is generated",
-      event: {
-        "event_type": "action",
-        "action_type": eventType,
-        "action_value": 1,
-        "labels": labels
-      },
-    });
+    await era.addNotifiedActionEvent(eventType, 1, labels);
   }
 
   async addScanStartEvent(key, numOfHosts) {

@@ -173,6 +173,7 @@ module.exports = {
   NOTIF_CATEGORY_WEAK_PASSWORD_SCAN: "com.firewalla.category.weak_password_scan",
   NOTIF_CATEGORY_TIME_LIMITS: "com.firewalla.category.time_limits",
   NOTIF_CATEGORY_PHONE_PAIRED: "com.firewalla.category.phone_paired",
+  NOTIF_CATEGORY_CAPTIVE_PORTAL_LOGIN: "com.firewalla.category.captive_portal_login",
 
   STATE_EVENT_DNS_SERVICE: "dns_service",
   STATE_EVENT_NIC_SPEED: "nic_speed",

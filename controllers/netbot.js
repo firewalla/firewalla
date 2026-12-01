@@ -391,7 +391,7 @@ class netBot extends ControllerBot {
       return;
     }
 
-    let notifEvent = await this.getNotifEvent(event_type, event_value, event.labels);
+    let notifEvent = await this.getNotifEvent(event_type, event_value, event.labels, event.ts);
     if (!notifEvent || !notifEvent.msg) {
       log.info(`event ${event_type} not supported for notification`);
       return;
@@ -426,7 +426,7 @@ class netBot extends ControllerBot {
   }
 
   // titleLocalKey/bodyLocalKey/category are optional, only set by event types keeping their own keys
-  async getNotifEvent(event_type, event_value, event_labels) {
+  async getNotifEvent(event_type, event_value, event_labels, ts) {
     let payload = {msg: '', args: {}, localArgs: []};
     if (!event_labels) return payload;
     switch (event_type) {
@@ -446,6 +446,24 @@ class netBot extends ControllerBot {
         // loc-args/body_loc_args carry the localized time of the box instead of the raw timestamp
         payload.localArgs = [eid, dName, this._localizedTime(ts), name];
         payload.category = Constants.NOTIF_CATEGORY_PHONE_PAIRED;
+        break;
+      }
+      case "captive_portal_login": {
+        if (!event_labels.mac) break;
+        // the push is cleartext to the cloud, so nothing about the guest: the app finds the event by ts
+        const ssid = event_labels.ssid || event_labels.ssidId || "";
+        const tag = event_labels.tag && this.tagManager.getTagByUid(event_labels.tag);
+        const group = tag ? tag.getTagName() : "";
+        payload.msg = i18n.__(group ? "NOTIF_CAPTIVE_PORTAL_LOGIN_GROUP_BODY" : "NOTIF_CAPTIVE_PORTAL_LOGIN_BODY", { ssid, group });
+        payload.args = { ssid, ssidId: event_labels.ssidId, tag: event_labels.tag || "", group, expiresAt: event_labels.expiresAt || 0, ts: ts || 0 };
+        // without a group the app needs its own body, not an empty group argument
+        if (group) {
+          payload.bodyLocalKey = "NEW_EVENT_BODY_captive_portal_login_group";
+          payload.localArgs = [ssid, group];
+        } else {
+          payload.localArgs = [ssid];
+        }
+        payload.category = Constants.NOTIF_CATEGORY_CAPTIVE_PORTAL_LOGIN;
         break;
       }
       case "weak_password_scan_start": {

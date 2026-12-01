@@ -42,6 +42,7 @@ const ipsetControl = require('../control/IpsetControl.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
+const era = require('../event/EventRequestApi.js');
 
 const SERVER_DIR = '/home/pi/.firewalla/run/captive-portal';
 const BUILTIN_SERVER = path.join(__dirname, '../extension/captiveportal/server.js');
@@ -58,6 +59,8 @@ const RESTART_SECS = 10;
 const HEALTH_FAILS = 3;
 const STA_UPDATE = 'fwapc:ssid_station_update';
 const RADIUS_AUTH = 'radius_auth_event';
+// a guest's login, pushed only when the app turns notify.captive_portal_login on
+const EVENT_LOGIN = 'captive_portal_login';
 // a guest RADIUS let in stays held this long, until fwapc lists it as a station
 const PENDING_SECS = 60;
 
@@ -87,7 +90,10 @@ class CaptivePortalPlugin extends Sensor {
     sclient.subscribe(STA_UPDATE);
     sclient.subscribe(RADIUS_AUTH);
     sclient.on('message', (channel, message) => {
-      if (channel === 'captive_auth_event') this.sync();
+      if (channel === 'captive_auth_event') {
+        this.onLogin(message);
+        this.sync();
+      }
       if (channel === STA_UPDATE) this.onStation(message);
       if (channel === RADIUS_AUTH) this.onRadiusAuth(message);
     });
@@ -143,6 +149,39 @@ class CaptivePortalPlugin extends Sensor {
     this.sync();
   }
 
+  // fwapc publishes on every authorize, a repeated one included; a removal carries removed: true
+  onLogin(message) {
+    let msg = null;
+    try {
+      msg = JSON.parse(message);
+    } catch (err) {
+      return;
+    }
+    const mac = msg && typeof msg.mac === 'string' && msg.mac.toUpperCase();
+    if (!mac || !hostTool.isMacAddress(mac)) return;
+    // only from these events: the sync's list may already hold a login whose event is on its way
+    if (!this.loggedIn) this.loggedIn = new Map();
+    const key = `${mac}|${msg.ssid}`;
+    if (msg.removed) {
+      this.loggedIn.delete(key);
+      return;
+    }
+    // a double submit or a retried request is the same login, one after the session ended is new
+    const prev = this.loggedIn.get(key);
+    if (prev && Date.now() / 1000 < prev.expiresAt) {
+      // fwapc renews the session on a repeat; a sync asked before it may not hold the renewal
+      if (msg.expiresAt) Object.assign(prev, { at: Date.now(), expiresAt: msg.expiresAt });
+      return;
+    }
+    this.loggedIn.set(key, { at: Date.now(), expiresAt: msg.expiresAt || 0 });
+    const labels = { mac, ssidId: msg.ssid };
+    const ssid = (this.profileNames || {})[msg.ssid];
+    if (ssid) labels.ssid = ssid;
+    if (msg.tag) labels.tag = String(msg.tag);
+    if (msg.expiresAt) labels.expiresAt = msg.expiresAt;
+    era.addNotifiedActionEvent(EVENT_LOGIN, 1, labels).catch(err => log.warn('Captive portal login event failed', err.message));
+  }
+
   // a MAC auth accept on a captive SSID, by name or the hidden <name>-OWE of OWE transition
   onRadiusAuth(message) {
     let msg = null;
@@ -196,16 +235,22 @@ class CaptivePortalPlugin extends Sensor {
       captiveSsids[`${profiles[id].ssid}-OWE`] = id;
     }
     this.captiveSsids = captiveSsids;
+    this.profileNames = Object.fromEntries(captive.map(id => [id, profiles[id].ssid]));
     const now = Date.now();
     for (const [key, at] of this.pending)
       if (now - at > PENDING_SECS * 1000) this.pending.delete(key);
 
     if (Object.keys(intfs).length) {
+      const asked = Date.now();
       const r = await fwapc.apiCall('GET', '/captive/authorized');
       const status = await fwapc.getAllSSIDStatus();
       if (r.code === 200 && Array.isArray(r.body) && status) {
         const now = Date.now() / 1000;
         this.authorized = new Set(r.body.filter(x => x.expiresAt > now).map(x => `${x.mac}|${x.ssid}`));
+        // fwapc's per-SSID cap ends the oldest logins without a removal event; a login newer than
+        // the request is not in its answer yet
+        for (const [key, login] of this.loggedIn || [])
+          if (login.at < asked && !this.authorized.has(key)) this.loggedIn.delete(key);
         for (const intf of Object.keys(intfs)) {
           // every list of the profile: "phy" and "vlan:<id>"
           const macs = new Set();
