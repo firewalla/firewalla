@@ -4,7 +4,7 @@
 
 source ${FIREWALLA_HOME}/platform/platform.sh
 
-if [[ $(lsb_release -cs) == "focal" ]]; then
+if [[ $(get_os_codename) == "focal" ]]; then
   /usr/bin/which lsof || ( sudo cp ${FW_PLATFORM_CUR_DIR}/files/u20/lsof /usr/bin/lsof; sudo chmod +x /usr/bin/lsof )
 fi
 

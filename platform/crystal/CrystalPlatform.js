@@ -20,7 +20,6 @@ const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js');
 const fs = require('fs');
 const log = require('../../net2/logger.js')(__filename);
-const { execSync } = require('child_process');
 const _ = require('lodash');
 
 const ONBOARD_CONFIG = process.env.FW_ONBOARD_CONFIG || '/home/pi/.firewalla/onboard-config.json';
@@ -115,15 +114,6 @@ class CrystalPlatform extends Platform {
 
   getGCMemoryForMain() {
     return 350;
-  }
-
-  getLSBCodeName() {
-    try {
-      return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
-    } catch (err) {
-      log.error("Failed to get codename of OS distribution", err.message);
-      return "";
-    }
   }
 
   getSubnetCapacity() {
