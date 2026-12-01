@@ -927,6 +927,14 @@
           "dedupBy": ["device.id", "finding.dst", "finding.dst_p", "finding.proto"]
         },
         {
+          "name": "exec_download",
+          "match": { "finding.type": "exec_download" },
+          "action": "alarm",
+          "feature": "aca_exec_download",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.kind"]
+        },
+        {
           "name": "new_country",
           "match": { "finding.type": "new_country" },
           "action": "alarm",
@@ -1511,6 +1519,7 @@
     "aca_lan_new_contact": true,
     "aca_beacon": false,
     "aca_new_country": true,
+    "aca_exec_download": true,
     "new_device_tag": false,
     "dual_wan": true,
     "clash": false,
