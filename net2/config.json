@@ -950,6 +950,14 @@
         }
       ]
     },
+    "DeviceReviewPlugin": {
+      "url": "http://127.0.0.1:8787/v1/device/review",
+      "interval": 3600,
+      "devicesPerRound": 3,
+      "windowHours": 6,
+      "topCount": 20,
+      "reviewCooldown": 86400
+    },
     "WireGuardPlugin": {},
     "NewDeviceTagSensor": {},
     "DockerSensor": {},
@@ -1520,6 +1528,7 @@
     "aca_beacon": false,
     "aca_new_country": true,
     "aca_exec_download": true,
+    "device_review": false,
     "new_device_tag": false,
     "dual_wan": true,
     "clash": false,

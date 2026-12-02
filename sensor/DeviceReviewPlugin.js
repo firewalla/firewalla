@@ -1,0 +1,428 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict';
+
+const _ = require('lodash');
+const net = require('net');
+
+const log = require('../net2/logger.js')(__filename);
+const Sensor = require('./Sensor.js').Sensor;
+const fc = require('../net2/config.js');
+const rclient = require('../util/redis_manager.js').getRedisClient();
+const sclient = require('../util/redis_manager.js').getSubscriptionClient();
+const country = require('../extension/country/country.js');
+const AsyncLock = require('../vendor_lib/async-lock');
+const lock = new AsyncLock();
+const Alarm = require('../alarm/Alarm.js');
+const AM2 = require('../alarm/AlarmManager2.js');
+const am2 = new AM2();
+const HostManager = require('../net2/HostManager.js');
+const hostManager = new HostManager();
+
+const FEATURE_NAME = 'device_review';
+// publish a MAC to review that device now, or anything else to run a round now
+const RUN_CHANNEL = 'device_review:run';
+const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
+const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
+const ALARM_TYPE = 'ai_review';
+const LOCK_ROUND = 'device_review_round';
+const SAMPLE_IP_COUNT = 10;
+
+const COMMON_PORTS = [53, 80, 123, 443, 853, 993, 5223, 5228];
+const IOT_TYPES = ['camera', 'tv', 'printer', 'smart speaker', 'appliance', 'iot_default'];
+const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+
+const DEFAULTS = {
+  url: 'http://127.0.0.1:8787/v1/device/review',
+  timeout: 180,
+  interval: 3600,
+  devicesPerRound: 3,
+  windowHours: 6,
+  topCount: 20,
+  reviewCooldown: 86400,
+};
+
+// Every hour, picks a few devices, sums up what each did lately and asks an LLM whether anything looks wrong
+class DeviceReviewPlugin extends Sensor {
+  getSettings() {
+    return Object.assign({}, DEFAULTS, this.config);
+  }
+
+  async run() {
+    const settings = this.getSettings();
+    setInterval(() => {
+      this.runRound().catch((err) => {
+        log.error('Device review round failed', err);
+      });
+    }, settings.interval * 1000);
+
+    // for easy test
+    sclient.on('message', (channel, message) => {
+      if (channel !== RUN_CHANNEL) {
+        return;
+      }
+      const mac = (message || '').toUpperCase();
+      let job = null;
+      if (MAC_PATTERN.test(mac)) {
+        job = this.reviewDevice(mac);
+      } else {
+        job = this.runRound();
+      }
+      job.catch((err) => {
+        log.error('Device review on request failed', err);
+      });
+    });
+    sclient.subscribe(RUN_CHANNEL);
+  }
+
+  async runRound() {
+    if (!fc.isFeatureOn(FEATURE_NAME)) {
+      return;
+    }
+    // a round can take minutes; one asked for meanwhile is skipped, not queued, so rounds never pile up
+    if (lock.isBusy(LOCK_ROUND)) {
+      log.info('Skip a device review round, the last one is still running');
+      return;
+    }
+    await lock.acquire(LOCK_ROUND, async () => {
+      const macs = await this.pickDevices();
+      log.info(`Device review round on ${macs.length} devices: ${macs.join(', ')}`);
+      for (const mac of macs) {
+        await this.reviewDevice(mac).catch((err) => {
+          log.warn(`Failed to review ${mac}`, err.message);
+        });
+      }
+    });
+  }
+
+  // devices not reviewed lately, the ones with recent findings first, then IoT
+  async pickDevices() {
+    const settings = this.getSettings();
+    const candidates = [];
+    for (const host of hostManager.getActiveHosts()) {
+      const mac = host.o.mac;
+      const reviewedLately = await rclient.existsAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`);
+      if (reviewedLately) {
+        continue;
+      }
+      let score = 0;
+      const findingCount = await rclient.llenAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`);
+      if (findingCount > 0) {
+        score += 2;
+      }
+      if (IOT_TYPES.includes(this.getDeviceType(host))) {
+        score += 1;
+      }
+      candidates.push({ mac: mac, score: score });
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates.slice(0, settings.devicesPerRound).map((candidate) => candidate.mac);
+  }
+
+  getDeviceType(host) {
+    return _.get(host, ['o', 'detect', 'feedback', 'type']) || _.get(host, ['o', 'detect', 'type']) || null;
+  }
+
+  async reviewDevice(mac) {
+    if (!fc.isFeatureOn(FEATURE_NAME)) {
+      return;
+    }
+    const settings = this.getSettings();
+    const host = await hostManager.getIdentityOrHost(mac);
+    if (!host) {
+      log.info(`Skip review of ${mac}, unknown device`);
+      return;
+    }
+
+    const summary = await this.buildSummary(host);
+    // set before asking, so a slow or failed answer does not make the next round pick it again
+    await rclient.setAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`, String(Date.now() / 1000), 'EX', settings.reviewCooldown);
+    if (summary.totals.conns === 0) {
+      log.info(`Skip review of ${mac}, no connections in the last ${settings.windowHours} hours`);
+      return;
+    }
+
+    log.info(`Ask the LLM to review ${mac}: ${summary.totals.destinations} destinations, ${summary.flagged.length} flagged`);
+    const response = await fetch(settings.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary: summary }),
+      signal: AbortSignal.timeout(settings.timeout * 1000),
+    });
+    const answer = await response.json();
+    if (!response.ok) {
+      log.warn(`LLM answered ${response.status} for the review of ${mac}`, answer.error);
+      return;
+    }
+
+    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues`);
+    if (answer.verdict !== 'suspicious') {
+      return;
+    }
+    for (const issue of answer.issues) {
+      await this.sendAlarm(host, issue);
+    }
+  }
+
+  async buildSummary(host) {
+    const settings = this.getSettings();
+    const mac = host.o.mac;
+    const now = Date.now() / 1000;
+    const since = now - settings.windowHours * 3600;
+
+    // flow:conn:in holds the connections the device opened
+    const rawFlows = await rclient.zrangebyscoreAsync(`flow:conn:in:${mac}`, since, '+inf');
+    const groups = new Map();
+    let totalConns = 0;
+    let totalUp = 0;
+    let totalDown = 0;
+    for (const raw of rawFlows) {
+      let flow = null;
+      try {
+        flow = JSON.parse(raw);
+      } catch (err) {
+        continue;
+      }
+      const domains = Object.keys(flow.af || {});
+      let dest = flow.dh;
+      if (domains.length > 0) {
+        dest = domains[0];
+      }
+      if (!dest) {
+        continue;
+      }
+
+      let group = groups.get(dest);
+      if (!group) {
+        group = { dest: dest, hasDomain: domains.length > 0, ips: new Set(), ports: new Set(), conns: 0, up: 0, down: 0, times: [] };
+        groups.set(dest, group);
+      }
+      const conns = flow.ct || 1;
+      group.ips.add(flow.dh);
+      group.ports.add(flow.dp);
+      group.conns += conns;
+      group.up += flow.ob || 0;
+      group.down += flow.rb || 0;
+      group.times.push(flow.ts);
+
+      totalConns += conns;
+      totalUp += flow.ob || 0;
+      totalDown += flow.rb || 0;
+    }
+
+    const dap = await this.getDapInfo(mac);
+    const rows = [];
+    for (const group of groups.values()) {
+      rows.push(this.describeGroup(group, dap));
+    }
+
+    const flagged = [];
+    const unflagged = [];
+    for (const row of rows) {
+      if (row.tags.length > 0) {
+        flagged.push(row);
+      } else {
+        unflagged.push(row);
+      }
+    }
+    unflagged.sort((a, b) => (b.up + b.down) - (a.up + a.down));
+    const top = unflagged.slice(0, settings.topCount);
+    const rest = unflagged.slice(settings.topCount);
+    let restBytes = 0;
+    for (const row of rest) {
+      restBytes += row.up + row.down;
+    }
+
+    const recentFindings = [];
+    const rawFindings = await rclient.lrangeAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`, 0, 19);
+    for (const raw of rawFindings) {
+      try {
+        recentFindings.push(JSON.parse(raw));
+      } catch (err) {
+        // a broken entry only drops out of the summary
+      }
+    }
+
+    let firstSeen = null;
+    if (host.o.firstFoundTimestamp) {
+      firstSeen = new Date(Number(host.o.firstFoundTimestamp) * 1000).toISOString();
+    }
+
+    return {
+      device: {
+        mac: mac,
+        name: host.getReadableName(),
+        type: this.getDeviceType(host),
+        vendor: host.o.macVendor || null,
+        firstSeen: firstSeen,
+      },
+      window: `last ${settings.windowHours} hours`,
+      totals: { conns: totalConns, destinations: groups.size, up: totalUp, down: totalDown },
+      flagged: flagged,
+      top: top,
+      others: { count: rest.length, bytes: restBytes },
+      aca: recentFindings,
+      dap: dap ? { state: dap.state, usualDestinationCount: dap.usual.length } : null,
+    };
+  }
+
+  // one line per destination, with tags computed here so the LLM does not have to work them out
+  describeGroup(group, dap) {
+    const tags = [];
+    const ports = Array.from(group.ports).filter((port) => port !== undefined).sort((a, b) => a - b);
+
+    if (!group.hasDomain) {
+      tags.push('bareIp');
+    }
+    for (const port of ports) {
+      if (!COMMON_PORTS.includes(port)) {
+        tags.push('oddPort');
+        break;
+      }
+    }
+    const interval = this.findRegularInterval(group.times);
+    if (interval) {
+      tags.push(`regular:${interval}s`);
+    }
+    if (dap && !this.isUsual(group, dap.usual)) {
+      tags.push('newVsUsual');
+    }
+    if (group.up > 1024 * 1024 && group.up > group.down * 2) {
+      tags.push('bigUpload');
+    }
+
+    // a CDN domain can use dozens of addresses; a sample and the total tell the LLM as much
+    const allIps = Array.from(group.ips);
+    const sampleIps = allIps.slice(0, SAMPLE_IP_COUNT);
+    let destCountry = null;
+    if (sampleIps.length > 0 && net.isIP(sampleIps[0])) {
+      destCountry = country.getCountry(sampleIps[0]);
+    }
+    const times = group.times.slice().sort((a, b) => a - b);
+
+    return {
+      dest: group.dest,
+      sampleIps: sampleIps,
+      ipTotalCount: allIps.length,
+      country: destCountry,
+      ports: ports,
+      conns: group.conns,
+      up: group.up,
+      down: group.down,
+      first: new Date(times[0] * 1000).toISOString(),
+      last: new Date(times[times.length - 1] * 1000).toISOString(),
+      tags: tags,
+    };
+  }
+
+  // the typical gap in seconds when at least 80% of the gaps are within 20% of it, null otherwise
+  findRegularInterval(times) {
+    if (times.length < 6) {
+      return null;
+    }
+    const sorted = times.slice().sort((a, b) => a - b);
+    const gaps = [];
+    for (let i = 1; i < sorted.length; i++) {
+      gaps.push(sorted[i] - sorted[i - 1]);
+    }
+    const sortedGaps = gaps.slice().sort((a, b) => a - b);
+    const median = sortedGaps[Math.floor(sortedGaps.length / 2)];
+    // gaps under 5 seconds are bursts of one session, not a rhythm
+    if (median < 5) {
+      return null;
+    }
+    let close = 0;
+    for (const gap of gaps) {
+      if (Math.abs(gap - median) <= median * 0.2) {
+        close++;
+      }
+    }
+    if (close < gaps.length * 0.8) {
+      return null;
+    }
+    return Math.round(median);
+  }
+
+  // DAP's learned destinations for the device count as where it usually goes
+  isUsual(group, usual) {
+    for (const entry of usual) {
+      if (group.dest === entry || group.dest.endsWith(`.${entry}`)) {
+        return true;
+      }
+      if (group.ips.has(entry)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // the device's DAP state and what DAP learned it usually reaches, null when DAP has nothing on it
+  async getDapInfo(mac) {
+    const raw = await rclient.hgetAsync(`policy:mac:${mac}`, 'dap');
+    if (!raw) {
+      return null;
+    }
+    let dap = null;
+    try {
+      dap = JSON.parse(raw);
+    } catch (err) {
+      return null;
+    }
+    const ruleSet = dap.finalRuleSet || {};
+    const usual = [].concat(ruleSet.allowedDomains || [], ruleSet.allowedIPs || []);
+    if (usual.length === 0) {
+      return null;
+    }
+    return { state: dap.state || null, usual: usual };
+  }
+
+  // one alarm per issue the LLM raised: dest is where the device went, what is the sentence the user reads
+  async sendAlarm(host, issue) {
+    if (!am2.isCyberSecurityEnabled()) {
+      return;
+    }
+    const mac = host.o.mac;
+    const deviceFields = await am2.getDeviceAlarmFields({ ip: host.o.ipv4Addr, mac: mac, withIntf: true });
+    if (!deviceFields) {
+      log.info(`Skip the review alarm of ${mac}, no device fields`);
+      return;
+    }
+
+    const payload = Object.assign({}, deviceFields, {
+      'p.aca.type': ALARM_TYPE,
+      'p.aca.message': issue.what,
+      'p.aca.rule': 'device_review',
+      'p.aca.evidence': JSON.stringify({ severity: issue.severity, dest: issue.dest }),
+      'p.aca.dedup': `device_review:${mac}:${issue.dest}`,
+      'p.aca.skipPolicyMatch': true,
+    });
+    if (net.isIP(issue.dest)) {
+      payload['p.dest.ip'] = issue.dest;
+    } else {
+      payload['p.dest.name'] = issue.dest;
+    }
+
+    const alarm = new Alarm.AcaAlarm(Date.now() / 1000, deviceFields['p.device.ip'], payload);
+    const saved = await am2.enqueueAlarm(alarm);
+    if (!saved) {
+      log.warn(`Failed to enqueue the review alarm of ${mac} about ${issue.dest}`);
+      return;
+    }
+    log.info(`Alarm ${ALARM_TYPE} of ${mac} about ${issue.dest}: ${issue.what}`);
+  }
+}
+
+module.exports = DeviceReviewPlugin;

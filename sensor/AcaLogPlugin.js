@@ -40,6 +40,11 @@ const DEFAULT_COOLDOWN = 3600;
 const COOLDOWN_KEY_PREFIX = 'aca:cooldown:';
 const EVENT_TYPE = 'aca_finding';
 
+// every finding of a device, newest first, read by DeviceReviewPlugin
+const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
+const RECENT_FINDINGS_MAX = 50;
+const RECENT_FINDINGS_TTL = 86400;
+
 // Turns abnormal connection findings into alarms and events: zssids writes them to aca.log, dap publishes them
 class AcaLogPlugin extends Sensor {
   constructor(config) {
@@ -241,8 +246,37 @@ class AcaLogPlugin extends Sensor {
   async addCloudInfo(context) {
   }
 
-  // Reserved: keep per-device counts of recent findings in context.summary
+  // Keeps every finding of the device for a day, whatever the rules decide, and puts the recent kinds in context.summary
   async updateDeviceSummary(context) {
+    const finding = context.finding;
+    const key = `${RECENT_FINDINGS_KEY_PREFIX}${context.device.id}`;
+    const entry = _.omitBy({
+      ts: finding.ts,
+      type: finding.type,
+      msg: finding.msg,
+      dst: finding.dst,
+      dst_p: finding.dst_p,
+      domain: finding.domain,
+    }, _.isNil);
+
+    await rclient.lpushAsync(key, JSON.stringify(entry));
+    await rclient.ltrimAsync(key, 0, RECENT_FINDINGS_MAX - 1);
+    await rclient.expireAsync(key, RECENT_FINDINGS_TTL);
+
+    const recentTypes = [];
+    const rawEntries = await rclient.lrangeAsync(key, 0, -1);
+    for (const raw of rawEntries) {
+      try {
+        const type = JSON.parse(raw).type;
+        if (!recentTypes.includes(type)) {
+          recentTypes.push(type);
+        }
+      } catch (err) {
+        // a broken entry only drops out of the summary
+      }
+    }
+    context.summary.recentTypes = recentTypes;
+    context.summary.recentCount = rawEntries.length;
   }
 
   // the first rule whose conditions all hold: a list means one of its values, anything else an exact value
