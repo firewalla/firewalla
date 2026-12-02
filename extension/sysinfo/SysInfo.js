@@ -933,6 +933,8 @@ async function isUsbWifi(id, name, device) {
 // which types of USB accessories are plugged into the box. bluetooth and wifi dongles are
 // reported with their id and product string, anything else is only counted as "other"
 async function readUsbInfo() {
+  if (!platform.isUsbAccessorySupported())
+    return null;
   const output = await execFile("lsusb", []).then((result) => result.stdout).catch((err) => {
     if (!lsusbFailed) { // this is retried on every refresh, only complain about it once
       lsusbFailed = true;
