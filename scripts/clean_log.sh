@@ -64,6 +64,21 @@ hard_clean() {
     sudo find /log/forever/ /log/firewalla/ /log/redis/ -type f -size +1M -exec truncate -s 0 {} \;
 }
 
+clean_stale_mei() {
+    # docker-compose v1 (u18) unpacks ~39MB into /tmp/_MEI* per run and leaves it behind when killed.
+    # skip right after boot: /tmp starts empty and a clock step could make a fresh dir look old
+    (( $(cut -d. -f1 /proc/uptime) > 1800 )) || return
+    sudo -n true 2>/dev/null || return
+    # a running compose has its dir mapped; match in memory, as /tmp may be full (here-strings use temp files)
+    local in_use d
+    in_use=$(sudo grep -ohs '/tmp/_MEI[A-Za-z0-9]*' /proc/[0-9]*/maps)
+    while IFS= read -r -d '' d; do
+        [[ $'\n'"$in_use"$'\n' == *$'\n'"$d"$'\n'* ]] && continue
+        loginfo "remove stale $d"
+        sudo rm -rf -- "$d"
+    done < <(sudo find /tmp -mindepth 1 -maxdepth 1 -type d -regex '/tmp/_MEI[A-Za-z0-9]+' -mmin +10 -print0)
+}
+
 # ----------------------------------------------------------------------------
 # MAIN goes here
 # ----------------------------------------------------------------------------
@@ -77,6 +92,8 @@ sudo find "$blog_dir" -type f -regex '.*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0
 sudo find "$blog_dir" -type f -regex '.*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/conn_long.*$' -mmin +480 -delete
 # remove old directories, non-empty directories will not be removed by rmdir
 sudo find "$blog_dir" -type d -regex '.*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$' ! -name $(date +"%Y-%m-%d") -exec rmdir '{}' ';' 2>/dev/null
+
+clean_stale_mei
 
 use_percent=$( df --output=pcent /log | tail -1 | tr -d ' %' )
 loginfo "/log usage at ${use_percent}%"
