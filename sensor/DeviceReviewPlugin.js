@@ -36,6 +36,8 @@ const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
 const RUN_CHANNEL = 'device_review:run';
 const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
+// issues already raised for a device, one field per destination, so a later review does not raise them again
+const REPORTED_KEY_PREFIX = 'device_review:reported:';
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
 const ALARM_TYPE = 'ai_review';
 const LOCK_ROUND = 'device_review_round';
@@ -53,6 +55,7 @@ const DEFAULTS = {
   windowHours: 6,
   topCount: 20,
   reviewCooldown: 86400,
+  reportedTtl: 604800,
 };
 
 // Every hour, picks a few devices, sums up what each did lately and asks an LLM whether anything looks wrong
@@ -154,6 +157,11 @@ class DeviceReviewPlugin extends Sensor {
       log.info(`Skip review of ${mac}, no connections in the last ${settings.windowHours} hours`);
       return;
     }
+    // nothing tagged and no detector finding: almost always a normal device, not worth an LLM call
+    if (summary.flagged.length === 0 && summary.aca.length === 0) {
+      log.info(`Skip review of ${mac}, nothing flagged among ${summary.totals.destinations} destinations`);
+      return;
+    }
 
     log.info(`Ask the LLM to review ${mac}: ${summary.totals.destinations} destinations, ${summary.flagged.length} flagged`);
     const response = await fetch(settings.url, {
@@ -172,9 +180,45 @@ class DeviceReviewPlugin extends Sensor {
     if (answer.verdict !== 'suspicious') {
       return;
     }
+    const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
     for (const issue of answer.issues) {
-      await this.sendAlarm(host, issue);
+      // the summary told the LLM what was raised before, this makes sure it is not raised twice anyway
+      const reportedBefore = await rclient.hexistsAsync(reportedKey, issue.dest);
+      if (reportedBefore) {
+        log.info(`Skip the review issue of ${mac} about ${issue.dest}, raised before`);
+        continue;
+      }
+      const sent = await this.sendAlarm(host, issue);
+      if (!sent) {
+        continue;
+      }
+      const record = { what: issue.what, severity: issue.severity, ts: Date.now() / 1000 };
+      await rclient.hsetAsync(reportedKey, issue.dest, JSON.stringify(record));
+      await rclient.expireAsync(reportedKey, settings.reportedTtl);
     }
+  }
+
+  // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
+  async getReportedIssues(mac) {
+    const rawIssues = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
+    const issues = [];
+    if (!rawIssues) {
+      return issues;
+    }
+    for (const dest of Object.keys(rawIssues)) {
+      try {
+        const record = JSON.parse(rawIssues[dest]);
+        issues.push({
+          dest: dest,
+          what: record.what,
+          severity: record.severity,
+          raisedAt: new Date(record.ts * 1000).toISOString(),
+        });
+      } catch (err) {
+        // a broken record only drops out of the summary
+      }
+    }
+    return issues;
   }
 
   async buildSummary(host) {
@@ -276,6 +320,7 @@ class DeviceReviewPlugin extends Sensor {
       others: { count: rest.length, bytes: restBytes },
       aca: recentFindings,
       dap: dap ? { state: dap.state, usualDestinationCount: dap.usual.length } : null,
+      alreadyReported: await this.getReportedIssues(mac),
     };
   }
 
@@ -392,13 +437,13 @@ class DeviceReviewPlugin extends Sensor {
   // one alarm per issue the LLM raised: dest is where the device went, what is the sentence the user reads
   async sendAlarm(host, issue) {
     if (!am2.isCyberSecurityEnabled()) {
-      return;
+      return false;
     }
     const mac = host.o.mac;
     const deviceFields = await am2.getDeviceAlarmFields({ ip: host.o.ipv4Addr, mac: mac, withIntf: true });
     if (!deviceFields) {
       log.info(`Skip the review alarm of ${mac}, no device fields`);
-      return;
+      return false;
     }
 
     const payload = Object.assign({}, deviceFields, {
@@ -419,9 +464,10 @@ class DeviceReviewPlugin extends Sensor {
     const saved = await am2.enqueueAlarm(alarm);
     if (!saved) {
       log.warn(`Failed to enqueue the review alarm of ${mac} about ${issue.dest}`);
-      return;
+      return false;
     }
     log.info(`Alarm ${ALARM_TYPE} of ${mac} about ${issue.dest}: ${issue.what}`);
+    return true;
   }
 }
 

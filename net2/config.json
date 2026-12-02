@@ -956,7 +956,8 @@
       "devicesPerRound": 3,
       "windowHours": 6,
       "topCount": 20,
-      "reviewCooldown": 86400
+      "reviewCooldown": 86400,
+      "reportedTtl": 604800
     },
     "WireGuardPlugin": {},
     "NewDeviceTagSensor": {},
