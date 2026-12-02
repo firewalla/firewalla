@@ -229,6 +229,8 @@ class PolicyManager2 {
     })
 
     this.queue.on('failed', (job, err) => {
+      // a deleted policy is already logged as a warning by the job itself
+      if (err.message === "Policy not exist") return;
       log.error(`Job ${job.id} ${JSON.stringify(job.data)} failed with error ${err.message}`);
     });
 
@@ -252,7 +254,11 @@ class PolicyManager2 {
             log.verbose("START ENFORCING POLICY", policy.pid, action);
             await this.enforce(policy)
           } catch (err) {
-            log.error("enforce policy failed", err, policy)
+            // deleted while the job was queued, expected when a delete races an enable
+            if (err.message === "Policy not exist")
+              log.warn(`Policy ${policy.pid} was deleted before enforcement, skip`);
+            else
+              log.error("enforce policy failed", err, policy)
           } finally {
             log.verbose("COMPLETE ENFORCING POLICY", policy.pid, action);
           }
@@ -295,7 +301,8 @@ class PolicyManager2 {
               }
 
               await this.enforce(policy).catch(async (err) => {
-                if (oldPolicyUnenforced) {
+                // a deleted policy has nothing to restore
+                if (oldPolicyUnenforced && err.message !== "Policy not exist") {
                   // replacement failed after the old policy was already torn down; restore it so
                   // runtime enforcement doesn't diverge from the still-persisted old policy state
                   await this.enforce(oldPolicy).catch(rollbackErr => {
@@ -306,7 +313,11 @@ class PolicyManager2 {
               });
             }
           } catch (err) {
-            log.error("reenforce policy failed:", err, policy)
+            if (err.message === "Policy not exist")
+              log.warn(`Policy ${policy.pid} was deleted before reenforcement, skip`);
+            else
+              log.error("reenforce policy failed:", err, policy)
+            // still fail the job: enforceOnQueue callers must not go on writing to a deleted policy
             throw err;
           } finally {
             log.info("COMPLETE ENFORCING POLICY", policy.pid, action);
@@ -480,6 +491,12 @@ class PolicyManager2 {
     }
   }
 
+  async _hmsetIfExists(policyKey, policy) {
+    const written = await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyKey, ..._.flatten(Object.entries(policy.redisfy())));
+    if (written != 1)
+      throw new Error("Policy not exist");
+  }
+
   // TODO: A better solution will be we always provide full policy data on calling this (requires mobile app update)
   // it's hard to keep sanity dealing with partial update and redis in the same time
   async updatePolicyAsync(policy) {
@@ -489,9 +506,7 @@ class PolicyManager2 {
     const policyKey = policyPrefix + policy.pid;
 
     if (policy instanceof Policy) {
-      const written = await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyKey, ..._.flatten(Object.entries(policy.redisfy())));
-      if (written != 1)
-        throw new Error("Policy not exist");
+      await this._hmsetIfExists(policyKey, policy);
       return;
     }
 
@@ -516,7 +531,7 @@ class PolicyManager2 {
       }
     }
 
-    await rclient.hmsetAsync(policyKey, merged.redisfy());
+    await this._hmsetIfExists(policyKey, merged);
 
     const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
       "remote", "remoteType", "local", "localType", "localPort", "remotePort", "protocol",
@@ -1653,17 +1668,16 @@ class PolicyManager2 {
   }
 
   async _removeActivatedTime(policy) {
-
-    const p = await this.getPolicy(policy.pid);
-
-    if (!p) { // no need to update policy if policy is already deleted
+    try {
+      await this.updatePolicyAsync({
+        pid: policy.pid,
+        activatedTime: ""
+      })
+    } catch (err) {
+      // already deleted, nothing to update; the caller must still tear the rule down
+      if (err.message !== "Policy not exist") throw err;
       return;
     }
-
-    await this.updatePolicyAsync({
-      pid: policy.pid,
-      activatedTime: ""
-    })
 
     delete policy.activatedTime;
     return policy;
