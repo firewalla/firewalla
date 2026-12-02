@@ -38,6 +38,14 @@ const HMSET_IF_EXISTS_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 redis.call('HMSET', KEYS[1], unpack(ARGV))
 return 1`;
+// hit count and the latest hit time of a policy, only while it exists; lastHitTs never goes back
+const ADD_HIT_STATS_IF_EXISTS_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HINCRBY', KEYS[1], 'hitCount', ARGV[1])
+local cur = tonumber(redis.call('HGET', KEYS[1], 'lastHitTs') or '0') or 0
+local ts = tonumber(ARGV[2])
+if ts and ts > cur then redis.call('HSET', KEYS[1], 'lastHitTs', ARGV[2]) end
+return 1`;
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_POLICY_ID = "LOCK_POLICY_ID";
@@ -491,9 +499,22 @@ class PolicyManager2 {
     }
   }
 
-  async _hmsetIfExists(policyKey, policy) {
-    const written = await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyKey, ..._.flatten(Object.entries(policy.redisfy())));
-    if (written != 1)
+  // writes the fields only while the policy exists, so a deleted policy is never recreated, not even in part
+  async updateFieldsIfExists(pid, fields) {
+    return await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields))) == 1;
+  }
+
+  // same as updateFieldsIfExists, queued on a batch; its result is 1 if written, 0 if the policy is gone
+  batchUpdateFieldsIfExists(batch, pid, fields) {
+    batch.eval(HMSET_IF_EXISTS_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields)));
+  }
+
+  batchAddHitStatsIfExists(batch, pid, count, lastHitTs) {
+    batch.eval(ADD_HIT_STATS_IF_EXISTS_LUA, 1, policyPrefix + pid, count, lastHitTs);
+  }
+
+  async _hmsetIfExists(policy) {
+    if (!await this.updateFieldsIfExists(policy.pid, policy.redisfy()))
       throw new Error("Policy not exist");
   }
 
@@ -506,7 +527,7 @@ class PolicyManager2 {
     const policyKey = policyPrefix + policy.pid;
 
     if (policy instanceof Policy) {
-      await this._hmsetIfExists(policyKey, policy);
+      await this._hmsetIfExists(policy);
       return;
     }
 
@@ -531,7 +552,7 @@ class PolicyManager2 {
       }
     }
 
-    await this._hmsetIfExists(policyKey, merged);
+    await this._hmsetIfExists(merged);
 
     const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
       "remote", "remoteType", "local", "localType", "localPort", "remotePort", "protocol",
@@ -703,7 +724,7 @@ class PolicyManager2 {
       const batch = rclient.batch() // we don't really need transaction here
       for (const key of chunk) {
         batch.hdel(key, "hitCount", "lastHitTs", "lastHitFlow");
-        batch.hset(key, "statsResetTs", resetTime);
+        this.batchUpdateFieldsIfExists(batch, key.substring(policyPrefix.length), { statsResetTs: resetTime });
       }
       await batch.execAsync()
     }
@@ -803,13 +824,7 @@ class PolicyManager2 {
 
   // for autoblock revalidation dry run only
   async markAsShouldDelete(policyID) {
-    const policy = await this.getPolicy(policyID);
-
-    if (!policy) {
-      return;
-    }
-
-    return rclient.hsetAsync(this.getPolicyKey(policyID), "shouldDelete", "1");
+    return this.updateFieldsIfExists(policyID, { shouldDelete: "1" });
   }
 
   async deletePolicy(policyID) {
@@ -902,7 +917,10 @@ class PolicyManager2 {
         }
         // rule targets NOT only deleted devices
         else {
-          await rclient.hsetAsync('policy:' + rule.pid, 'scope', JSON.stringify(reducedScope));
+          if (!await this.updateFieldsIfExists(rule.pid, { scope: JSON.stringify(reducedScope) })) {
+            log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing scope`);
+            continue;
+          }
           changed = true;
           const newRule = await this.getPolicy(rule.pid)
 
@@ -966,8 +984,10 @@ class PolicyManager2 {
               return false;
             });
             if (reenforced) {
-              await rclient.hsetAsync('policy:' + rule.pid, 'tag', JSON.stringify(reducedTag));
-              log.info('remove tag from policy:' + rule.pid, tag);
+              if (await this.updateFieldsIfExists(rule.pid, { tag: JSON.stringify(reducedTag) }))
+                log.info('remove tag from policy:' + rule.pid, tag);
+              else
+                log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing tag`, tag);
             }
           }
         }
