@@ -49,6 +49,11 @@ class Platform {
     return [];
   }
 
+  // whether USB accessories (bluetooth/wifi dongles) are supported, gates the USB listing
+  isUsbAccessorySupported() {
+    return true;
+  }
+
   async getNicStates() {
     const nics = this.getAllNicNames();
     const result = {};

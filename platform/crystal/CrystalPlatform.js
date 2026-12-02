@@ -191,6 +191,11 @@ class CrystalPlatform extends Platform {
     return true;
   }
 
+  // the USB bus belongs to the x86 host, e.g. its built-in bluetooth, not to accessories
+  isUsbAccessorySupported() {
+    return false;
+  }
+
   getDNSFlowRetentionTimeMultiplier() {
     return 24;
   }
