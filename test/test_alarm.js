@@ -25,6 +25,7 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const intelLoader = require('../intel/IntelLoader.js');
 const { getPreferredName } = require('../util/util.js')
+const _ = require('lodash');
 
 
 describe('Test localization', function(){
@@ -169,3 +170,51 @@ describe('Test generation', () => {
      expect(alarm['p.device.name']).to.be.equal(getPreferredName(host.o))
    })
 })
+
+describe('Test msp alarm', () => {
+  const payload = {
+    "type": "customized_msp", "p.notif.title": "Suspicious login", "p.notif.message": "3 failed admin logins in 5 minutes",
+    "p.msp.ext.type": "nas_login", "p.msp.ext.id": "evt-1", "p.msp.ext.rule": "r-12", "p.device.ip": "192.168.1.20"
+  };
+
+  it('pushes the title and message as is', () => {
+    const alarm = am2._genAlarm(payload);
+    expect(alarm.type).to.be.equal('ALARM_CUSTOMIZED_MSP');
+    expect(alarm.plainNotification()).to.be.eql({ title: 'Suspicious login', body: '3 failed admin logins in 5 minutes' });
+    expect(am2.jsonToAlarm(JSON.parse(JSON.stringify(alarm))).message).to.be.equal('3 failed admin logins in 5 minutes');
+    expect(new Alarm.CustomizedAlarm(Date.now()/1000, null, {}).plainNotification()).to.be.null;
+  });
+
+  it('keeps MSP text that looks like JSON as a string', () => {
+    const raw = JSON.parse(JSON.stringify(am2._genAlarm(Object.assign({}, payload, {
+      "p.notif.message": '{"error":"permission denied"}', "p.msp.ext.rule": '["r-12"]', "p.msp.ext.note": "undefined"
+    }))));
+    const alarm = am2.jsonToAlarm(raw);
+    expect(alarm.plainNotification().body).to.be.equal('{"error":"permission denied"}');
+    expect(alarm.message).to.be.equal('{"error":"permission denied"}');
+    expect(alarm["p.msp.ext.rule"]).to.be.equal('["r-12"]');
+    expect(alarm["p.msp.ext.note"]).to.be.equal('undefined');
+  });
+
+  it('is a duplicate only for the same type, id and device', () => {
+    const alarm = am2._genAlarm(payload);
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.rule": "r-13" })))).to.be.true;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.id": "evt-2" })))).to.be.false;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.device.ip": "192.168.1.21" })))).to.be.false;
+  });
+
+  it('needs no device', async () => {
+    const alarm = am2._genAlarm(_.omit(payload, ['p.device.ip']));
+    await am2.enrichDeviceInfo(alarm);
+    expect(am2.validateAlarm(alarm)).to.be.true;
+  });
+
+  it('is muted by its msp type from the ignore action', async () => {
+    const alarm = am2._genAlarm(payload);
+    const e = await am2.createException(alarm, { type: "mspExtType" });
+    expect(e["p.msp.ext.type"]).to.be.equal('nas_login');
+    expect(e["p.msp.ext.id"]).to.be.undefined;
+    expect(e.match(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.id": "evt-2" })))).to.be.true;
+    expect(e.match(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.type": "vpn_down" })))).to.be.false;
+  });
+});

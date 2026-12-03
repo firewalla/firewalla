@@ -1452,6 +1452,7 @@ module.exports = class {
       }
 
       for (const key of Object.keys(obj)) {
+        if (obj.isRawStringKey(key)) continue;
         const value = obj[key];
         // try to convert string of JSON object/array to JSON format
         if (_.isString(value) && (validator.isJSON(value) || value === "undefined")) {
@@ -2430,6 +2431,8 @@ module.exports = class {
     const ignoreAlarmTypes = ['ALARM_SCREEN_TIME', 'ALARM_DUAL_WAN', 'ALARM_VPN_CLIENT_CONNECTION'];
     if (ignoreAlarmTypes.includes(alarm.type)) return alarm;
     let deviceIP = alarm["p.device.ip"];
+    // a box-level MSP alarm has no device
+    if (alarm.type === "ALARM_CUSTOMIZED_MSP" && !deviceIP) return alarm;
     if (!deviceIP) {
       throw new Error("requiring p.device.ip");
     }
@@ -2708,6 +2711,10 @@ module.exports = class {
               i_type = userInput.type;
               i_target = userInput.target;
               break;
+            case "mspExtType":
+              i_type = "mspExtType";
+              i_target = alarm["p.msp.ext.type"];
+              break;
             default:
               break
           }
@@ -2739,6 +2746,10 @@ module.exports = class {
         e["p.device.mac"] = alarm["p.device.mac"];
         e["target_name"] = alarm["p.device.name"];
         e["target_ip"] = alarm["p.device.ip"];
+        break;
+      case "mspExtType":
+        e["p.msp.ext.type"] = i_target;
+        e["target_name"] = i_target;
         break;
       case "acaType":
         e["p.aca.type"] = alarm["p.aca.type"];

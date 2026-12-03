@@ -242,6 +242,16 @@ class Alarm {
     return [];
   }
 
+  // {title, body} pushed as plain text, null for loc keys
+  plainNotification() {
+    return null;
+  }
+
+  // not decoded as JSON on load
+  isRawStringKey(key) {
+    return false;
+  }
+
   cloudAction() {
     const decision = this["p.cloud.decision"];
     switch (decision) {
@@ -577,6 +587,36 @@ class CustomizedSecurityAlarm extends SenderCooldownAlarm {
     if (username)
       result.push(username);
     return result;
+  }
+}
+
+// title and message come from MSP
+class CustomizedMspAlarm extends SenderCooldownAlarm {
+  constructor(timestamp, device, info) {
+    super("ALARM_CUSTOMIZED_MSP", timestamp, device, info);
+    this["p.showMap"] = false;
+  }
+
+  // MSP already decided on it
+  needCloudArbitration() {
+    return false;
+  }
+
+  keysToCompareForDedup() {
+    return ["p.msp.ext.type", "p.msp.ext.id", "p.device.ip"];
+  }
+
+  requiredKeys() {
+    return ["p.notif.title", "p.notif.message", "p.msp.ext.type", "p.msp.ext.id"];
+  }
+
+  // MSP text stays as is
+  isRawStringKey(key) {
+    return key === "message" || key.startsWith("p.notif.") || key.startsWith("p.msp.ext.");
+  }
+
+  plainNotification() {
+    return { title: this["p.notif.title"], body: this["p.notif.message"] };
   }
 }
 
@@ -1992,7 +2032,8 @@ const classMapping = {
   ALARM_SURICATA_NOTICE: SuricataNoticeAlarm.prototype,
   ALARM_ACA: AcaAlarm.prototype,
   ALARM_CUSTOMIZED: CustomizedAlarm.prototype,
-  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype
+  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype,
+  ALARM_CUSTOMIZED_MSP: CustomizedMspAlarm.prototype
 }
 
 module.exports = {
@@ -2014,6 +2055,7 @@ module.exports = {
   SpoofingDeviceAlarm,
   CustomizedAlarm,
   CustomizedSecurityAlarm,
+  CustomizedMspAlarm,
   VPNClientConnectionAlarm,
   VPNRestoreAlarm,
   VPNDisconnectAlarm,
