@@ -66,6 +66,22 @@ class EventRequestApi {
         }
     }
 
+    // an action event that netbot in FireApi may also push as a notification, see getNotifEvent there
+    async addNotifiedActionEvent(action_type, action_value, labels, ts = Date.now()) {
+        await this.addActionEvent(action_type, action_value, labels, ts);
+        require('../sensor/SensorEventManager.js').getInstance().sendEventToFireApi({
+            type: "Event:NewEvent",
+            message: "A new event is generated",
+            event: {
+                "ts": ts,
+                "event_type": "action",
+                "action_type": action_type,
+                "action_value": action_value,
+                "labels": labels
+            },
+        });
+    }
+
     // resolves to whether the event was published, a failure is logged and not thrown
     async addActionEvent(action_type,action_value,labels=null, ts=Date.now()) {
         log.debug("add action event");
