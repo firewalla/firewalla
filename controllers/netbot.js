@@ -2359,7 +2359,7 @@ class netBot extends ControllerBot {
         options.localAudit = true
       }
       promises.push(flowTool.prepareRecentFlows(_.omit(options, ['queryall']))
-        .then( results => { jsonobj.flows = { recent: results }; })
+        .then( results => { jsonobj.flows = Object.assign(jsonobj.flows || {}, { recent: results }); })
       )
     }
 
