@@ -33,8 +33,11 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
+const aiAdvisor = require('../alarm/AiAdvisor.js');
 
 const FEATURE_NAME = 'aca';
+// ask the LLM about findings no learned rule covers
+const ASK_AI_FEATURE_NAME = 'aca_ask_ai';
 const DEFAULT_LOG_FILE = '/blog/current/aca.log';
 const DEFAULT_COOLDOWN = 3600;
 const COOLDOWN_KEY_PREFIX = 'aca:cooldown:';
@@ -108,7 +111,7 @@ class AcaLogPlugin extends Sensor {
     const learnedRule = this.findRule(context, await this.loadLearnedRules());
     let rule = defaultRule;
     if (learnedRule) {
-      // a learned rule only changes the action; switch, cooldown and dedup stay those of the default rule it refines
+      // a learned rule changes the action; cooldown and dedup stay those of the default rule it refines
       log.info(`Learned rule ${learnedRule.name} decides ${finding.type} of ${context.device.id}: ${learnedRule.action}`);
       rule = Object.assign({}, defaultRule, {
         name: learnedRule.name,
@@ -123,8 +126,8 @@ class AcaLogPlugin extends Sensor {
       log.warn(`Rule ${rule.name} has an unknown action ${rule.action}`);
       return;
     }
-    // each kind of finding has its own switch under the aca feature
-    if (rule.feature && !fc.isFeatureOn(rule.feature)) {
+    // each kind of finding has its own switch under the aca feature; a learned rule is about one case, so the switch of its kind does not hold it back
+    if (!learnedRule && rule.feature && !fc.isFeatureOn(rule.feature)) {
       return;
     }
     // alarms follow the cyber security switch, checked before the cooldown so turning it on again is not held back
@@ -151,6 +154,13 @@ class AcaLogPlugin extends Sensor {
       // nothing went out, so the next finding of the same kind may try again
       await rclient.delAsync(cooldownKey).catch(() => {});
       throw err;
+    }
+
+    // 6. A default rule raised an alarm no learned rule covers: ask the LLM in the background, so next time a rule decides
+    if (!learnedRule && rule.action === 'alarm' && fc.isFeatureOn(ASK_AI_FEATURE_NAME)) {
+      aiAdvisor.adviseOnFinding(context, defaultRule).catch((err) => {
+        log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}`, err.message);
+      });
     }
   }
 

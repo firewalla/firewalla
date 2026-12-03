@@ -104,6 +104,10 @@ class AiRuleManager {
     return record;
   }
 
+  isAiSignature(sid) {
+    return Number(sid) > IDS_SID_BASE;
+  }
+
   async getRules() {
     const rawRecords = await rclient.hgetallAsync(RULES_KEY);
     const records = [];

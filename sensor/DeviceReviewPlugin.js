@@ -31,7 +31,7 @@ const AM2 = require('../alarm/AlarmManager2.js');
 const am2 = new AM2();
 const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
-const aiRuleManager = require('../alarm/AiRuleManager.js');
+const aiAdvisor = require('../alarm/AiAdvisor.js');
 
 const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
@@ -49,8 +49,6 @@ const IOT_TYPES = ['camera', 'tv', 'printer', 'smart speaker', 'appliance', 'iot
 const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 
 const DEFAULTS = {
-  url: 'http://127.0.0.1:8787/v1/device/review',
-  timeout: 180,
   interval: 3600,
   devicesPerRound: 3,
   windowHours: 6,
@@ -164,29 +162,9 @@ class DeviceReviewPlugin extends Sensor {
       return;
     }
 
-    log.info(`Ask the LLM to review ${mac}: ${summary.totals.destinations} destinations, ${summary.flagged.length} flagged`);
-    const response = await fetch(settings.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ summary: summary }),
-      signal: AbortSignal.timeout(settings.timeout * 1000),
-    });
-    const answer = await response.json();
-    if (!response.ok) {
-      log.warn(`LLM answered ${response.status} for the review of ${mac}`, answer.error);
-      return;
-    }
-
-    const rules = answer.rules || [];
-    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, ${rules.length} rules`);
-
-    // rules come with any verdict: a normal device can still teach a layer what to leave alone
-    if (rules.length > 0) {
-      const records = await aiRuleManager.applyRules(rules, { source: 'device_review', device: mac });
-      log.info(`Applied ${records.length} of ${rules.length} rules from the review of ${mac}`);
-    }
-
-    if (answer.verdict !== 'suspicious') {
+    // the advisor asks the LLM and writes its rules; the issues are this plugin's to raise
+    const answer = await aiAdvisor.adviseOnReview(summary);
+    if (!answer || answer.verdict !== 'suspicious') {
       return;
     }
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
