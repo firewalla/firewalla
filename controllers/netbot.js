@@ -1511,14 +1511,6 @@ class netBot extends ControllerBot {
           nextTs: logs.length ? logs[logs.length - 1].ts : null
         }
       }
-      case "topFlows": {
-        //  count: tox x flows
-        //  target: mac address || intf:uuid || tag:tagId
-        const value = msg.data.value;
-        const count = value && value.count || 50;
-        const flows = await this.hostManager.loadStats({}, msg.target, count);
-        return { flows: flows };
-      }
       case "blockStatsAggr": {
         //  value.begin/value.end: time range in seconds used to query block stats time slots,
         //  begin included, end excluded, end defaults to now if not given
@@ -4368,7 +4360,6 @@ class netBot extends ControllerBot {
 
               if (!data.apiVer || data.apiVer <= 2) {
                 options.legacyLocalBlock = true;
-                options.legacySystemFlows = true;
               } else {
                 const metrics = [];
                 if (data.stats) {

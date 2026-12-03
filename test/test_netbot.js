@@ -572,7 +572,7 @@ describe('test get stats', function() {
     }
 
     resp = await call({mtype:'init', type:'jsonmsg', data:{apiVer: 2, local: true}})
-    expect(resp).to.have.property('systemFlows')
+    expect(resp).to.not.have.property('systemFlows')
 
     for (const ts of this.tsKeys) {
       for (const s in this.switchMetricMap) {
