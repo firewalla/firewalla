@@ -38,6 +38,7 @@ const rclient = require('../util/redis_manager.js').getRedisClient();
 const DomainTrie = require('../util/DomainTrie.js');
 const _ = require('lodash');
 const suffixList = require('../vendor_lib/publicsuffixlist/suffixList');
+const asn = require('../extension/asn/asn.js');
 
 function formatBytes(bytes, decimals) {
   if (bytes == 0) return '0 Bytes';
@@ -198,6 +199,9 @@ class DestInfoIntel extends Intel {
         alarm["p.dest.country"] = loc.country; // FIXME: need complete location info
       }
     }
+
+    const destASN = asn.getASN(destIP);
+    if (destASN) alarm["p.dest.asn"] = destASN;
 
     return alarm;
   }

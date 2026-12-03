@@ -1827,8 +1827,6 @@ module.exports = class HostManager extends Monitorable {
       execFile("sudo", ["systemctl", "is-active", "firekick"]).then(() => json.isBindingOpen = 1).catch(() => json.isBindingOpen = 0),
     ];
 
-    if (options.legacySystemFlows)
-      requiredPromises.push(this.loadStats(json))
     if (platform.isAuditLogSupported())
       requiredPromises.push(this.dailyInboundBlockStatsForInit(json))
 
@@ -3389,79 +3387,6 @@ module.exports = class HostManager extends Monitorable {
     stats.ipB = Object.entries(tsMap).map(([ts, v]) => [Number(ts), v]).sort(([a], [b]) => a - b)
   }
 
-  // Deprecating, MSP no longer needs this after 2.7.0
-  async loadStats(json={}, target='', count=50) {
-    target = target == '0.0.0.0' ? '' : target;
-    const systemFlows = {};
-
-    const keys = ['upload', 'download', 'ipB', 'dnsB'];
-
-    for (const key of keys) {
-      const lastSumKey = target ? `lastsumflow:${target}:${key}` : `lastsyssumflow:${key}`;
-      const realSumKey = await rclient.getAsync(lastSumKey);
-      if (!realSumKey) {
-        continue;
-      }
-
-      const elements = target ? realSumKey.replace(`${target}:`,'').split(":") : realSumKey.split(":");
-      if (elements.length !== 4) {
-        continue;
-      }
-
-      const begin = elements[2];
-      const end = elements[3];
-
-      const traffic = await flowAggrTool.getTopSumFlowByKeyAndDestination(realSumKey, key, count);
-
-      const enriched = (await asyncNative.mapLimit(traffic, 50, (flow) => {
-        if (key != 'dnsB')
-          flow.country = country.getCountry(flow.ip);
-        return flow
-      })).sort((a, b) => {
-        return b.count - a.count;
-      });
-
-      systemFlows[key] = {
-        begin,
-        end,
-        flows: enriched
-      }
-    }
-
-    const actitivityKeys = ['app', 'category'];
-
-    for (const key of actitivityKeys) {
-
-      const lastSumKey = target ? `lastsumflow:${target}:${key}` : `lastsumflow:${key}`;
-      const realSumKey = await rclient.getAsync(lastSumKey);
-      if (!realSumKey) {
-        continue;
-      }
-
-      const elements = target ? realSumKey.replace(`${target}:`,'').split(":") : realSumKey.split(":");
-      if (elements.length !== 4) {
-        continue;
-      }
-
-      const begin = elements[2];
-      const end = elements[3];
-
-      const traffic = await flowAggrTool.getXYActivitySumFlowByKey(realSumKey, key, count);
-
-      traffic.sort((a, b) => {
-        return b.count - a.count;
-      });
-
-      systemFlows[key] = {
-        begin,
-        end,
-        activities: traffic
-      }
-    }
-
-    json.systemFlows = systemFlows;
-    return systemFlows;
-  }
   async getCpuProfile() {
     try {
       const name = await rclient.getAsync('platform:profile:active');

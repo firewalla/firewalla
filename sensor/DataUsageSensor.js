@@ -303,7 +303,7 @@ class DataUsageSensor extends Sensor {
         } else {
           flowsCache[destHost] = Object.assign(
             { count },
-            _.pick(flow, ['device', 'ip', 'host', 'category', 'app', 'country'])
+            _.pick(flow, ['device', 'ip', 'host', 'category', 'app', 'country', 'asn'])
           );
         }
       }

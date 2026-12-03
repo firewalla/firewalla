@@ -292,69 +292,6 @@ class FlowAggrTool {
     return rclient.zrangeAsync(sumFlowKey, 0, count, 'withscores');
   }
 
-  // return a list of destinations sorted by transfer size desc
-  async getTopSumFlowByKeyAndDestination(key, type, count) {
-    // ZREVRANGEBYSCORE sumflow:B4:0B:44:9F:C1:1A:download:1501075800:1501162200 +inf 0  withscores limit 0 20
-    const destAndScores = await rclient.zrevrangebyscoreAsync(key, '+inf', 0, 'withscores', 'limit', 0, count);
-    const results = {};
-
-    for(let i = 0; i < destAndScores.length; i++) {
-      if(i % 2 === 1) {
-        let payload = destAndScores[i-1];
-        let count = Number(destAndScores[i]);
-        if(payload !== '_' && count !== 0) {
-          try {
-            const json = JSON.parse(payload);
-            const dest = json.destIP || json.domain;
-            const ports = json.port;
-            if(!dest) {
-              continue;
-            }
-            if(results[dest]) {
-              results[dest].count += count
-            } else {
-              results[dest] = { count }
-            }
-
-            // domain is baked into the sumflow member at write time, use it as the host of
-            // the destination IP so callers don't need a separate intel lookup
-            if(json.destIP && json.domain && !results[dest].host) {
-              results[dest].host = json.domain
-            }
-
-            if(ports) {
-              if(results[dest].ports) {
-                Array.prototype.push.apply(results[dest].ports, ports)
-              } else {
-                results[dest].ports = ports
-              }
-            }
-          } catch(err) {
-            log.error("Failed to parse payload: ", err, payload);
-          }
-        }
-      }
-    }
-
-    const array = [];
-    for(const dest in results) {
-      const result = results[dest]
-      if (result.ports) result.ports = _.uniq(result.ports)
-      if (type == 'dnsB') {
-        result.domain = dest
-      } else {
-        result.ip = dest
-      }
-      array.push(result);
-    }
-
-    array.sort(function(a, b) {
-      return a.count - b.count
-    });
-
-    return array;
-  }
-
   async getTopSumFlowByKey(key, count) {
     log.debug('getting top sumflow from key', key, ', count:', count)
 
@@ -384,52 +321,6 @@ class FlowAggrTool {
       }
     }
     return results;
-  }
-
-  // group by activity, ignore individual devices
-  // return a list of categories sorted by time desc
-  async getXYActivitySumFlowByKey(key, xy, count) {
-    // ZREVRANGEBYSCORE sumflow:B4:0B:44:9F:C1:1A:download:1501075800:1501162200 +inf 0  withscores limit 0 20
-    const appAndScores = await rclient.zrevrangebyscoreAsync(key, '+inf', 0, 'withscores', 'limit', 0, count);
-    const results = {};
-
-    for(let i = 0; i < appAndScores.length; i++) {
-      if(i % 2 === 1) {
-        let payload = appAndScores[i-1];
-        let count = Number(appAndScores[i]);
-        if(payload !== '_' && count !== 0) {
-          try {
-            let json = JSON.parse(payload);
-            const key = json[xy];
-            if(!key) {
-              continue;
-            }
-            if(results[key]) {
-              results[key] += count
-            } else {
-              results[key] = count
-            }
-          } catch(err) {
-            log.error("Failed to parse payload: ", payload);
-          }
-        }
-      }
-    }
-
-    let array = [];
-    for(const category in results) {
-      const count = Math.floor(results[category]);
-      if(count < 10) {
-          continue;
-      }
-      array.push({category, count});
-    }
-
-    array.sort(function(a, b) {
-      return a.count - b.count
-    });
-
-    return array;
   }
 
   getTopSumFlow(mac, dimension, begin, end, count) {

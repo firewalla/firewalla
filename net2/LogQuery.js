@@ -23,6 +23,7 @@ const intelTool = new IntelTool();
 const DestIPFoundHook = require('../hook/DestIPFoundHook');
 const destIPFoundHook = new DestIPFoundHook();
 const country = require('../extension/country/country.js')
+const asn = require('../extension/asn/asn.js')
 const HostTool = require('../net2/HostTool')
 const hostTool = new HostTool()
 const identityManager = require('../net2/IdentityManager.js');
@@ -506,6 +507,9 @@ class LogQuery {
           const c = country.getCountry(f.ip)
           if (c) f.country = c
         }
+
+        const a = asn.getASN(f.ip)
+        if (a) f.asn = a
 
         // failed on previous cloud request, try again (only when we actually looked up)
         if (refreshIntel && (!intel || intel.cloudFailed)) {

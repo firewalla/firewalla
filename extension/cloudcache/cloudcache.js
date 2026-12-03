@@ -32,6 +32,10 @@ const sclient = require('../../util/redis_manager.js').getSubscriptionClient();
 const config = require('../../net2/config.js').getConfig();
 const crypto = require('crypto');
 const uuid = require('uuid');
+const zlib = require('zlib');
+const { promisify } = require('util');
+// by the format the cloud compressed the content with
+const unzipFunctions = { gzip: promisify(zlib.gunzip), zlib: promisify(zlib.inflate) };
 
 const expirationDays = (config.cloudcache && config.cloudcache.expirationDays) || 30;
 const _ = require('lodash');
@@ -45,13 +49,19 @@ function getDownloadLockKey(name) {
   return `cloudcache:lock:${name}`;
 }
 
+function sha256(content) {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
 class CloudCacheItem {
-  constructor(name) {
+  constructor(name, unzip = null) {
     this.localCachePath = `${cacheFolder}/${name}`;
     this.localMetadataPath = `${this.localCachePath}.metadata`;
     this.cloudHashKey = name;
     this.cloudMetadataHashKey = `metadata:${name}`;
     this.name = name;
+    this.unzip = unzip;
+    this.updatePending = false;
   }
 
   async getLocalCacheContent() {
@@ -268,10 +278,18 @@ class CloudCacheItem {
     let hasNewData = false;
 
     // download cloud data if needed.
+    let cloudContent = null;
     if (needDownload && !this.isExpired(currentTime, cloudMetadata.updated, cloudMetadata.expired)) {
       log.info(`Downloading ${this.cloudHashKey}...`);
-      const cloudContent = await this.getCloudData();
+      cloudContent = await this.getCloudData();
       log.info(`Download Complete for ${this.cloudHashKey}!`);
+      if (sha256(cloudContent) !== cloudMetadata.sha256sum) {
+        // not stored and not handed out: the local copy stays in use and the next run downloads again
+        log.error(`sha256 of ${this.name} from cloud mismatches with that in cloud metadata, ignored`);
+        cloudContent = null;
+      }
+    }
+    if (cloudContent) {
       await this.writeLocalCacheContent(cloudContent);
       await this.writeLocalMetadata(cloudMetadata);
       localContent = cloudContent;
@@ -297,12 +315,25 @@ class CloudCacheItem {
         this.onUpdateCallback(null);
       }
     } else {
-      if ((alwaysOnUpdate || hasNewData) && this.onUpdateCallback) {
+      if ((alwaysOnUpdate || hasNewData || this.updatePending) && this.onUpdateCallback) {
+        // stays set when the unzip throws, so the next run hands the stored content out again
+        this.updatePending = true;
+        if (this.unzip && localContent) localContent = await this.unzipContent(localContent, localMetadata);
         this.onUpdateCallback(localContent, localMetadata);
+        this.updatePending = false;
       }
     }
 
     return true;
+  }
+
+  // content: base64 text of data in the format this.unzip names. Throws when it cannot be unzipped, or
+  // when the result is not the data the cloud built, so a caller is never handed something else as its data.
+  async unzipContent(content, metadata) {
+    const data = await unzipFunctions[this.unzip](Buffer.from(content, 'base64'));
+    if (metadata && metadata.sha256sumOrigin && sha256(data) !== metadata.sha256sumOrigin)
+      throw new Error(`sha256 of unzipped ${this.name} mismatches with sha256sumOrigin in metadata`);
+    return data;
   }
 
   onUpdate(callback) {
@@ -333,8 +364,11 @@ class CloudCache {
     return instance;
   }
 
-  async enableCache(name, onUpdateCallback) {
-    this.items[name] = new CloudCacheItem(name);
+  // unzip: 'gzip' or 'zlib', the format of the data the content is base64 text of.
+  // onUpdateCallback then gets the unzipped Buffer
+  async enableCache(name, onUpdateCallback, { unzip = null } = {}) {
+    if (unzip && !unzipFunctions[unzip]) throw new Error(`Unknown unzip format ${unzip} for ${name}`);
+    this.items[name] = new CloudCacheItem(name, unzip);
     if (onUpdateCallback) {
       this.items[name].onUpdate(onUpdateCallback);
     }
@@ -342,7 +376,7 @@ class CloudCache {
       // always call onUpdateCallback for the first time
       return (await this.items[name].download(true));
     } catch (err) {
-      log.error("Failed to download cache data for", name, "err:", err);
+      log.error("Failed to enable cache", name, "err:", err);
       return null;
     }
   }
