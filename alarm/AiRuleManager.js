@@ -16,6 +16,7 @@
 'use strict';
 
 const fsp = require('fs').promises;
+const _ = require('lodash');
 
 const log = require('../net2/logger.js')(__filename);
 const f = require('../net2/Firewalla.js');
@@ -54,12 +55,12 @@ const ACA_JUDGE_ACTIONS = ['alarm', 'event', 'drop'];
 // Validates a rule an LLM wrote and puts it into the layer it names, keeping a record that can take it back
 class AiRuleManager {
 
-  // origin says who asked for the rules, e.g. { source: 'device_review', device: '<MAC>' }
-  async applyRules(rules, origin) {
+  // origin says who asked: { source, device }; context is the finding's, given only when the ACA judge asks
+  async applyRules(rules, origin, context) {
     const records = [];
     for (const rule of rules || []) {
       try {
-        const record = await this.applyRule(rule, origin);
+        const record = await this.applyRule(rule, origin, context);
         records.push(record);
       } catch (err) {
         log.warn(`Rejected an LLM rule for layer ${rule && rule.layer}: ${err.message}`, rule);
@@ -68,12 +69,17 @@ class AiRuleManager {
     return records;
   }
 
-  async applyRule(rule, origin) {
+  async applyRule(rule, origin, context) {
     if (!rule || !LAYERS.includes(rule.layer)) {
       throw new Error(`unknown layer ${rule && rule.layer}`);
     }
     if (!rule.reason) {
       throw new Error('a rule needs a reason');
+    }
+    // the LLM does not always know what the box already has, so the same rule can come twice
+    const sameRecord = await this.findSameRule(rule);
+    if (sameRecord) {
+      throw new Error(`the box already has it as rule ${sameRecord.id}`);
     }
 
     const id = await rclient.incrAsync(RULE_ID_KEY);
@@ -83,7 +89,7 @@ class AiRuleManager {
     } else if (rule.layer === 'aca_detect') {
       applied = await this.applyAcaDetectRule(rule);
     } else if (rule.layer === 'aca_judge') {
-      applied = await this.applyAcaJudgeRule(rule, id);
+      applied = await this.applyAcaJudgeRule(rule, id, context);
     } else {
       applied = await this.applyAlarmRule(rule, id);
     }
@@ -105,6 +111,36 @@ class AiRuleManager {
 
   isAiSignature(sid) {
     return Number(sid) > IDS_SID_BASE;
+  }
+
+  // the record of an earlier rule that does the same thing in the same layer, or null
+  async findSameRule(rule) {
+    const records = await this.getRules();
+    for (const record of records) {
+      if (record.layer === rule.layer && this.isSameRule(record.rule, rule)) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  // same layer assumed; what counts as the same differs per layer
+  isSameRule(oldRule, newRule) {
+    if (newRule.layer === 'ids') {
+      // the header names who talks to whom; two signatures for the same traffic differ only in their options
+      const oldHead = String(oldRule.signature || '').split('(')[0].replace(/\s+/g, ' ').trim();
+      const newHead = String(newRule.signature || '').split('(')[0].replace(/\s+/g, ' ').trim();
+      return oldHead === newHead;
+    }
+    if (newRule.layer === 'aca_detect') {
+      const oldValue = String(oldRule.value).trim().toLowerCase().replace(/^\*\./, '');
+      const newValue = String(newRule.value).trim().toLowerCase().replace(/^\*\./, '');
+      return oldRule.detector === newRule.detector && oldRule.field === newRule.field && oldValue === newValue;
+    }
+    if (newRule.layer === 'aca_judge') {
+      return _.isEqual(oldRule.match, newRule.match) && oldRule.action === newRule.action;
+    }
+    return _.isEqual(oldRule.match, newRule.match);
   }
 
   async getRules() {
@@ -243,7 +279,7 @@ class AiRuleManager {
   }
 
   // ACA judge: a match over the finding and the device, read by AcaLogPlugin before its default rules
-  async applyAcaJudgeRule(rule, id) {
+  async applyAcaJudgeRule(rule, id, context) {
     const match = rule.match || {};
     if (!match['finding.type']) {
       throw new Error('match must have finding.type');
@@ -251,6 +287,22 @@ class AiRuleManager {
     for (const path of Object.keys(match)) {
       if (!path.startsWith('finding.') && !path.startsWith('device.')) {
         throw new Error(`path ${path} is not allowed`);
+      }
+    }
+    // a rule written for one finding has to match it, or the same finding would ask the LLM again next time
+    if (context) {
+      for (const path of Object.keys(match)) {
+        const expected = match[path];
+        const actual = _.get(context, path);
+        let holds = false;
+        if (Array.isArray(expected)) {
+          holds = expected.includes(actual);
+        } else {
+          holds = expected === actual;
+        }
+        if (!holds) {
+          throw new Error(`path ${path} does not match the finding it was written for`);
+        }
       }
     }
     if (!ACA_JUDGE_ACTIONS.includes(rule.action)) {

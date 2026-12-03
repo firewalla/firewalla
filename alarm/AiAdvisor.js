@@ -86,7 +86,7 @@ class AiAdvisor {
     if (!answer) {
       return;
     }
-    const records = await aiRuleManager.applyRules(answer.rules, { source: 'aca_judge', device: mac });
+    const records = await aiRuleManager.applyRules(answer.rules, { source: 'aca_judge', device: mac }, context);
     log.info(`LLM on ${finding.type} of ${mac}: ${answer.verdict}, applied ${records.length} of ${(answer.rules || []).length} rules`);
   }
 

@@ -32,6 +32,7 @@ const am2 = new AM2();
 const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
+const aiRuleManager = require('../alarm/AiRuleManager.js');
 
 const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
@@ -375,7 +376,54 @@ class DeviceReviewPlugin extends Sensor {
       alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
       dap: dap ? { state: dap.state, usualDestinationCount: dap.usual.length } : null,
       alreadyReported: await this.getReportedIssues(mac),
+      existingRules: await this.getExistingRules(mac, flagged.concat(top)),
     };
+  }
+
+  // LLM rules the box already has for this device, and global ones about its destinations, so they are not written again
+  async getExistingRules(mac, rows) {
+    const destinations = [];
+    for (const row of rows) {
+      destinations.push(row.dest);
+      for (const ip of row.sampleIps) {
+        destinations.push(ip);
+      }
+    }
+
+    const existing = [];
+    const records = await aiRuleManager.getRules();
+    for (const record of records) {
+      // written while looking at this device
+      let related = record.device === mac;
+
+      // a signature is about the device when it names one of the addresses the device reached
+      if (!related && record.layer === 'ids') {
+        const signature = String(record.rule.signature || '');
+        for (const destination of destinations) {
+          if (signature.includes(destination)) {
+            related = true;
+            break;
+          }
+        }
+      }
+
+      // an ignore list holds suffixes, so "github.com" is about "api.github.com"
+      if (!related && record.layer === 'aca_detect') {
+        const value = String(record.rule.value).toLowerCase().replace(/^\*\./, '');
+        for (const destination of destinations) {
+          const name = String(destination).toLowerCase();
+          if (name === value || name.endsWith(`.${value}`)) {
+            related = true;
+            break;
+          }
+        }
+      }
+
+      if (related) {
+        existing.push(_.omit(record.rule, ['reason']));
+      }
+    }
+    return existing;
   }
 
   // the device's alarms in the window, with the fields an alarm rule can match on
