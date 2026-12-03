@@ -463,7 +463,7 @@ fi
 if [[ $MANAGED_BY_FIREROUTER == "yes" ]]; then
   iptables -w -N DOCKER-USER &>/dev/null
   iptables -w -F DOCKER-USER
-  iptables -w -A DOCKER-USER -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  iptables -w -A DOCKER-USER -p tcp -m tcp --tcp-flags SYN,RST SYN -m physdev ! --physdev-is-bridged -j TCPMSS --clamp-mss-to-pmtu
   iptables -w -A DOCKER-USER -j RETURN
 fi
 
