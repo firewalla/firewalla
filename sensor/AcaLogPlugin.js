@@ -34,6 +34,7 @@ const hostManager = new HostManager();
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
+const aiRuleManager = require('../alarm/AiRuleManager.js');
 
 const FEATURE_NAME = 'aca';
 // ask the LLM about findings no learned rule covers
@@ -113,6 +114,11 @@ class AcaLogPlugin extends Sensor {
     if (learnedRule) {
       // a learned rule changes the action; cooldown and dedup stay those of the default rule it refines
       log.info(`Learned rule ${learnedRule.name} decides ${finding.type} of ${context.device.id}: ${learnedRule.action}`);
+      if (learnedRule.ruleId) {
+        aiRuleManager.recordHit(learnedRule.ruleId).catch((err) => {
+          log.warn(`Failed to record a hit of ${learnedRule.name}`, err.message);
+        });
+      }
       rule = Object.assign({}, defaultRule, {
         name: learnedRule.name,
         action: learnedRule.action,
