@@ -32,15 +32,6 @@ const RULE_ID_KEY = 'ai:rule:id';
 // from the packets up
 const LAYERS = ['ids', 'aca_detect', 'aca_judge', 'alarm'];
 
-// seconds a rule lives: maxAge always, so a busy rule is judged again; idle only where the box sees hits
-const DAY = 86400;
-const EXPIRY = {
-  ids: { idle: 7 * DAY, maxAge: 30 * DAY },
-  aca_detect: { maxAge: 30 * DAY },
-  aca_judge: { idle: 14 * DAY, maxAge: 60 * DAY },
-  alarm: { maxAge: 30 * DAY },
-};
-
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
 const IDS_SID_BASE = 9100000;
 const IDS_SID_KEY = 'ai:rule:sid';
@@ -97,7 +88,6 @@ class AiRuleManager {
       applied = await this.applyAlarmRule(rule, id);
     }
 
-    const now = Date.now() / 1000;
     const record = {
       id: id,
       layer: rule.layer,
@@ -106,11 +96,7 @@ class AiRuleManager {
       reason: rule.reason,
       source: origin && origin.source || null,
       device: origin && origin.device || null,
-      state: 'active',
-      createdAt: now,
-      expiresAt: now + EXPIRY[rule.layer].maxAge,
-      hits: 0,
-      lastHitAt: null,
+      createdAt: Date.now() / 1000,
     };
     await rclient.hsetAsync(RULES_KEY, String(id), JSON.stringify(record));
     log.info(`LLM rule ${id} applied to ${rule.layer}: ${rule.reason}`, applied);
@@ -119,67 +105,6 @@ class AiRuleManager {
 
   isAiSignature(sid) {
     return Number(sid) > IDS_SID_BASE;
-  }
-
-  // a layer that sees its rule match tells it here, so an idle rule can be told from a busy one
-  async recordHit(id) {
-    const raw = await rclient.hgetAsync(RULES_KEY, String(id));
-    if (!raw) {
-      return;
-    }
-    const record = JSON.parse(raw);
-    record.hits = (record.hits || 0) + 1;
-    record.lastHitAt = Date.now() / 1000;
-    await rclient.hsetAsync(RULES_KEY, String(id), JSON.stringify(record));
-  }
-
-  // an IDS alert only carries the sid, so find the rule that wrote it
-  async recordIdsHit(sid) {
-    const records = await this.getRules();
-    for (const record of records) {
-      if (record.layer === 'ids' && record.applied && Number(record.applied.sid) === Number(sid)) {
-        await this.recordHit(record.id);
-        return;
-      }
-    }
-  }
-
-  // takes out every rule past its maxAge, or idle for longer than its layer allows; returns how many went
-  async expireRules() {
-    const now = Date.now() / 1000;
-    const records = await this.getRules();
-    let removed = 0;
-    for (const record of records) {
-      const expiry = EXPIRY[record.layer];
-      if (!expiry) {
-        continue;
-      }
-      // records written before expiresAt existed fall back to their layer's maxAge
-      let expiresAt = record.createdAt + expiry.maxAge;
-      if (record.expiresAt) {
-        expiresAt = record.expiresAt;
-      }
-      let why = null;
-      if (now >= expiresAt) {
-        why = 'past its expiry';
-      } else if (expiry.idle) {
-        const lastUsed = record.lastHitAt || record.createdAt;
-        if (now - lastUsed >= expiry.idle) {
-          why = `not hit for ${expiry.idle / DAY} days`;
-        }
-      }
-      if (!why) {
-        continue;
-      }
-      try {
-        await this.removeRule(record.id);
-        removed++;
-        log.info(`LLM rule ${record.id} on ${record.layer} expired: ${why}`);
-      } catch (err) {
-        log.warn(`Failed to expire LLM rule ${record.id}`, err.message);
-      }
-    }
-    return removed;
   }
 
   async getRules() {
@@ -336,8 +261,7 @@ class AiRuleManager {
     }
 
     const name = `ai_${id}`;
-    // ruleId lets AcaLogPlugin report a hit back to the record
-    const learnedRule = { name: name, ruleId: id, match: match, action: rule.action, reason: rule.reason };
+    const learnedRule = { name: name, match: match, action: rule.action, reason: rule.reason };
     await rclient.hsetAsync(ACA_LEARNED_RULES_KEY, name, JSON.stringify(learnedRule));
     return { name: name };
   }
@@ -357,11 +281,8 @@ class AiRuleManager {
       }
     }
 
-    // an exception expires by itself: matching skips it and ExceptionManager deletes it, the record goes in expireRules
-    const now = Date.now() / 1000;
     const json = Object.assign({}, match, {
-      timestamp: now,
-      expireTs: now + EXPIRY.alarm.maxAge,
+      timestamp: Date.now() / 1000,
       'ai.rule.id': String(id),
       'ai.reason': rule.reason,
     });

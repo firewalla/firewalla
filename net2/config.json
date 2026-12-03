@@ -958,9 +958,6 @@
       "reviewCooldown": 86400,
       "reportedTtl": 604800
     },
-    "AiExpirySensor": {
-      "interval": 86400
-    },
     "WireGuardPlugin": {},
     "NewDeviceTagSensor": {},
     "DockerSensor": {},

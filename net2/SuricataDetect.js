@@ -37,7 +37,6 @@ const HostTool = require('./HostTool.js');
 const Policy = require('../alarm/Policy.js');
 const PolicyManager2 = require('../alarm/PolicyManager2.js');
 const pm2 = new PolicyManager2();
-const aiRuleManager = require('../alarm/AiRuleManager.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 // the drop record and the alert of one hit arrive together, one rule must come out of the two
 const ruleLock = new AsyncLock();
@@ -97,12 +96,6 @@ class SuricataDetect {
     const {signature, signature_id, rev, gid, category, severity, metadata, action} = alert; // action: "blocked" or "allowed"
     if (!e.src_ip || !e.dest_ip || !signature)
       return;
-    // a signature an LLM wrote stays alive while it keeps matching, counted before any rate limit below
-    if (aiRuleManager.isAiSignature(signature_id)) {
-      aiRuleManager.recordIdsHit(signature_id).catch((err) => {
-        log.warn(`Failed to record a hit of LLM signature ${signature_id}`, err.message);
-      });
-    }
     let description = signature;
     let alarmData = null;
     // the rule may say which side of the matched packet opened the connection, overriding e.direction

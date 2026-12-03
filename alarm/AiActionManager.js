@@ -182,25 +182,6 @@ class AiActionManager {
     log.info(`LLM action ${id} ${record.action} on ${record.device} removed`);
     return true;
   }
-
-  // a policy past its time has deleted itself already, this only drops the records left behind; returns how many went
-  async expireActions() {
-    const now = Date.now() / 1000;
-    const records = await this.getActions();
-    let removed = 0;
-    for (const record of records) {
-      if (now < record.expiresAt) {
-        continue;
-      }
-      try {
-        await this.removeAction(record.id);
-        removed++;
-      } catch (err) {
-        log.warn(`Failed to expire LLM action ${record.id}`, err.message);
-      }
-    }
-    return removed;
-  }
 }
 
 module.exports = new AiActionManager();
