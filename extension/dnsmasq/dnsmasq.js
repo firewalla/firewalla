@@ -344,6 +344,17 @@ module.exports = class DNSMASQ {
     });
   }
 
+  // the firerouter_dns launcher globs etc/dnsmasq.dns.*.conf at every start, so a conf whose
+  // interface is already gone makes that instance fail to bind. callers remove it beforehand
+  async removeFireRouterInterfaceConf(intf) {
+    if (!platform.isFireRouterManaged())
+      return;
+    const confPath = `${f.getFireRouterHome()}/etc/dnsmasq.dns.${intf}.conf`;
+    await execFile("sudo", ["rm", "-f", confPath]).catch((err) => {
+      log.warn(`Failed to remove ${SERVICE_NAME} conf ${confPath}`, err.message);
+    });
+  }
+
   scheduleRestartDNSService(ignoreFileCheck = false, forceServiceRestart = false) {
     if (this.reloadDNSTask && forceServiceRestart) {
       clearTimeout(this.reloadDNSTask);
