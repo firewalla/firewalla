@@ -19,13 +19,14 @@ const log = require('../net2/logger.js')(__filename);
 const Sensor = require('./Sensor.js').Sensor;
 const sclient = require('../util/redis_manager.js').getSubscriptionClient();
 const aiRuleManager = require('../alarm/AiRuleManager.js');
+const aiActionManager = require('../alarm/AiActionManager.js');
 
-// publish anything here to expire rules now instead of waiting for the next round
-const EXPIRE_CHANNEL = 'ai_rules:expire';
+// publish anything here to expire now instead of waiting for the next round
+const EXPIRE_CHANNEL = 'ai:expire';
 const DEFAULT_INTERVAL = 86400;
 
-// Once a day, takes out the rules an LLM wrote that are too old or no longer used, whatever layer they are in
-class AiRuleExpirySensor extends Sensor {
+// Once a day, takes out the rules an LLM wrote that are too old or no longer used, and the records of its finished actions
+class AiExpirySensor extends Sensor {
 
   async run() {
     const interval = this.config.interval || DEFAULT_INTERVAL;
@@ -43,12 +44,18 @@ class AiRuleExpirySensor extends Sensor {
 
   async expire() {
     try {
-      const removed = await aiRuleManager.expireRules();
-      log.info(`Expired ${removed} LLM rules`);
+      const removedRules = await aiRuleManager.expireRules();
+      log.info(`Expired ${removedRules} LLM rules`);
     } catch (err) {
       log.error('Failed to expire LLM rules', err);
+    }
+    try {
+      const removedActions = await aiActionManager.expireActions();
+      log.info(`Expired ${removedActions} LLM actions`);
+    } catch (err) {
+      log.error('Failed to expire LLM actions', err);
     }
   }
 }
 
-module.exports = AiRuleExpirySensor;
+module.exports = AiExpirySensor;

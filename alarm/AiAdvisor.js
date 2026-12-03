@@ -21,6 +21,7 @@ const log = require('../net2/logger.js')(__filename);
 const fc = require('../net2/config.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const aiRuleManager = require('./AiRuleManager.js');
+const aiActionManager = require('./AiActionManager.js');
 
 // ask the LLM about security alarms no exception covers
 const ALARM_FEATURE_NAME = 'alarm_ask_ai';
@@ -36,8 +37,7 @@ const DEFAULTS = {
   askCooldown: 3600,
 };
 
-// Every question to the LLM goes through here: the two-way layers ask about a case their rules do not cover,
-// the device review asks about a whole device; each answer becomes rules through AiRuleManager
+// Every question to the LLM goes through here; answers become rules through AiRuleManager and actions through AiActionManager
 class AiAdvisor {
 
   getSettings() {
@@ -129,9 +129,15 @@ class AiAdvisor {
     if (!answer) {
       return null;
     }
-    // rules come with any verdict: a normal device can still teach a layer what to leave alone
-    const records = await aiRuleManager.applyRules(answer.rules, { source: 'device_review', device: mac });
-    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, applied ${records.length} of ${(answer.rules || []).length} rules`);
+    const origin = { source: 'device_review', device: mac };
+
+    // 1. rules come with any verdict: a normal device can still teach a layer what to leave alone
+    const ruleRecords = await aiRuleManager.applyRules(answer.rules, origin);
+    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, applied ${ruleRecords.length} of ${(answer.rules || []).length} rules`);
+
+    // 2. actions taken go back with the answer, so the caller can tell the user
+    answer.takenActions = await aiActionManager.applyActions(answer, origin);
+    log.info(`LLM review of ${mac}: took ${answer.takenActions.length} of ${(answer.actions || []).length} actions`);
     return answer;
   }
 

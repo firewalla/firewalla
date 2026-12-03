@@ -32,8 +32,7 @@ const RULE_ID_KEY = 'ai:rule:id';
 // from the packets up
 const LAYERS = ['ids', 'aca_detect', 'aca_judge', 'alarm'];
 
-// how long a rule lives, in seconds: maxAge for every layer, so even a busy rule gets judged again now and then;
-// idle only where the box sees a rule hit, to drop one nothing has needed for a while
+// seconds a rule lives: maxAge always, so a busy rule is judged again; idle only where the box sees hits
 const DAY = 86400;
 const EXPIRY = {
   ids: { idle: 7 * DAY, maxAge: 30 * DAY },
@@ -155,9 +154,14 @@ class AiRuleManager {
       if (!expiry) {
         continue;
       }
+      // records written before expiresAt existed fall back to their layer's maxAge
+      let expiresAt = record.createdAt + expiry.maxAge;
+      if (record.expiresAt) {
+        expiresAt = record.expiresAt;
+      }
       let why = null;
-      if (now - record.createdAt >= expiry.maxAge) {
-        why = `older than ${expiry.maxAge / DAY} days`;
+      if (now >= expiresAt) {
+        why = 'past its expiry';
       } else if (expiry.idle) {
         const lastUsed = record.lastHitAt || record.createdAt;
         if (now - lastUsed >= expiry.idle) {

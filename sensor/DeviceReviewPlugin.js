@@ -41,6 +41,8 @@ const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
 const ALARM_TYPE = 'ai_review';
+// said once after the actions an alarm tells about
+const UNDO_SENTENCE = 'Delete the rule in the app to undo it.';
 const LOCK_ROUND = 'device_review_round';
 const SAMPLE_IP_COUNT = 10;
 
@@ -167,6 +169,9 @@ class DeviceReviewPlugin extends Sensor {
     if (!answer || answer.verdict !== 'suspicious') {
       return;
     }
+    // what Firewalla did is told in the alarm of the issue it backs
+    const takenActions = answer.takenActions || [];
+    const toldActions = [];
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
     for (const issue of answer.issues) {
       // the summary told the LLM what was raised before, this makes sure it is not raised twice anyway
@@ -175,7 +180,29 @@ class DeviceReviewPlugin extends Sensor {
         log.info(`Skip the review issue of ${mac} about ${issue.dest}, raised before`);
         continue;
       }
-      const sent = await this.sendAlarm(host, issue);
+
+      const sentences = [issue.what];
+      let actedOnIssue = false;
+      for (const action of takenActions) {
+        if (toldActions.includes(action.id)) {
+          continue;
+        }
+        let backsIssue = action.dest === issue.dest;
+        if (action.action === 'pause_device') {
+          backsIssue = issue.severity === 'high';
+        }
+        if (backsIssue) {
+          sentences.push(this.describeAction(action));
+          toldActions.push(action.id);
+          actedOnIssue = true;
+        }
+      }
+      if (actedOnIssue) {
+        sentences.push(UNDO_SENTENCE);
+      }
+
+      const dedup = `device_review:${mac}:${issue.dest}`;
+      const sent = await this.sendAlarm(host, issue.dest, sentences.join(' '), issue.severity, dedup);
       if (!sent) {
         continue;
       }
@@ -183,6 +210,26 @@ class DeviceReviewPlugin extends Sensor {
       await rclient.hsetAsync(reportedKey, issue.dest, JSON.stringify(record));
       await rclient.expireAsync(reportedKey, settings.reportedTtl);
     }
+
+    // an action whose issue raised no alarm this time still has to reach the user
+    for (const action of takenActions) {
+      if (toldActions.includes(action.id)) {
+        continue;
+      }
+      const message = `${this.describeAction(action)} ${UNDO_SENTENCE}`;
+      await this.sendAlarm(host, action.dest, message, 'high', `device_review:action:${action.id}`);
+    }
+  }
+
+  // one sentence for the user on what Firewalla did
+  describeAction(action) {
+    if (action.action === 'block_destination' && action.scope === 'network') {
+      return `Firewalla blocked every device from reaching ${action.dest} for ${action.hours} hours.`;
+    }
+    if (action.action === 'block_destination') {
+      return `Firewalla blocked this device from reaching ${action.dest} for ${action.hours} hours.`;
+    }
+    return `Firewalla paused this device's internet access for ${action.hours} hours.`;
   }
 
   // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
@@ -446,8 +493,8 @@ class DeviceReviewPlugin extends Sensor {
     return { state: dap.state || null, usual: usual };
   }
 
-  // one alarm per issue the LLM raised: dest is where the device went, what is the sentence the user reads
-  async sendAlarm(host, issue) {
+  // dest is where the device went, or null; message is what the user reads; dedup keeps one alarm per subject
+  async sendAlarm(host, dest, message, severity, dedup) {
     if (!am2.isCyberSecurityEnabled()) {
       return false;
     }
@@ -460,25 +507,26 @@ class DeviceReviewPlugin extends Sensor {
 
     const payload = Object.assign({}, deviceFields, {
       'p.aca.type': ALARM_TYPE,
-      'p.aca.message': issue.what,
+      'p.aca.message': message,
       'p.aca.rule': 'device_review',
-      'p.aca.evidence': JSON.stringify({ severity: issue.severity, dest: issue.dest }),
-      'p.aca.dedup': `device_review:${mac}:${issue.dest}`,
+      'p.aca.evidence': JSON.stringify({ severity: severity, dest: dest }),
+      'p.aca.dedup': dedup,
+      // the device may already be blocked from the destination, by an action of this same review
       'p.aca.skipPolicyMatch': true,
     });
-    if (net.isIP(issue.dest)) {
-      payload['p.dest.ip'] = issue.dest;
-    } else {
-      payload['p.dest.name'] = issue.dest;
+    if (net.isIP(dest)) {
+      payload['p.dest.ip'] = dest;
+    } else if (dest) {
+      payload['p.dest.name'] = dest;
     }
 
     const alarm = new Alarm.AcaAlarm(Date.now() / 1000, deviceFields['p.device.ip'], payload);
     const saved = await am2.enqueueAlarm(alarm);
     if (!saved) {
-      log.warn(`Failed to enqueue the review alarm of ${mac} about ${issue.dest}`);
+      log.warn(`Failed to enqueue the review alarm of ${mac} about ${dest}`);
       return false;
     }
-    log.info(`Alarm ${ALARM_TYPE} of ${mac} about ${issue.dest}: ${issue.what}`);
+    log.info(`Alarm ${ALARM_TYPE} of ${mac} about ${dest}: ${message}`);
     return true;
   }
 }
