@@ -29,10 +29,13 @@ const ALARM_FEATURE_NAME = 'alarm_ask_ai';
 const ASKED_KEY_PREFIX = 'ai:asked:';
 const MAX_FIELD_LENGTH = 500;
 
+// where the LLM service is, e.g. http://192.168.200.239:8787; without it nothing asks the LLM
+const LLM_URL_KEY = 'ai:llm:url';
+const FINDING_PATH = '/v1/aca/judge';
+const ALARM_PATH = '/v1/alarm/judge';
+const REVIEW_PATH = '/v1/device/review';
+
 const DEFAULTS = {
-  findingUrl: 'http://127.0.0.1:8787/v1/aca/judge',
-  alarmUrl: 'http://127.0.0.1:8787/v1/alarm/judge',
-  reviewUrl: 'http://127.0.0.1:8787/v1/device/review',
   timeout: 180,
   askCooldown: 3600,
 };
@@ -44,8 +47,21 @@ class AiAdvisor {
     return Object.assign({}, DEFAULTS, fc.getConfig().aiAdvisor || {});
   }
 
+  // the LLM service address from redis, read every time so it can change without a restart; null when not set
+  async getLlmUrl() {
+    const url = await rclient.getAsync(LLM_URL_KEY);
+    if (!url || !url.trim()) {
+      return null;
+    }
+    return url.trim();
+  }
+
   // ACA judge: a finding a default rule turned into an alarm
   async adviseOnFinding(context, defaultRule) {
+    const llmUrl = await this.getLlmUrl();
+    if (!llmUrl) {
+      return;
+    }
     const settings = this.getSettings();
     const finding = context.finding;
     const mac = context.device.id;
@@ -66,7 +82,7 @@ class AiAdvisor {
       matchedRule: defaultRule,
     };
     log.info(`Ask the LLM about ${finding.type} of ${mac}`);
-    const answer = await this.post(settings.findingUrl, body, settings.timeout);
+    const answer = await this.post(llmUrl + FINDING_PATH, body, settings.timeout);
     if (!answer) {
       return;
     }
@@ -88,6 +104,10 @@ class AiAdvisor {
     }
     const mac = alarm['p.device.mac'];
     if (!mac) {
+      return;
+    }
+    const llmUrl = await this.getLlmUrl();
+    if (!llmUrl) {
       return;
     }
 
@@ -112,7 +132,7 @@ class AiAdvisor {
     }
 
     log.info(`Ask the LLM about alarm ${aid} ${alarm.type} of ${mac} to ${dest}`);
-    const answer = await this.post(settings.alarmUrl, { alarm: fields }, settings.timeout);
+    const answer = await this.post(llmUrl + ALARM_PATH, { alarm: fields }, settings.timeout);
     if (!answer) {
       return;
     }
@@ -122,10 +142,14 @@ class AiAdvisor {
 
   // Device review: a summary of what one device did lately; returns the answer, whose issues the caller raises
   async adviseOnReview(summary) {
+    const llmUrl = await this.getLlmUrl();
+    if (!llmUrl) {
+      return null;
+    }
     const settings = this.getSettings();
     const mac = summary.device.mac;
     log.info(`Ask the LLM to review ${mac}: ${summary.totals.destinations} destinations, ${summary.flagged.length} flagged`);
-    const answer = await this.post(settings.reviewUrl, { summary: summary }, settings.timeout);
+    const answer = await this.post(llmUrl + REVIEW_PATH, { summary: summary }, settings.timeout);
     if (!answer) {
       return null;
     }

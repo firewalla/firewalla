@@ -52,7 +52,9 @@ const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 
 const DEFAULTS = {
   interval: 3600,
-  devicesPerRound: 3,
+  minDevicesPerRound: 3,
+  // caps the LLM calls of one round on a network with many devices
+  maxDevicesPerRound: 20,
   windowHours: 6,
   topCount: 20,
   reviewCooldown: 86400,
@@ -96,6 +98,10 @@ class DeviceReviewPlugin extends Sensor {
     if (!fc.isFeatureOn(FEATURE_NAME)) {
       return;
     }
+    if (!await aiAdvisor.getLlmUrl()) {
+      log.info('Skip a device review round, no LLM url is set');
+      return;
+    }
     // a round can take minutes; one asked for meanwhile is skipped, not queued, so rounds never pile up
     if (lock.isBusy(LOCK_ROUND)) {
       log.info('Skip a device review round, the last one is still running');
@@ -115,8 +121,9 @@ class DeviceReviewPlugin extends Sensor {
   // devices not reviewed lately, the ones with recent findings first, then IoT
   async pickDevices() {
     const settings = this.getSettings();
+    const activeHosts = hostManager.getActiveHosts();
     const candidates = [];
-    for (const host of hostManager.getActiveHosts()) {
+    for (const host of activeHosts) {
       const mac = host.o.mac;
       const reviewedLately = await rclient.existsAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`);
       if (reviewedLately) {
@@ -133,7 +140,14 @@ class DeviceReviewPlugin extends Sensor {
       candidates.push({ mac: mac, score: score });
     }
     candidates.sort((a, b) => b.score - a.score);
-    return candidates.slice(0, settings.devicesPerRound).map((candidate) => candidate.mac);
+
+    // enough devices per round to review every active device once within the review cooldown
+    const roundsPerCooldown = settings.reviewCooldown / settings.interval;
+    let perRound = Math.ceil(activeHosts.length / roundsPerCooldown);
+    perRound = Math.max(perRound, settings.minDevicesPerRound);
+    perRound = Math.min(perRound, settings.maxDevicesPerRound);
+    log.info(`${activeHosts.length} active devices, ${candidates.length} not reviewed lately, ${perRound} per round`);
+    return candidates.slice(0, perRound).map((candidate) => candidate.mac);
   }
 
   getDeviceType(host) {
@@ -142,6 +156,11 @@ class DeviceReviewPlugin extends Sensor {
 
   async reviewDevice(mac) {
     if (!fc.isFeatureOn(FEATURE_NAME)) {
+      return;
+    }
+    // without it the device would be marked reviewed without being asked about
+    if (!await aiAdvisor.getLlmUrl()) {
+      log.info(`Skip review of ${mac}, no LLM url is set`);
       return;
     }
     const settings = this.getSettings();

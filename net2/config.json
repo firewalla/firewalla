@@ -952,7 +952,8 @@
     },
     "DeviceReviewPlugin": {
       "interval": 3600,
-      "devicesPerRound": 3,
+      "minDevicesPerRound": 3,
+      "maxDevicesPerRound": 20,
       "windowHours": 6,
       "topCount": 20,
       "reviewCooldown": 86400,
