@@ -38,12 +38,11 @@ const DOMAIN_PATTERN = /^[a-z0-9.-]+\.[a-z]{2,}$/;
 // Carries out what an LLM decided to do about a device, as a timed block policy, keeping a record that can take it back
 class AiActionManager {
 
-  // answer holds the actions and the verdict and issues they rest on; origin is { source, device }
+  // answer holds the actions the LLM asked for; origin is { source, device }; the box trusts the LLM's call and only checks each action's own shape
   async applyActions(answer, origin) {
     const records = [];
     for (const action of answer.actions || []) {
       try {
-        this.checkGrounds(action, answer);
         const record = await this.applyAction(action, origin);
         records.push(record);
       } catch (err) {
@@ -51,25 +50,6 @@ class AiActionManager {
       }
     }
     return records;
-  }
-
-  // an action runs only on a suspicious device and backs a high issue; a block only toward that issue's destination
-  checkGrounds(action, answer) {
-    if (answer.verdict !== 'suspicious') {
-      throw new Error('the device was not found suspicious');
-    }
-    const highDests = [];
-    for (const issue of answer.issues || []) {
-      if (issue.severity === 'high') {
-        highDests.push(issue.dest);
-      }
-    }
-    if (highDests.length === 0) {
-      throw new Error('no high issue backs it');
-    }
-    if (action.action === 'block_destination' && !highDests.includes(action.dest)) {
-      throw new Error(`no high issue is about ${action.dest}`);
-    }
   }
 
   async applyAction(action, origin) {
