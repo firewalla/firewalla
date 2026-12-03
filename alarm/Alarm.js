@@ -504,7 +504,14 @@ class SpoofingDeviceAlarm extends Alarm {
   }
 }
 
-class CustomizedAlarm extends Alarm {
+// cooldown set by the sender
+class SenderCooldownAlarm extends Alarm {
+  getExpirationTime() {
+    return this["p.cooldown"] || 900;
+  }
+}
+
+class CustomizedAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED", timestamp, device, info);
   }
@@ -515,10 +522,6 @@ class CustomizedAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.ip", "p.pid", "p.local.uid", "p.remote.uid"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   localizedNotificationContentArray() {
@@ -535,7 +538,7 @@ class CustomizedAlarm extends Alarm {
   }
 }
 
-class CustomizedSecurityAlarm extends Alarm {
+class CustomizedSecurityAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED_SECURITY", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -550,10 +553,6 @@ class CustomizedSecurityAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.description"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   isSecurityAlarm() {
@@ -581,7 +580,7 @@ class CustomizedSecurityAlarm extends Alarm {
   }
 }
 
-class SuricataNoticeAlarm extends Alarm {
+class SuricataNoticeAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_SURICATA_NOTICE", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -600,10 +599,6 @@ class SuricataNoticeAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.message", "p.suricata.extra.classtype", "p.suricata.extra.classtypeDesc", "p.suricata.extra.cause"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   // suricata notice alarm will be muted by ALARM_INTEL exception
