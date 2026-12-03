@@ -207,6 +207,13 @@ describe('asn', () => {
       expect(asn.getSourceHash(4)).to.equal(null);
     });
 
+    it('should drop the loaded map when the saved table is gone', async () => {
+      await asn.updateTable(4, body4, HASH_A);
+      fs.unlinkSync(asn.getTablePath(4));
+      await asn.loadTable(4);
+      expect(asn.getASN('192.0.2.1')).to.equal(null);
+    });
+
     it('should leave the map unloaded when the saved table is damaged', async () => {
       await asn.updateTable(4, body4, HASH_A);
       const saved = fs.readFileSync(asn.getTablePath(4));

@@ -16,15 +16,44 @@
 
 const log = require('../../net2/logger.js')(__filename);
 const f = require('../../net2/Firewalla.js');
+const fc = require('../../net2/config.js');
+const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const fsp = require('fs').promises;
 const RangeTable = require('../../util/RangeTable.js');
 const { decode } = require('./AsnMapDecoder.js');
 
-// IP to ASN lookup. ASNIntelPlugin feeds it, so it only answers in the process that runs that sensor.
+const featureName = 'asn';
+
+// IP to ASN lookup. In FireMain ASNIntelPlugin decodes and saves the tables. FireMon (alarms) and
+// FireApi (flow queries) load the saved files, and reload one when FireMain sends ASN_REFRESH.
 class ASN {
   constructor() {
     this.asnDataFolder = `${f.getRuntimeInfoFolder()}/asnData`;
     this.tables = { 4: null, 6: null };
+    if (f.isMonitor() || f.isApi()) {
+      // a load can finish after the feature is turned off, so the flag is checked again after it
+      sem.on('ASN_REFRESH', async (event) => {
+        if (fc.isFeatureOn(featureName)) await this.loadTable(event.family);
+        if (!fc.isFeatureOn(featureName)) this.clearTable(event.family);
+      });
+      fc.onFeature(featureName, async (feature, on) => {
+        for (const family of [4, 6]) on ? await this.loadTable(family) : this.clearTable(family);
+        if (!fc.isFeatureOn(featureName)) for (const family of [4, 6]) this.clearTable(family);
+      });
+    }
+    // FireMain loads them here as well, because the plugin's first globalOn waits for iptables
+    if (f.isMain() || f.isMonitor() || f.isApi()) this.init();
+  }
+
+  async init() {
+    try {
+      await fc.getConfig(true);
+      if (fc.isFeatureOn(featureName))
+        for (const family of [4, 6]) await this.loadTable(family);
+      if (!fc.isFeatureOn(featureName)) for (const family of [4, 6]) this.clearTable(family);
+    } catch (err) {
+      log.error('Failed to load ASN tables', err.message);
+    }
   }
 
   getTablePath(family) {
@@ -36,12 +65,14 @@ class ASN {
     return this.tables[family] && this.tables[family].sourceHash;
   }
 
-  // the decoded table saved by updateTable, so a restart does not decode again
+  // the decoded table saved by updateTable, so a restart does not decode again. No file means no
+  // table, because removeTable deletes it; an unreadable file keeps the table in use.
   async loadTable(family) {
     try {
       this.tables[family] = RangeTable.fromBuffer(await fsp.readFile(this.getTablePath(family)));
     } catch (err) {
-      if (err.code !== 'ENOENT') log.error(`Failed to load ASN table ${this.getTablePath(family)}`, err.message);
+      if (err.code === 'ENOENT') this.tables[family] = null;
+      else log.error(`Failed to load ASN table ${this.getTablePath(family)}`, err.message);
     }
   }
 

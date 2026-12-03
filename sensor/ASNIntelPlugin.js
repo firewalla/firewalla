@@ -16,6 +16,7 @@
 
 const log = require('../net2/logger.js')(__filename);
 const Sensor = require('./Sensor.js').Sensor;
+const sem = require('./SensorEventManager.js').getInstance();
 const cc = require('../extension/cloudcache/cloudcache.js');
 const asn = require('../extension/asn/asn.js');
 
@@ -47,17 +48,28 @@ class ASNIntelPlugin extends Sensor {
     try {
       if (!content) {
         // no metadata either: the cloud does not publish the map, or cloud cache dropped it as too old
-        if (!meta) await asn.removeTable(item.family);
+        if (!meta) {
+          await asn.removeTable(item.family);
+          this.sendRefresh(item.family);
+        }
         return;
       }
       if (meta.sha256sum === asn.getSourceHash(item.family)) return;
       await asn.updateTable(item.family, content, meta.sha256sum);
       log.info(`Loaded ASN Data ${item.hashKey} successfully.`);
+      this.sendRefresh(item.family);
     } catch (err) {
       log.error(`Failed to update ASN data ${item.hashKey}, err:`, err.message);
     }
     // an update that was still running when the feature went off must not bring the table back
     if (!this.featureOn) asn.clearTable(item.family);
+  }
+
+  // FireMon and FireApi load the saved table themselves, see extension/asn/asn.js
+  sendRefresh(family) {
+    const event = { type: 'ASN_REFRESH', family, message: `IPv${family}` };
+    sem.sendEventToFireMon(event);
+    sem.sendEventToFireApi(event);
   }
 
   async globalOff() {

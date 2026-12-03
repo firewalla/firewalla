@@ -952,6 +952,11 @@ const NOTICE_TYPES_WITH_TITLE = new Set([
   'Heartbleed::SSL_Heartbeat_Attack_Success',
 ]);
 
+// redis stores every field as a string, jsonToAlarm turns these back into numbers
+const numberKeys = new Set([
+  'p.dest.asn',
+]);
+
 class BroNoticeAlarm extends Alarm {
   constructor(timestamp, device, notice, message, info) {
     super("ALARM_BRO_NOTICE", timestamp, device, info);
@@ -2038,5 +2043,6 @@ module.exports = {
   NetworkMonitorRTTAlarm,
   NetworkMonitorLossrateAlarm,
   alarmType2alias, alias2alarmType, isSecurityAlarm,
+  numberKeys,
   mapping: classMapping
 }
