@@ -31,6 +31,7 @@ const AM2 = require('../alarm/AlarmManager2.js');
 const am2 = new AM2();
 const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
+const aiRuleManager = require('../alarm/AiRuleManager.js');
 
 const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
@@ -176,7 +177,15 @@ class DeviceReviewPlugin extends Sensor {
       return;
     }
 
-    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues`);
+    const rules = answer.rules || [];
+    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, ${rules.length} rules`);
+
+    // rules come with any verdict: a normal device can still teach a layer what to leave alone
+    if (rules.length > 0) {
+      const records = await aiRuleManager.applyRules(rules, { source: 'device_review', device: mac });
+      log.info(`Applied ${records.length} of ${rules.length} rules from the review of ${mac}`);
+    }
+
     if (answer.verdict !== 'suspicious') {
       return;
     }
@@ -319,9 +328,34 @@ class DeviceReviewPlugin extends Sensor {
       top: top,
       others: { count: rest.length, bytes: restBytes },
       aca: recentFindings,
+      alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
       dap: dap ? { state: dap.state, usualDestinationCount: dap.usual.length } : null,
       alreadyReported: await this.getReportedIssues(mac),
     };
+  }
+
+  // the device's alarms in the window, with the fields an alarm rule can match on
+  async getRecentAlarms(mac, seconds) {
+    const alarms = await am2.loadRecentAlarmsAsync(seconds);
+    const recent = [];
+    for (const alarm of alarms) {
+      if (!alarm || alarm['p.device.mac'] !== mac) {
+        continue;
+      }
+      recent.push(_.omitBy({
+        type: alarm.type,
+        'p.aca.type': alarm['p.aca.type'],
+        'p.dest.name': alarm['p.dest.name'],
+        'p.dest.ip': alarm['p.dest.ip'],
+        'p.dest.port': alarm['p.dest.port'],
+        message: alarm['p.aca.message'],
+        ts: new Date(Number(alarm.timestamp) * 1000).toISOString(),
+      }, _.isNil));
+      if (recent.length >= 20) {
+        break;
+      }
+    }
+    return recent;
   }
 
   // one line per destination, with tags computed here so the LLM does not have to work them out
