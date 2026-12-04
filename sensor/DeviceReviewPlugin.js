@@ -569,15 +569,27 @@ class DeviceReviewPlugin extends Sensor {
       if (!alarm || alarm['p.device.mac'] !== mac) {
         continue;
       }
-      recent.push(_.omitBy({
+      // what the detector said: the IDS signature, the Zeek notice or the ACA message; a field the alarm lacks drops out
+      const row = {
         type: alarm.type,
         'p.aca.type': alarm['p.aca.type'],
         'p.dest.name': alarm['p.dest.name'],
         'p.dest.ip': alarm['p.dest.ip'],
         'p.dest.port': alarm['p.dest.port'],
         message: alarm['p.aca.message'],
+        'p.suricata.signatureId': alarm['p.suricata.signatureId'],
+        'p.suricata.extra.cause': alarm['p.suricata.extra.cause'],
+        'p.suricata.category': alarm['p.suricata.category'],
+        'p.suricata.metadata.signature_severity': alarm['p.suricata.metadata.signature_severity'],
+        'p.suricata.metadata.confidence': alarm['p.suricata.metadata.confidence'],
+        'p.noticeType': alarm['p.noticeType'],
         ts: new Date(Number(alarm.timestamp) * 1000).toISOString(),
-      }, _.isNil));
+      };
+      // the ACA message already says it; for the others p.message is the detector's own sentence
+      if (alarm.type !== 'ALARM_ACA') {
+        row['p.message'] = alarm['p.message'];
+      }
+      recent.push(_.omitBy(row, _.isNil));
       if (recent.length >= 20) {
         break;
       }
