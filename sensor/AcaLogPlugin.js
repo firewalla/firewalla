@@ -47,7 +47,8 @@ const LEARNED_RULES_KEY = 'aca:learned:rules';
 
 // every finding of a device, newest first, read by DeviceReviewPlugin
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
-const RECENT_FINDINGS_MAX = 50;
+// enough that a burst of noisy findings does not push out a rare one before the device review sees it
+const RECENT_FINDINGS_MAX = 200;
 const RECENT_FINDINGS_TTL = 86400;
 
 // Turns abnormal connection findings into alarms and events: zssids writes them to aca.log, dap publishes them

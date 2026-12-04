@@ -959,6 +959,9 @@
       "reviewCooldown": 86400,
       "minReviewGap": 3600,
       "recheckFindingTypes": ["exec_download", "c2_destination", "dns_dga", "dns_tunnel"],
+      "keyFindingTypes": ["exec_download", "c2_destination", "dns_dga", "dns_tunnel", "brute_force", "fan_out", "arp_spoof", "rogue_dhcp", "rogue_dns"],
+      "keyFindingsMax": 20,
+      "otherFindingsPerType": 3,
       "reportedTtl": 604800
     },
     "WireGuardPlugin": {},

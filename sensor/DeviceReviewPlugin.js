@@ -67,6 +67,11 @@ const DEFAULTS = {
   minReviewGap: 3600,
   // finding kinds that count as a new signal; alarms of any security kind count too
   recheckFindingTypes: ['exec_download', 'c2_destination', 'dns_dga', 'dns_tunnel'],
+  // finding kinds that rarely happen and matter when they do: all of them go into the summary, up to keyFindingsMax
+  keyFindingTypes: ['exec_download', 'c2_destination', 'dns_dga', 'dns_tunnel', 'brute_force', 'fan_out', 'arp_spoof', 'rogue_dhcp', 'rogue_dns'],
+  keyFindingsMax: 20,
+  // every other kind, like tls_fingerprint or beacon, only shows its newest few and a count
+  otherFindingsPerType: 3,
   reportedTtl: 604800,
 };
 
@@ -285,6 +290,39 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
+  // the findings in the window worth showing: every key finding, and only the newest few of each noisy kind, with how many of each kind there were
+  async pickFindings(mac, since, settings) {
+    // newest first, as AcaLogPlugin pushes them
+    const rawFindings = await rclient.lrangeAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`, 0, -1);
+    const findings = [];
+    const counts = {};
+    let keyCount = 0;
+    for (const raw of rawFindings) {
+      let finding = null;
+      try {
+        finding = JSON.parse(raw);
+      } catch (err) {
+        continue;
+      }
+      // the list keeps a day of findings, the summary only covers its window
+      if (Number(finding.ts) < since) {
+        continue;
+      }
+      const seenOfType = counts[finding.type] || 0;
+      counts[finding.type] = seenOfType + 1;
+
+      if (settings.keyFindingTypes.includes(finding.type)) {
+        if (keyCount < settings.keyFindingsMax) {
+          findings.push(finding);
+          keyCount++;
+        }
+      } else if (seenOfType < settings.otherFindingsPerType) {
+        findings.push(finding);
+      }
+    }
+    return { findings: findings, counts: counts };
+  }
+
   // what the router itself answers on, so traffic from a device to its own router is not taken for an outside server
   async getBoxInfo() {
     const publicIps = [];
@@ -455,15 +493,7 @@ class DeviceReviewPlugin extends Sensor {
       restBytes += row.up + row.down;
     }
 
-    const recentFindings = [];
-    const rawFindings = await rclient.lrangeAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`, 0, 19);
-    for (const raw of rawFindings) {
-      try {
-        recentFindings.push(JSON.parse(raw));
-      } catch (err) {
-        // a broken entry only drops out of the summary
-      }
-    }
+    const findingPick = await this.pickFindings(mac, since, settings);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -504,7 +534,8 @@ class DeviceReviewPlugin extends Sensor {
         others: { count: rest.length, bytes: restBytes },
       },
       signals: {
-        aca: recentFindings,
+        aca: findingPick.findings,
+        acaCounts: findingPick.counts,
         alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
       },
       history: {
