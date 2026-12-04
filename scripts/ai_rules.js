@@ -15,76 +15,179 @@
 
 'use strict';
 
-// Lists the rules and actions an LLM left on this box, and takes one back by id
+// Lists the issues, actions and rules an LLM left on this box, and takes a rule or action back by id
 
-const USAGE = 'usage: bin/node scripts/ai_rules.js [list | remove-rule <id> | remove-action <id>]';
+const USAGE = 'usage: bin/node scripts/ai_rules.js [list [issues | actions | rules] | remove-rule <id> | remove-action <id>]';
+
+// keep the output to what this script prints: no node warnings, no info logs from the modules it loads
+process.removeAllListeners('warning');
+const log = require('../net2/logger.js')(__filename);
+log.setGlobalLogLevel('error');
 
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const aiRuleManager = require('../alarm/AiRuleManager.js');
 const aiActionManager = require('../alarm/AiActionManager.js');
 
+// a short local time such as 12-04 09:30
 function formatTime(seconds) {
   if (!seconds) {
     return '-';
   }
-  return new Date(seconds * 1000).toLocaleString();
+  const date = new Date(seconds * 1000);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hour = String(date.getHours()).padStart(2, '0');
+  const minute = String(date.getMinutes()).padStart(2, '0');
+  return `${month}-${day} ${hour}:${minute}`;
 }
 
-// what the rule put into its layer, in one line
+// the device's name as the app shows it, then its MAC
+async function describeDevice(mac) {
+  if (!mac) {
+    return 'unknown device';
+  }
+  const names = await rclient.hmgetAsync(`host:mac:${mac}`, 'name', 'bname');
+  const name = names[0] || names[1];
+  if (!name) {
+    return mac;
+  }
+  return `${name} (${mac})`;
+}
+
+// what an aca_judge or alarm match is about, e.g. "beacon to 1.2.3.4:443"
+function describeMatch(match) {
+  let kind = match['finding.type'] || match['p.aca.type'] || match.type || 'finding';
+  const target = match['finding.domain'] || match['finding.dst'] || match['p.dest.name'] || match['p.dest.ip'];
+  const port = match['finding.dst_p'] || match['p.dest.port'];
+  if (target) {
+    kind = `${kind} to ${target}`;
+  }
+  if (port) {
+    kind = `${kind}:${port}`;
+  }
+  return kind;
+}
+
+// what the rule makes the box do, in plain words
 function describeRule(record) {
   const rule = record.rule || {};
   const applied = record.applied || {};
   if (record.layer === 'ids') {
-    return `signature sid ${applied.sid}: ${rule.signature}`;
+    return `new IDS signature ${applied.sid}: ${rule.signature}`;
   }
   if (record.layer === 'aca_detect') {
-    let note = '';
-    if (applied.existed) {
-      note = ' (was already there)';
+    if (applied.field === 'ignore_macs') {
+      return `${applied.detector}: never report this device`;
     }
-    return `${applied.detector}.${applied.field} += ${applied.value}${note}`;
+    if (applied.field === 'ignore_ports') {
+      return `${applied.detector}: never report port ${applied.value}`;
+    }
+    return `${applied.detector}: never report ${applied.value}`;
   }
   if (record.layer === 'aca_judge') {
-    return `${applied.name}: ${JSON.stringify(rule.match)} -> ${rule.action}`;
+    const actionWords = { alarm: 'keep alarming', event: 'record only, no alarm', drop: 'ignore' };
+    return `${describeMatch(rule.match || {})}: ${actionWords[rule.action] || rule.action}`;
   }
-  return `exception ${applied.eid}: ${JSON.stringify(rule.match)}`;
+  return `mute ${describeMatch(rule.match || {})}`;
 }
 
-// what the action does, in one line
+// what the action does, in plain words
 function describeAction(record) {
   if (record.action === 'pause_device') {
-    return `pause ${record.device} for ${record.hours}h`;
+    return `cut this device off the internet for ${record.hours}h`;
   }
-  let who = record.device;
+  let who = 'this device';
   if (record.scope === 'network') {
     who = 'every device';
   }
   return `block ${record.dest} for ${who}, ${record.hours}h`;
 }
 
-async function list() {
-  const rules = await aiRuleManager.getRules();
-  rules.sort((a, b) => a.id - b.id);
-  console.log(`Rules (${rules.length}):`);
-  for (const record of rules) {
-    console.log(`  #${record.id} [${record.layer}] ${describeRule(record)}`);
-    console.log(`      from ${record.source || '-'} on ${record.device || '-'} at ${formatTime(record.createdAt)}`);
-    console.log(`      why: ${record.reason}`);
+async function listIssues() {
+  const keys = await rclient.keysAsync('device_review:reported:*');
+  const issues = [];
+  for (const key of keys) {
+    const mac = key.substring('device_review:reported:'.length);
+    const entries = await rclient.hgetallAsync(key) || {};
+    for (const dest of Object.keys(entries)) {
+      const issue = JSON.parse(entries[dest]);
+      issue.dest = dest;
+      issue.mac = mac;
+      issues.push(issue);
+    }
   }
+  issues.sort((a, b) => a.ts - b.ts);
 
+  console.log(`=== Issues the LLM raised as alarms, last 7 days (${issues.length}) ===`);
+  for (const issue of issues) {
+    console.log(`${formatTime(issue.ts)}  [${issue.severity}]  ${await describeDevice(issue.mac)}  ->  ${issue.dest}`);
+    console.log(`    ${issue.what}`);
+  }
+  console.log('');
+}
+
+async function listActions() {
   const actions = await aiActionManager.getActions();
   actions.sort((a, b) => a.id - b.id);
-  console.log(`Actions (${actions.length}):`);
+  console.log(`=== Actions (${actions.length}) ===`);
   for (const record of actions) {
     // the policy is gone when it lifted itself at its time or a user deleted it in the app
     const policyExists = await rclient.existsAsync(`policy:${record.pid}`);
-    let policyState = 'gone';
+    let policyState = 'already lifted';
     if (policyExists === 1) {
-      policyState = 'active';
+      policyState = `active until ${formatTime(record.expiresAt)}`;
     }
-    console.log(`  #${record.id} ${describeAction(record)}, policy ${record.pid} ${policyState}, until ${formatTime(record.expiresAt)}`);
-    console.log(`      from ${record.source || '-'} at ${formatTime(record.createdAt)}`);
-    console.log(`      why: ${record.reason}`);
+    console.log(`#${record.id}  ${formatTime(record.createdAt)}  ${await describeDevice(record.device)}`);
+    console.log(`    ${describeAction(record)}, policy ${record.pid} ${policyState}`);
+    console.log(`    why: ${record.reason}`);
+  }
+  console.log('');
+}
+
+async function listRules() {
+  const rules = await aiRuleManager.getRules();
+  rules.sort((a, b) => a.id - b.id);
+
+  // aca_detect and ids rules apply to every device, the others to the device they were written for
+  const everyDevice = [];
+  const byDevice = {};
+  for (const record of rules) {
+    if (record.layer === 'aca_detect' || record.layer === 'ids') {
+      everyDevice.push(record);
+      continue;
+    }
+    const mac = record.device || 'unknown';
+    if (!byDevice[mac]) {
+      byDevice[mac] = [];
+    }
+    byDevice[mac].push(record);
+  }
+
+  console.log(`=== Rules (${rules.length}) ===`);
+  console.log(`--- For every device (${everyDevice.length}) ---`);
+  for (const record of everyDevice) {
+    console.log(`#${record.id}  [${record.layer}]  ${describeRule(record)}`);
+    console.log(`    why: ${record.reason}`);
+  }
+  for (const mac of Object.keys(byDevice)) {
+    console.log(`--- ${await describeDevice(mac)} (${byDevice[mac].length}) ---`);
+    for (const record of byDevice[mac]) {
+      console.log(`#${record.id}  [${record.layer}]  ${describeRule(record)}`);
+      console.log(`    why: ${record.reason}`);
+    }
+  }
+}
+
+// section is issues, actions or rules; without it, all three
+async function list(section) {
+  if (!section || section === 'issues') {
+    await listIssues();
+  }
+  if (!section || section === 'actions') {
+    await listActions();
+  }
+  if (!section || section === 'rules') {
+    await listRules();
   }
 }
 
@@ -93,7 +196,7 @@ async function main() {
   const id = process.argv[3];
 
   if (command === 'list') {
-    await list();
+    await list(id);
     return;
   }
   if (command === 'remove-rule' && id) {
