@@ -22,6 +22,7 @@
 
  const bclient = require('../util/redis_manager.js').getBufferRedisClient();
  const readline = require('readline');
+ const { gc } = require('../util/util.js');
 
  const partitionKeyMap = {
   "devices": [
@@ -33,7 +34,8 @@
     "_alarmDetail:*",
     "alarm_pending",
     "alarm_active",
-    "alarm_archive"
+    "alarm_archive",
+    "event_alarm_active"
   ],
   "rules": [
     "policy:id",
@@ -145,8 +147,7 @@ class RedisMigrator extends DataMigrator {
             outputStream.write(Buffer.from(serializedData));
           }));
         }
-        if (global.gc)
-          global.gc();
+        gc();
       }
     }
     outputStream.end();
@@ -161,8 +162,7 @@ class RedisMigrator extends DataMigrator {
         this._deserializeRedisKey(line);
       });
       lineReader.on('close', () => {
-        if (global.gc)
-          global.gc();
+        gc();
         resolve();
       })
     })
