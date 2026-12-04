@@ -332,6 +332,11 @@ class VpnManager {
           this.needRestart = true;
         this.serverNetwork = config.serverNetwork;
       }
+      if (config.serverNetwork6) {
+        if (this.serverNetwork6 && this.serverNetwork6 !== config.serverNetwork6)
+          this.needRestart = true;
+        this.serverNetwork6 = config.serverNetwork6;
+      }
       if (config.netmask) {
         if (this.netmask && this.netmask !== config.netmask)
           this.needRestart = true;
