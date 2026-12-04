@@ -815,7 +815,7 @@ module.exports = class {
   }
 
   // eventOnly: whether the alarm gets the event TTL, decided from the alarm itself by default
-  async saveAlarm(alarm, eventOnly) {
+  async saveAlarm(alarm, eventOnly, keepExpiry) {
     if (!(alarm instanceof Alarm.Alarm)) alarm = this.jsonToAlarm(alarm)
     if (!alarm) return
     if (eventOnly === undefined) eventOnly = alarm.isEventOnly()
@@ -847,7 +847,8 @@ module.exports = class {
     await rclient.hmsetAsync(alarmKey, basic)
 
     let expiring = (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;  // a month, 14 days for an event
-    await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
+    if (!keepExpiry)
+      await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
 
     // add extended info, extended info are optional
     (async () => {
@@ -855,7 +856,8 @@ module.exports = class {
       // if there is any extended info
       if (Object.keys(extended).length !== 0 && extended.constructor === Object) {
         await rclient.hmsetAsync(extendedAlarmKey, extended);
-        await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
+        if (!keepExpiry)
+          await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
       }
 
     })().catch((err) => {
@@ -1064,7 +1066,7 @@ module.exports = class {
       alarm['applyTimestamp'] = Date.now()/1000;
       alarm['type'] = orig_alarm.type;
       // a partial update, so the stored alarm decides the TTL
-      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly());
+      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly(), true);
     } catch (err) {
       log.warn('fail to save alarm changes', alarm, err.message);
     }
