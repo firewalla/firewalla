@@ -20,6 +20,38 @@
 : ${FIREWALLA_HOME:='/home/pi/firewalla'}
 : ${FIREWALLA_TMP:='/home/pi/tmp'}
 
+scrubLogs() {
+  # remove sensitive data from logs, rotated ones included
+  # PEM rules first, the key-name rule would remove the BEGIN marker
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
+  s/(-----BEGIN [A-Z ]*PRIVATE KEY-----).*(-----END [A-Z ]*PRIVATE KEY-----)/\1******\2/g
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*$/,/-----END [A-Z ]*PRIVATE KEY-----/ s/^([[:space:]]*(\x1b\[[0-9;]*m)?\x27)[A-Za-z0-9+\/=]+((\\r)?\\n\x27(\x1b\[[0-9;]*m)? \+)$/\1******\3/
+  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
+  ' {} +
+
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
+  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"presharedKey"|"keypass"|"private_key_pass"|"ddnsToken"|"jwtToken"|"serverKey"|"user_password"|"pass"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
+  ' {} +
+
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
+  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass)\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
+  ' {} +
+
+  find . -type f -name "*.conf" -exec sudo sed -i -E '
+  s/(PrivateKey[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI
+  ' {} +
+
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" \) -exec sudo sed -i -E '
+  s/('\''PrivateKey[[:space:]]*=[[:space:]]*)[^'\'']*('\'')/\1******\2/gI
+  ' {} +
+
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" \) -exec sudo sed -i -E '
+  s/(password:[[:space:]]*Some\(")[^"]+("\))/\1*****\2/gI
+  ' {} +
+
+  find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i '/secret.*[=:]/d' {} +
+}
+
 dumpEssentialLogs() {
   ls -td1 /home/pi/logs/FireMon*.log |head -2 | xargs -i cp -p {} .
   ls -td1 /home/pi/logs/FireApi*.log |head -2 | xargs -i cp -p {} .
@@ -54,9 +86,11 @@ curl localhost:8841/v1/status/checkin_data 2>/dev/null | jq . > fwapc_status
 if [[ $1 == 'reset' ]]; then
   # very essential only for debug after reset
   dumpEssentialLogs
+  scrubLogs
 else
   top -n 3 -d 1 -b > top-output.txt
-  rsync -rlpt /home/pi/.firewalla ./ --exclude run/
+  # radius certs hold private keys and their passphrases
+  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/
   rsync -rlpt /home/pi/.router ./ --exclude run/ --exclude tmp/ --exclude config/sshd/keys
   # remove unnecessary files
   rm -f ./.sshpasswd
@@ -89,32 +123,7 @@ else
   # unzip all gz tar.gz files
   find . -type f -name "*.gz" -exec sudo gunzip {} +
 
-  # remove sensitive data from logs
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|user_password|pass):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"user_password"|"pass"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|user_password|pass)\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
-  ' {} +
-
-  find . -type f -name "*.conf" -exec sudo sed -i -E '
-  s/(PrivateKey[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" \) -exec sudo sed -i -E '
-  s/('\''PrivateKey[[:space:]]*=[[:space:]]*)[^'\'']*('\'')/\1******\2/gI
-  ' {} +
-
-  find . -type f -name "*.log" -exec sudo sed -i -E '
-  s/(password:[[:space:]]*Some\(")[^"]+("\))/\1*****\2/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i '/secret.*[=:]/d' {} +
+  scrubLogs
 
   # save events
   redis-cli zrangebyscore event:log 0 inf > events_all.txt

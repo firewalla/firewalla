@@ -50,9 +50,10 @@ function debugInfo(req, res, next) {
     req.body.message.obj.data.item === "ping") {
     log.debug("Got a ping"); // ping is too frequent, reduce amount of log
   } else {
-    log.debug("================= request from ", req.connection.remoteAddress, " =================");
-    log.debug(JSON.stringify(req.body, null, '\t'));
-    log.debug("================= request body end =================");
+    // metadata only, a stringified body would bypass redaction of passwords, keys and certs
+    const obj = req.body.message && req.body.message.obj;
+    log.debug("request from", req.connection.remoteAddress, req.body.mtype,
+      obj && obj.mtype, obj && obj.data && obj.data.item, obj && obj.id, obj && obj.target);
   }
   next();
 }
