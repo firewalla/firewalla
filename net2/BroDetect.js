@@ -2122,7 +2122,9 @@ class BroDetect {
 
         // after processNotice, which may file the alarm under another device; lets a network-scoped rule mute it
         const deviceIP = alarm["p.device.ip"];
-        const monitorable = await hostManager.getIdentityOrHost(deviceIP).catch(() => null); // the alarm still goes out without it
+        // the box's own host record is never spoofed, so it reads as unmonitored; only its network decides
+        const isSelf = sysManager.isMyIP(deviceIP, false) || sysManager.isMyIP6(deviceIP, false);
+        const monitorable = isSelf ? null : await hostManager.getIdentityOrHost(deviceIP).catch(() => null); // the alarm still goes out without it
         const intf = monitorable && monitorable.getNicUUID() || _.get(sysManager.getInterfaceViaIP(deviceIP), 'uuid');
         if (intf) alarm["p.intf.id"] = intf;
         if (!await hostTool.isRecordingOn(monitorable, intf)) return;
