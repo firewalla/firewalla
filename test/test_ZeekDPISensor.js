@@ -75,14 +75,18 @@ describe('ZeekDPISensor signature file watcher', function() {
 
   after(function() {
     restoreMocks();
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
+    // fs.rmSync does not exist before Node 14.14 and most boxes still run Node 12
+    const dir = path.join(runtimeDir, 'zeek_signatures');
+    for (const file of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, file));
+    fs.rmdirSync(dir);
+    fs.rmdirSync(runtimeDir);
   });
 
   beforeEach(async function() {
     restartEvents = [];
     engine = 'zeek';
     const dir = path.join(runtimeDir, 'zeek_signatures');
-    for (const file of fs.readdirSync(dir)) fs.rmSync(path.join(dir, file));
+    for (const file of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, file));
     fs.writeFileSync(path.join(dir, 'dpi.sig'), 'signature one');
     sensor.sigSha256s = {};
     sensor.sigSha256s['dpi.sig'] = await sensor.loadSigFileHash('dpi.sig');
@@ -119,7 +123,7 @@ describe('ZeekDPISensor signature file watcher', function() {
   });
 
   it('restarts zeek when a known signature file is removed', async function() {
-    fs.rmSync(path.join(runtimeDir, 'zeek_signatures', 'dpi.sig'));
+    fs.unlinkSync(path.join(runtimeDir, 'zeek_signatures', 'dpi.sig'));
     await sensor.onSigFileEvent('dpi.sig');
     expect(restartEvents).to.have.lengthOf(1);
   });
