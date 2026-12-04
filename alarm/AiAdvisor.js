@@ -148,7 +148,7 @@ class AiAdvisor {
     }
     const settings = this.getSettings();
     const mac = summary.device.mac;
-    log.info(`Ask the LLM to review ${mac}: ${summary.totals.destinations} destinations, ${summary.flagged.length} flagged`);
+    log.info(`Ask the LLM to review ${mac}: ${summary.traffic.totals.destinations} destinations, ${summary.traffic.flaggedCount} flagged`);
     const answer = await this.post(llmUrl + REVIEW_PATH, { summary: summary }, settings.timeout);
     if (!answer) {
       return null;

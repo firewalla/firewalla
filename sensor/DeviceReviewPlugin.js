@@ -33,6 +33,7 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
 const aiRuleManager = require('../alarm/AiRuleManager.js');
+const aiActionManager = require('../alarm/AiActionManager.js');
 
 const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
@@ -174,13 +175,13 @@ class DeviceReviewPlugin extends Sensor {
     const summary = await this.buildSummary(host);
     // set before asking, so a slow or failed answer does not make the next round pick it again
     await rclient.setAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`, String(Date.now() / 1000), 'EX', settings.reviewCooldown);
-    if (summary.totals.conns === 0) {
+    if (summary.traffic.totals.conns === 0) {
       log.info(`Skip review of ${mac}, no connections in the last ${settings.windowHours} hours`);
       return;
     }
     // nothing tagged and no detector finding: almost always a normal device, not worth an LLM call
-    if (summary.flagged.length === 0 && summary.aca.length === 0) {
-      log.info(`Skip review of ${mac}, nothing flagged among ${summary.totals.destinations} destinations`);
+    if (summary.traffic.flaggedCount === 0 && summary.signals.aca.length === 0) {
+      log.info(`Skip review of ${mac}, nothing flagged among ${summary.traffic.totals.destinations} destinations`);
       return;
     }
 
@@ -189,9 +190,7 @@ class DeviceReviewPlugin extends Sensor {
     if (!answer || answer.verdict !== 'suspicious') {
       return;
     }
-    // what Firewalla did is told in the alarm of the issue it backs
-    const takenActions = answer.takenActions || [];
-    const toldActions = [];
+    // each issue gets its own alarm in the LLM's words
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
     for (const issue of answer.issues) {
       // the summary told the LLM what was raised before, this makes sure it is not raised twice anyway
@@ -201,28 +200,8 @@ class DeviceReviewPlugin extends Sensor {
         continue;
       }
 
-      const sentences = [issue.what];
-      let actedOnIssue = false;
-      for (const action of takenActions) {
-        if (toldActions.includes(action.id)) {
-          continue;
-        }
-        let backsIssue = action.dest === issue.dest;
-        if (action.action === 'pause_device') {
-          backsIssue = issue.severity === 'high';
-        }
-        if (backsIssue) {
-          sentences.push(this.describeAction(action));
-          toldActions.push(action.id);
-          actedOnIssue = true;
-        }
-      }
-      if (actedOnIssue) {
-        sentences.push(UNDO_SENTENCE);
-      }
-
       const dedup = `device_review:${mac}:${issue.dest}`;
-      const sent = await this.sendAlarm(host, issue.dest, sentences.join(' '), issue.severity, dedup);
+      const sent = await this.sendAlarm(host, issue.dest, issue.what, issue.severity, dedup);
       if (!sent) {
         continue;
       }
@@ -231,11 +210,9 @@ class DeviceReviewPlugin extends Sensor {
       await rclient.expireAsync(reportedKey, settings.reportedTtl);
     }
 
-    // an action whose issue raised no alarm this time still has to reach the user
+    // each action Firewalla took gets its own alarm, so the user knows what changed and how to undo it
+    const takenActions = answer.takenActions || [];
     for (const action of takenActions) {
-      if (toldActions.includes(action.id)) {
-        continue;
-      }
       const message = `${this.describeAction(action)} ${UNDO_SENTENCE}`;
       await this.sendAlarm(host, action.dest, message, 'high', `device_review:action:${action.id}`);
     }
@@ -253,6 +230,34 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
+  // what Firewalla did about the device before, and whether each block still holds
+  async getPastActions(mac) {
+    const records = await aiActionManager.getActions();
+    const actions = [];
+    for (const record of records) {
+      if (record.device !== mac) {
+        continue;
+      }
+      // the policy is gone once it lifted itself at its time or a user deleted it in the app
+      const policyExists = await rclient.existsAsync(`policy:${record.pid}`);
+      let state = 'lifted';
+      if (policyExists === 1) {
+        state = 'active';
+      }
+      actions.push({
+        action: record.action,
+        dest: record.dest || null,
+        scope: record.scope,
+        hours: record.hours,
+        reason: record.reason,
+        takenAt: new Date(record.createdAt * 1000).toISOString(),
+        until: new Date(record.expiresAt * 1000).toISOString(),
+        state: state,
+      });
+    }
+    return actions;
+  }
+
   async getReportedIssues(mac) {
     const rawIssues = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
     const issues = [];
@@ -359,6 +364,22 @@ class DeviceReviewPlugin extends Sensor {
       firstSeen = new Date(Number(host.o.firstFoundTimestamp) * 1000).toISOString();
     }
 
+    // the busiest untagged destinations follow the tagged ones, each saying why it is listed
+    const destinations = [];
+    for (const row of flagged) {
+      row.why = 'flagged';
+      destinations.push(row);
+    }
+    for (const row of top) {
+      row.why = 'busiest';
+      destinations.push(row);
+    }
+
+    let dapSummary = null;
+    if (dap) {
+      dapSummary = { state: dap.state, usualDestinationCount: dap.usual.length };
+    }
+
     return {
       device: {
         mac: mac,
@@ -366,17 +387,24 @@ class DeviceReviewPlugin extends Sensor {
         type: this.getDeviceType(host),
         vendor: host.o.macVendor || null,
         firstSeen: firstSeen,
+        dap: dapSummary,
       },
-      window: `last ${settings.windowHours} hours`,
-      totals: { conns: totalConns, destinations: groups.size, up: totalUp, down: totalDown },
-      flagged: flagged,
-      top: top,
-      others: { count: rest.length, bytes: restBytes },
-      aca: recentFindings,
-      alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
-      dap: dap ? { state: dap.state, usualDestinationCount: dap.usual.length } : null,
-      alreadyReported: await this.getReportedIssues(mac),
-      existingRules: await this.getExistingRules(mac, flagged.concat(top)),
+      traffic: {
+        window: `last ${settings.windowHours} hours`,
+        totals: { conns: totalConns, destinations: groups.size, up: totalUp, down: totalDown },
+        flaggedCount: flagged.length,
+        destinations: destinations,
+        others: { count: rest.length, bytes: restBytes },
+      },
+      signals: {
+        aca: recentFindings,
+        alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
+      },
+      history: {
+        issues: await this.getReportedIssues(mac),
+        actions: await this.getPastActions(mac),
+      },
+      existingRules: await this.getExistingRules(mac, destinations),
     };
   }
 
