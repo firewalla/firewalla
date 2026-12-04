@@ -757,8 +757,8 @@ class netBot extends ControllerBot {
 
         const plain = alarm.plainNotification();
         if (plain) {
-          // shown as is, nothing to translate
-          notifMsg.title = boxNamePrefix + plain.title;
+          // shown as is; tx2 adds the box name
+          notifMsg.title = plain.title;
           notifMsg.body = plain.body;
         } else {
           const newArray = alarm.localizedNotificationTitleArray().slice(0);
