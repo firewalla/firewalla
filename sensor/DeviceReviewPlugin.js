@@ -34,6 +34,9 @@ const hostManager = new HostManager();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
 const aiRuleManager = require('../alarm/AiRuleManager.js');
 const aiActionManager = require('../alarm/AiActionManager.js');
+const sysManager = require('../net2/SysManager.js');
+const FireRouter = require('../net2/FireRouter.js');
+const platform = require('../platform/PlatformLoader.js').getPlatform();
 
 const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
@@ -282,6 +285,57 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
+  // what the router itself answers on, so traffic from a device to its own router is not taken for an outside server
+  async getBoxInfo() {
+    const publicIps = [];
+    const publicIpsByWan = sysManager.getPublicIPs() || {};
+    for (const ip of Object.values(publicIpsByWan)) {
+      if (ip && !publicIps.includes(ip)) {
+        publicIps.push(ip);
+      }
+    }
+    if (sysManager.publicIp && !publicIps.includes(sysManager.publicIp)) {
+      publicIps.push(sysManager.publicIp);
+    }
+
+    const vpnServers = [];
+    try {
+      const openvpn = JSON.parse(await rclient.hgetAsync('policy:system', 'vpn') || 'null');
+      if (openvpn && openvpn.state === true && openvpn.localPort) {
+        vpnServers.push({ type: 'openvpn', protocol: openvpn.protocol || 'udp', port: Number(openvpn.externalPort || openvpn.localPort) });
+      }
+    } catch (err) {
+      log.warn('Failed to read the OpenVPN server settings', err.message);
+    }
+    if (platform.isFireRouterManaged()) {
+      const networkConfig = await FireRouter.getConfig();
+      for (const type of ['wireguard', 'amneziawg']) {
+        const interfaces = _.get(networkConfig, ['interface', type], {});
+        for (const intf of Object.values(interfaces)) {
+          // the AP controller's tunnels are the box's own plumbing, not a server for devices
+          if (!intf.enabled || !intf.listenPort || intf.assetsController || intf.fwapc) {
+            continue;
+          }
+          vpnServers.push({ type: type, protocol: 'udp', port: Number(intf.listenPort) });
+        }
+      }
+    }
+
+    const localNetworks = [];
+    for (const intf of sysManager.getMonitoringInterfaces()) {
+      for (const subnet of intf.ip4_subnets || []) {
+        localNetworks.push({ name: intf.desc || intf.name, subnet: subnet });
+      }
+    }
+
+    return {
+      publicIps: publicIps,
+      ddns: sysManager.myDDNS() || null,
+      vpnServers: vpnServers,
+      localNetworks: localNetworks,
+    };
+  }
+
   // what Firewalla did about the device before, and whether each block still holds
   async getPastActions(mac) {
     const records = await aiActionManager.getActions();
@@ -433,6 +487,7 @@ class DeviceReviewPlugin extends Sensor {
     }
 
     return {
+      box: await this.getBoxInfo(),
       device: {
         mac: mac,
         name: host.getReadableName(),
