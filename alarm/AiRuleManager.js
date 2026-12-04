@@ -47,6 +47,8 @@ const ACA_IGNORE_FIELDS = {
   dns_tunnel: ['ignore_suffixes'],
 };
 const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+// an aca_detect name or suffix must be this specific, e.g. alive.github.com
+const MIN_NAME_LABELS = 3;
 
 // aca_judge: read by AcaLogPlugin before its default rules
 const ACA_LEARNED_RULES_KEY = 'aca:learned:rules';
@@ -237,8 +239,10 @@ class AiRuleManager {
       value = String(value).trim().toLowerCase();
       // a suffix, not a pattern: "*.x.com" and "x.com" mean the same to zssids
       value = value.replace(/^\*\./, '');
-      if (!value.includes('.')) {
-        throw new Error(`too wide a name ${rule.value}`);
+      // it holds for every device, so only a named service like alive.github.com, never a whole site like github.com that anyone can use for check-ins
+      const labels = value.split('.').filter((label) => label.length > 0);
+      if (labels.length < MIN_NAME_LABELS) {
+        throw new Error(`too wide a name ${rule.value}, it needs at least ${MIN_NAME_LABELS} labels`);
       }
     }
 
