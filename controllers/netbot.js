@@ -708,7 +708,7 @@ class netBot extends ControllerBot {
       ];
       Object.assign(alarmData, _.pick(alarm, appUsedKeys));
       Object.assign(alarmData, _.pickBy(alarm, (value, key) => key.startsWith("p.suricata.extra."))); // suricata notice alarm
-      Object.assign(alarmData, _.pickBy(alarm, (value, key) => key.startsWith("p.msp.ext."))); // msp alarm
+      if (_.isFunction(alarm.mspExtForPush)) Object.assign(alarmData, alarm.mspExtForPush()); // msp alarm: its short fields only
 
       let data = {
         gid: this.primarygid,

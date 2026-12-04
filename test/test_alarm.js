@@ -196,11 +196,29 @@ describe('Test msp alarm', () => {
     expect(alarm["p.msp.ext.note"]).to.be.equal('undefined');
   });
 
-  it('is a duplicate only for the same type, id and device', () => {
+  it('is a duplicate by type and id alone, whatever the device', () => {
     const alarm = am2._genAlarm(payload);
     expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.rule": "r-13" })))).to.be.true;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.device.ip": "192.168.1.21" })))).to.be.true;
     expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.id": "evt-2" })))).to.be.false;
-    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.device.ip": "192.168.1.21" })))).to.be.false;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.type": "vpn_down" })))).to.be.false;
+  });
+
+  it('pushes only the short msp fields, at most 512 bytes of them', () => {
+    const big = Object.assign({}, payload, {
+      "p.msp.ext.facts": JSON.stringify(Array(80).fill('x'.repeat(50))), "p.msp.ext.priority": "high",
+      "p.msp.ext.why": "y".repeat(65)
+    });
+    for (let i = 0; i < 20; i++) big[`p.msp.ext.k${String(i).padStart(2, '0')}`] = 'v'.repeat(60);
+    const alarm = am2._genAlarm(big);
+    const pushed = alarm.mspExtForPush();
+    expect(pushed).to.include({ "p.msp.ext.type": "nas_login", "p.msp.ext.id": "evt-1", "p.msp.ext.priority": "high" });
+    expect(pushed).to.not.have.property("p.msp.ext.facts");
+    expect(pushed).to.not.have.property("p.msp.ext.why");
+    const bytes = Object.entries(pushed).reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v), 0);
+    expect(bytes).to.be.at.most(512);
+    // the stored alarm keeps every field
+    expect(am2.jsonToAlarm(JSON.parse(JSON.stringify(alarm)))["p.msp.ext.facts"]).to.be.equal(big["p.msp.ext.facts"]);
   });
 
   it('needs no device', async () => {

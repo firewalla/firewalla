@@ -602,8 +602,9 @@ class CustomizedMspAlarm extends SenderCooldownAlarm {
     return false;
   }
 
+  // the sender decides what is the same event, whatever the device
   keysToCompareForDedup() {
-    return ["p.msp.ext.type", "p.msp.ext.id", "p.device.ip"];
+    return ["p.msp.ext.type", "p.msp.ext.id"];
   }
 
   requiredKeys() {
@@ -617,6 +618,22 @@ class CustomizedMspAlarm extends SenderCooldownAlarm {
 
   plainNotification() {
     return { title: this["p.notif.title"], body: this["p.notif.message"] };
+  }
+
+  // the msp fields a push carries: strings of at most 64 characters, in key order, while the keys and values add up to
+  // at most 512 bytes; the alarm keeps them all
+  mspExtForPush() {
+    const out = {};
+    let bytes = 0;
+    for (const key of Object.keys(this).filter(k => k.startsWith("p.msp.ext.")).sort()) {
+      const value = this[key];
+      if (!_.isString(value) || value.length > 64) continue;
+      const size = Buffer.byteLength(key) + Buffer.byteLength(value);
+      if (bytes + size > 512) continue;
+      bytes += size;
+      out[key] = value;
+    }
+    return out;
   }
 }
 
