@@ -33,12 +33,23 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
+const aiAdvisor = require('../alarm/AiAdvisor.js');
 
 const FEATURE_NAME = 'aca';
+// ask the LLM about findings no learned rule covers
+const ASK_AI_FEATURE_NAME = 'aca_ask_ai';
 const DEFAULT_LOG_FILE = '/blog/current/aca.log';
 const DEFAULT_COOLDOWN = 3600;
 const COOLDOWN_KEY_PREFIX = 'aca:cooldown:';
 const EVENT_TYPE = 'aca_finding';
+// written by AiRuleManager, the same shape as the rules in config
+const LEARNED_RULES_KEY = 'aca:learned:rules';
+
+// every finding of a device, newest first, read by DeviceReviewPlugin
+const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
+// enough that a burst of noisy findings does not push out a rare one before the device review sees it
+const RECENT_FINDINGS_MAX = 200;
+const RECENT_FINDINGS_TTL = 86400;
 
 // Turns abnormal connection findings into alarms and events: zssids writes them to aca.log, dap publishes them
 class AcaLogPlugin extends Sensor {
@@ -96,8 +107,19 @@ class AcaLogPlugin extends Sensor {
     // 2. Update device summary
     await this.updateDeviceSummary(context);
 
-    // 3. Decide by rules
-    const rule = this.findRule(context);
+    // 3. Decide by rules: a learned rule first, the default rules in config after it
+    const defaultRule = this.findRule(context);
+    const learnedRule = this.findRule(context, await this.loadLearnedRules());
+    let rule = defaultRule;
+    if (learnedRule) {
+      // a learned rule changes the action; cooldown and dedup stay those of the default rule it refines
+      log.info(`Learned rule ${learnedRule.name} decides ${finding.type} of ${context.device.id}: ${learnedRule.action}`);
+      rule = Object.assign({}, defaultRule, {
+        name: learnedRule.name,
+        action: learnedRule.action,
+        baseRule: defaultRule && defaultRule.name,
+      });
+    }
     if (!rule || rule.action === 'drop') {
       return;
     }
@@ -105,8 +127,8 @@ class AcaLogPlugin extends Sensor {
       log.warn(`Rule ${rule.name} has an unknown action ${rule.action}`);
       return;
     }
-    // each kind of finding has its own switch under the aca feature
-    if (rule.feature && !fc.isFeatureOn(rule.feature)) {
+    // each kind of finding has its own switch under the aca feature; a learned rule is about one case, so the switch of its kind does not hold it back
+    if (!learnedRule && rule.feature && !fc.isFeatureOn(rule.feature)) {
       return;
     }
     // alarms follow the cyber security switch, checked before the cooldown so turning it on again is not held back
@@ -133,6 +155,13 @@ class AcaLogPlugin extends Sensor {
       // nothing went out, so the next finding of the same kind may try again
       await rclient.delAsync(cooldownKey).catch(() => {});
       throw err;
+    }
+
+    // 6. A default rule raised an alarm no learned rule covers: ask the LLM in the background, so next time a rule decides
+    if (!learnedRule && rule.action === 'alarm' && fc.isFeatureOn(ASK_AI_FEATURE_NAME)) {
+      aiAdvisor.adviseOnFinding(context, defaultRule).catch((err) => {
+        log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}`, err.message);
+      });
     }
   }
 
@@ -241,14 +270,60 @@ class AcaLogPlugin extends Sensor {
   async addCloudInfo(context) {
   }
 
-  // Reserved: keep per-device counts of recent findings in context.summary
+  // Keeps every finding of the device for a day, whatever the rules decide, and puts the recent kinds in context.summary
   async updateDeviceSummary(context) {
+    const finding = context.finding;
+    const key = `${RECENT_FINDINGS_KEY_PREFIX}${context.device.id}`;
+    const entry = _.omitBy({
+      ts: finding.ts,
+      type: finding.type,
+      msg: finding.msg,
+      dst: finding.dst,
+      dst_p: finding.dst_p,
+      domain: finding.domain,
+    }, _.isNil);
+
+    await rclient.lpushAsync(key, JSON.stringify(entry));
+    await rclient.ltrimAsync(key, 0, RECENT_FINDINGS_MAX - 1);
+    await rclient.expireAsync(key, RECENT_FINDINGS_TTL);
+
+    const recentTypes = [];
+    const rawEntries = await rclient.lrangeAsync(key, 0, -1);
+    for (const raw of rawEntries) {
+      try {
+        const type = JSON.parse(raw).type;
+        if (!recentTypes.includes(type)) {
+          recentTypes.push(type);
+        }
+      } catch (err) {
+        // a broken entry only drops out of the summary
+      }
+    }
+    context.summary.recentTypes = recentTypes;
+    context.summary.recentCount = rawEntries.length;
   }
 
-  // the first rule whose conditions all hold: a list means one of its values, anything else an exact value
-  findRule(context) {
-    const rules = this.config.rules || [];
-    for (const rule of rules) {
+  // rules an LLM wrote through AiRuleManager, each only for the finding it learned about
+  async loadLearnedRules() {
+    const rawRules = await rclient.hgetallAsync(LEARNED_RULES_KEY);
+    const rules = [];
+    if (!rawRules) {
+      return rules;
+    }
+    for (const name of Object.keys(rawRules)) {
+      try {
+        rules.push(JSON.parse(rawRules[name]));
+      } catch (err) {
+        log.warn(`Skip unreadable learned rule ${name}`);
+      }
+    }
+    return rules;
+  }
+
+  // the first rule whose conditions all hold: a list means one of its values, anything else an exact value; the config rules when no list is given
+  findRule(context, rules) {
+    const candidates = rules || this.config.rules || [];
+    for (const rule of candidates) {
       const conditions = rule.match || {};
       let matched = true;
       for (const path of Object.keys(conditions)) {
@@ -276,7 +351,9 @@ class AcaLogPlugin extends Sensor {
     for (const path of dedupBy) {
       values.push(String(_.get(context, path)));
     }
-    return `${COOLDOWN_KEY_PREFIX}${rule.name}:${values.join('|')}`;
+    // a learned rule shares the cooldown of the default rule it refines, so taking over does not raise the alarm again
+    const cooldownName = rule.baseRule || rule.name;
+    return `${COOLDOWN_KEY_PREFIX}${cooldownName}:${values.join('|')}`;
   }
 
   // true when no cooldown was running and one has just started

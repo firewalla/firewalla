@@ -61,9 +61,11 @@ describe('AcaLogPlugin', function () {
 
   const originals = {};
   let plugin, features, cyberSecurity, recordingOn, enqueueResult, publishResult;
-  let alarms, events, cooldowns, fireApiEvents;
+  let alarms, events, cooldowns, fireApiEvents, learnedRules;
 
   before(() => {
+    originals.loadLearnedRules = AcaLogPlugin.prototype.loadLearnedRules;
+    originals.updateDeviceSummary = AcaLogPlugin.prototype.updateDeviceSummary;
     originals.isFeatureOn = fc.isFeatureOn;
     originals.setAsync = rclient.setAsync;
     originals.delAsync = rclient.delAsync;
@@ -87,6 +89,11 @@ describe('AcaLogPlugin', function () {
     alarms = [];
     events = [];
     cooldowns = new Map();
+
+    // the box's own learned rules and finding history must not leak into the tests
+    learnedRules = [];
+    AcaLogPlugin.prototype.loadLearnedRules = async () => learnedRules;
+    AcaLogPlugin.prototype.updateDeviceSummary = async () => {};
 
     fc.isFeatureOn = (name) => features[name] === true;
 
@@ -144,6 +151,8 @@ describe('AcaLogPlugin', function () {
   });
 
   afterEach(() => {
+    AcaLogPlugin.prototype.loadLearnedRules = originals.loadLearnedRules;
+    AcaLogPlugin.prototype.updateDeviceSummary = originals.updateDeviceSummary;
     fc.isFeatureOn = originals.isFeatureOn;
     rclient.setAsync = originals.setAsync;
     rclient.delAsync = originals.delAsync;
@@ -222,6 +231,43 @@ describe('AcaLogPlugin', function () {
       expect(events[0].labels).to.include({
         type: 'risky_port', rule: 'risky_port_other', deviceId: COMPUTER_MAC, dst: '172.182.252.133', dstPort: 22,
       });
+    });
+
+    it('alarms on an executable download once a day per device and kind', async () => {
+      const elf = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'downloaded an ELF executable (mips) from http://203.0.113.80/bins/mips',
+        dst: '203.0.113.80', dst_p: 80, proto: 'tcp',
+        evidence: { kind: 'elf', url: 'http://203.0.113.80/bins/mips', arch: 'mips', user_agent: 'Wget' },
+      });
+      const otherElf = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'downloaded an ELF executable (arm) from http://203.0.113.80/bins/arm7',
+        dst: '203.0.113.80', dst_p: 80, proto: 'tcp',
+        evidence: { kind: 'elf', url: 'http://203.0.113.80/bins/arm7', arch: 'arm' },
+      });
+      const tftp = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'TFTP read of arm7 from 203.0.113.81',
+        dst: '203.0.113.81', dst_p: 69, proto: 'udp',
+        evidence: { kind: 'tftp', file: 'arm7' },
+      });
+
+      await plugin.processLine(elf);
+      await plugin.processLine(otherElf);
+      await plugin.processLine(tftp);
+
+      expect(alarms).to.have.length(2);
+      expect(alarms[0]['p.aca.rule']).to.equal('exec_download');
+      expect(alarms[0]['p.dest.ip']).to.equal('203.0.113.80');
+      expect(alarms[0]['p.aca.dedup']).to.equal(`aca:cooldown:exec_download:${CAMERA_MAC}|elf`);
+      expect(cooldowns.get(alarms[0]['p.aca.dedup'])).to.equal(86400);
+      expect(alarms[1]['p.aca.dedup']).to.equal(`aca:cooldown:exec_download:${CAMERA_MAC}|tftp`);
+      expect(events).to.have.length(0);
+
+      features.aca_exec_download = false;
+      await plugin.processLine(findingLine(PRINTER_MAC, {
+        type: 'exec_download', msg: 'downloaded a shell script from http://203.0.113.80/x.sh',
+        evidence: { kind: 'script', url: 'http://203.0.113.80/x.sh' },
+      }));
+      expect(alarms).to.have.length(2);
     });
 
     it('drops beacons unless their switch is turned on', async () => {
@@ -683,6 +729,49 @@ describe('AcaLogPlugin', function () {
       expect(byDetector['p.aca.type']).to.equal('fan_out');
       expect(byDetector['p.device.mac']).to.equal(PRINTER_MAC);
       expect(byDetector.type).to.equal('ALARM_ACA');
+    });
+  });
+
+  describe('learned rules', () => {
+    it('decide before the default rules and keep the cooldown of the default rule they refine', async () => {
+      learnedRules = [
+        { name: 'ai_1', match: { 'finding.type': 'risky_port', 'device.id': COMPUTER_MAC }, action: 'drop' },
+        { name: 'ai_2', match: { 'finding.type': 'exec_download', 'device.id': CAMERA_MAC }, action: 'alarm' },
+      ];
+
+      // the default rule would record an event for SSH from a computer, the learned one drops it
+      await plugin.processLine(findingLine(COMPUTER_MAC, {
+        type: 'risky_port', msg: 'ssh to 172.182.252.133', dst: '172.182.252.133', dst_p: 22, proto: 'tcp',
+      }));
+      expect(events).to.have.length(0);
+
+      const elf = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'downloaded an ELF executable (mips) from http://203.0.113.80/bins/mips',
+        dst: '203.0.113.80', dst_p: 80, proto: 'tcp',
+        evidence: { kind: 'elf', url: 'http://203.0.113.80/bins/mips' },
+      });
+      await plugin.processLine(elf);
+      await plugin.processLine(elf);
+
+      expect(alarms).to.have.length(1);
+      expect(alarms[0]['p.aca.rule']).to.equal('ai_2');
+      expect(alarms[0]['p.aca.dedup']).to.equal(`aca:cooldown:exec_download:${CAMERA_MAC}|elf`);
+    });
+
+    it('are not held back by the switch of their kind', async () => {
+      features.aca_beacon = false;
+      const beacon = findingLine(CAMERA_MAC, {
+        type: 'beacon', msg: '8 connections to 13.216.200.40:8443 every 20s',
+        dst: '13.216.200.40', dst_p: 8443, proto: 'tcp', evidence: {},
+      });
+
+      await plugin.processLine(beacon);
+      expect(alarms).to.have.length(0);
+
+      learnedRules = [{ name: 'ai_3', match: { 'finding.type': 'beacon', 'finding.dst': '13.216.200.40' }, action: 'alarm' }];
+      await plugin.processLine(beacon);
+      expect(alarms).to.have.length(1);
+      expect(alarms[0]['p.aca.rule']).to.equal('ai_3');
     });
   });
 

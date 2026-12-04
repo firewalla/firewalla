@@ -66,6 +66,7 @@ const ALARM_EXPIRE_SLACK = 2 * 60 * 60;
 const EVENT_WINDOW_DAYS = 14;
 const ExceptionManager = require('./ExceptionManager.js');
 const exceptionManager = new ExceptionManager();
+const aiAdvisor = require('./AiAdvisor.js');
 
 const tm = require('./TrustManager.js');
 
@@ -647,7 +648,13 @@ module.exports = class {
           try {
             log.verbose("Try to create alarm:", event.alarm);
             let aid = await this.checkAndSaveAsync(alarm, event.profile);
-            if (aid > 0) log.info(`Alarm ${aid} is created successfully`);
+            if (aid > 0) {
+              log.info(`Alarm ${aid} is created successfully`);
+              // no exception covered it: let the LLM decide in the background whether it should be raised for this device
+              aiAdvisor.adviseOnAlarm(alarm, aid).catch((err) => {
+                log.warn(`Failed to ask the LLM about alarm ${aid}`, err.message);
+              });
+            }
           } catch (err) {
             if (err.code === 'ERR_DUP_ALARM' ||
                 err.code === 'ERR_NO_RELATED_APP_TIME_USAGE' ||
