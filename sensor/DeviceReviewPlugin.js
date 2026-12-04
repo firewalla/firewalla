@@ -289,7 +289,34 @@ class DeviceReviewPlugin extends Sensor {
     return `Firewalla paused this device's internet access for ${action.hours} hours.`;
   }
 
-  // what earlier reviews raised for the device, for the LLM to leave out unless it got worse
+  // every destination the findings and alarms name, with its IP when one is given
+  collectNamedDestinations(findings, alarms) {
+    const mentions = [];
+    for (const finding of findings) {
+      mentions.push({ dest: finding.domain || finding.dst, ip: finding.dst });
+    }
+    for (const alarm of alarms) {
+      mentions.push({ dest: alarm['p.dest.name'] || alarm['p.dest.ip'], ip: alarm['p.dest.ip'] });
+    }
+
+    const ipByDest = new Map();
+    for (const mention of mentions) {
+      if (!mention.dest) {
+        continue;
+      }
+      // one destination may be named several times; keep the first IP any of them gives
+      if (!ipByDest.get(mention.dest)) {
+        ipByDest.set(mention.dest, mention.ip || null);
+      }
+    }
+
+    const named = [];
+    for (const [dest, ip] of ipByDest) {
+      named.push({ dest: dest, ip: ip });
+    }
+    return named;
+  }
+
   // the findings in the window worth showing: every key finding, and only the newest few of each noisy kind, with how many of each kind there were
   async pickFindings(mac, since, settings) {
     // newest first, as AcaLogPlugin pushes them
@@ -402,6 +429,7 @@ class DeviceReviewPlugin extends Sensor {
     return actions;
   }
 
+  // what earlier reviews raised for the device, given to the next review as history
   async getReportedIssues(mac) {
     const rawIssues = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
     const issues = [];
@@ -488,12 +516,9 @@ class DeviceReviewPlugin extends Sensor {
     unflagged.sort((a, b) => (b.up + b.down) - (a.up + a.down));
     const top = unflagged.slice(0, settings.topCount);
     const rest = unflagged.slice(settings.topCount);
-    let restBytes = 0;
-    for (const row of rest) {
-      restBytes += row.up + row.down;
-    }
 
     const findingPick = await this.pickFindings(mac, since, settings);
+    const recentAlarms = await this.getRecentAlarms(mac, settings.windowHours * 3600);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -508,6 +533,31 @@ class DeviceReviewPlugin extends Sensor {
     }
     for (const row of top) {
       row.why = 'busiest';
+      destinations.push(row);
+    }
+    // a destination a finding or an alarm names is listed too, so the review can raise an issue about it
+    const listedDests = new Set();
+    for (const row of destinations) {
+      listedDests.add(row.dest);
+    }
+    for (const named of this.collectNamedDestinations(findingPick.findings, recentAlarms)) {
+      if (listedDests.has(named.dest) || listedDests.has(named.ip)) {
+        continue;
+      }
+      // the device may have had a little traffic there, too little to make the list above
+      let row = null;
+      for (const restRow of rest) {
+        if (restRow.dest === named.dest || restRow.dest === named.ip || restRow.sampleIps.includes(named.ip)) {
+          row = restRow;
+          break;
+        }
+      }
+      // no traffic at all, like a lookup or a check-in that never got an answer
+      if (!row) {
+        row = { dest: named.dest };
+      }
+      row.why = 'signal';
+      listedDests.add(row.dest);
       destinations.push(row);
     }
 
@@ -531,12 +581,11 @@ class DeviceReviewPlugin extends Sensor {
         totals: { conns: totalConns, destinations: groups.size, up: totalUp, down: totalDown },
         flaggedCount: flagged.length,
         destinations: destinations,
-        others: { count: rest.length, bytes: restBytes },
       },
       signals: {
         aca: findingPick.findings,
         acaCounts: findingPick.counts,
-        alarms: await this.getRecentAlarms(mac, settings.windowHours * 3600),
+        alarms: recentAlarms,
       },
       history: {
         issues: await this.getReportedIssues(mac),
@@ -551,7 +600,8 @@ class DeviceReviewPlugin extends Sensor {
     const destinations = [];
     for (const row of rows) {
       destinations.push(row.dest);
-      for (const ip of row.sampleIps) {
+      // a signal line with no traffic has no addresses
+      for (const ip of row.sampleIps || []) {
         destinations.push(ip);
       }
     }
