@@ -85,7 +85,7 @@ const dnsTool = new DNSTool()
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
 
-const Queue = require('bee-queue')
+const Queue = require('../util/BeeQueue.js')
 const LRU = require('lru-cache');
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
@@ -989,16 +989,6 @@ module.exports = class {
         return true;
       } catch (err) {
         log.error("Failed to create alarm job", err.message);
-        if (err.message && err.message.includes("NOSCRIPT")) {
-          // this is usually caused by unexpected redis restart and previously loaded scripts are flushed
-          log.info("Re-creating alarm queue ...");
-          await this.queue.close();
-          await this.setupAlarmQueue();
-          if (retry) {
-            log.info("Retry creating alarm ...", alarm);
-            return await this.enqueueAlarm(alarm, false, profile);
-          }
-        }
       }
     }
     return false;
