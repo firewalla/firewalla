@@ -39,11 +39,11 @@ const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
 const RUN_CHANNEL = 'device_review:run';
 const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
-// issues already raised for a device, one field per destination, so a later review does not raise them again
+// issues raised for a device, one field per destination, kept as history for later reviews
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
 const ALARM_TYPE = 'ai_review';
-// said once after the actions an alarm tells about
+// ends every action alarm
 const UNDO_SENTENCE = 'Delete the rule in the app to undo it.';
 const LOCK_ROUND = 'device_review_round';
 const SAMPLE_IP_COUNT = 10;
@@ -60,6 +60,10 @@ const DEFAULTS = {
   windowHours: 6,
   topCount: 20,
   reviewCooldown: 86400,
+  // a device reviewed lately is reviewed again this soon at the earliest, once it has new signals
+  minReviewGap: 3600,
+  // finding kinds that count as a new signal; alarms of any security kind count too
+  recheckFindingTypes: ['exec_download', 'c2_destination', 'dns_dga', 'dns_tunnel'],
   reportedTtl: 604800,
 };
 
@@ -120,18 +124,32 @@ class DeviceReviewPlugin extends Sensor {
     });
   }
 
-  // devices not reviewed lately, the ones with recent findings first, then IoT
+  // devices not reviewed lately, and devices reviewed lately that show new signals since; new signals first, then recent findings, then IoT
   async pickDevices() {
     const settings = this.getSettings();
     const activeHosts = hostManager.getActiveHosts();
+    const now = Date.now() / 1000;
+    const newestAlarmTimes = await this.getNewestSecurityAlarmTimes(settings.reviewCooldown);
     const candidates = [];
+    let recheckCount = 0;
     for (const host of activeHosts) {
       const mac = host.o.mac;
-      const reviewedLately = await rclient.existsAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`);
-      if (reviewedLately) {
-        continue;
-      }
       let score = 0;
+      const lastReview = await rclient.getAsync(`${LAST_REVIEW_KEY_PREFIX}${mac}`);
+      if (lastReview) {
+        const lastReviewTime = Number(lastReview);
+        if (now - lastReviewTime < settings.minReviewGap) {
+          continue;
+        }
+        const newestAlarmTime = newestAlarmTimes.get(mac) || 0;
+        const newestFindingTime = await this.getNewestFindingTime(mac, settings.recheckFindingTypes);
+        if (newestAlarmTime <= lastReviewTime && newestFindingTime <= lastReviewTime) {
+          continue;
+        }
+        // something new happened on a device already reviewed, it goes before the ones waiting for their daily turn
+        score += 4;
+        recheckCount++;
+      }
       const findingCount = await rclient.llenAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`);
       if (findingCount > 0) {
         score += 2;
@@ -148,8 +166,49 @@ class DeviceReviewPlugin extends Sensor {
     let perRound = Math.ceil(activeHosts.length / roundsPerCooldown);
     perRound = Math.max(perRound, settings.minDevicesPerRound);
     perRound = Math.min(perRound, settings.maxDevicesPerRound);
-    log.info(`${activeHosts.length} active devices, ${candidates.length} not reviewed lately, ${perRound} per round`);
+    log.info(`${activeHosts.length} active devices, ${candidates.length} to review (${recheckCount} with new signals), ${perRound} per round`);
     return candidates.slice(0, perRound).map((candidate) => candidate.mac);
+  }
+
+  // the time of each device's newest security alarm, leaving out the alarms reviews raise themselves
+  async getNewestSecurityAlarmTimes(seconds) {
+    const alarms = await am2.loadRecentAlarmsAsync(seconds);
+    const newestTimes = new Map();
+    for (const alarm of alarms) {
+      if (!alarm || !alarm.isSecurityAlarm()) {
+        continue;
+      }
+      if (alarm['p.aca.type'] === ALARM_TYPE) {
+        continue;
+      }
+      const mac = alarm['p.device.mac'];
+      const time = Number(alarm.timestamp);
+      if (!mac || !time) {
+        continue;
+      }
+      if (time > (newestTimes.get(mac) || 0)) {
+        newestTimes.set(mac, time);
+      }
+    }
+    return newestTimes;
+  }
+
+  // the time of the device's newest finding of one of the given kinds, 0 when there is none
+  async getNewestFindingTime(mac, types) {
+    // newest first, as AcaLogPlugin pushes them
+    const rawFindings = await rclient.lrangeAsync(`${RECENT_FINDINGS_KEY_PREFIX}${mac}`, 0, -1);
+    for (const raw of rawFindings) {
+      let finding = null;
+      try {
+        finding = JSON.parse(raw);
+      } catch (err) {
+        continue;
+      }
+      if (types.includes(finding.type)) {
+        return Number(finding.ts) || 0;
+      }
+    }
+    return 0;
   }
 
   getDeviceType(host) {
@@ -190,16 +249,9 @@ class DeviceReviewPlugin extends Sensor {
     if (!answer || answer.verdict !== 'suspicious') {
       return;
     }
-    // each issue gets its own alarm in the LLM's words
+    // each issue gets its own alarm in the LLM's words; the alarm dedup drops the same issue again within the hour
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
     for (const issue of answer.issues) {
-      // the summary told the LLM what was raised before, this makes sure it is not raised twice anyway
-      const reportedBefore = await rclient.hexistsAsync(reportedKey, issue.dest);
-      if (reportedBefore) {
-        log.info(`Skip the review issue of ${mac} about ${issue.dest}, raised before`);
-        continue;
-      }
-
       const dedup = `device_review:${mac}:${issue.dest}`;
       const sent = await this.sendAlarm(host, issue.dest, issue.what, issue.severity, dedup);
       if (!sent) {

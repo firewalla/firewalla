@@ -957,6 +957,8 @@
       "windowHours": 6,
       "topCount": 20,
       "reviewCooldown": 86400,
+      "minReviewGap": 3600,
+      "recheckFindingTypes": ["exec_download", "c2_destination", "dns_dga", "dns_tunnel"],
       "reportedTtl": 604800
     },
     "WireGuardPlugin": {},
