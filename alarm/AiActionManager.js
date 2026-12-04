@@ -22,6 +22,7 @@ const rclient = require('../util/redis_manager.js').getRedisClient();
 const Policy = require('./Policy.js');
 const PolicyManager2 = require('./PolicyManager2.js');
 const pm2 = new PolicyManager2();
+const sysManager = require('../net2/SysManager.js');
 
 // every action an LLM took: id -> what was done, why, and the policy that does it
 const ACTIONS_KEY = 'ai:actions';
@@ -34,6 +35,8 @@ const ALLOWED_ACTIONS = {
 };
 const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 const DOMAIN_PATTERN = /^[a-z0-9.-]+\.[a-z]{2,}$/;
+// Firewalla's own services and DDNS names; blocking them cuts the box or the app off, whatever the LLM thought
+const FIREWALLA_DOMAINS = ['firewalla.com', 'firewalla.net', 'firewalla.org', 'encipher.io'];
 
 // Carries out what an LLM decided to do about a device, as a timed block policy, keeping a record that can take it back
 class AiActionManager {
@@ -103,6 +106,10 @@ class AiActionManager {
       } else {
         throw new Error(`bad destination ${action.dest}`);
       }
+      const protectedReason = this.getProtectedReason(dest);
+      if (protectedReason) {
+        throw new Error(`${dest} is ${protectedReason}, never blocked`);
+      }
       // every device only when asked; otherwise just the device that went there
       if (action.scope === 'network') {
         scope = 'network';
@@ -146,6 +153,34 @@ class AiActionManager {
       }
     }
     return records;
+  }
+
+  // why a destination must never be blocked, or null when it may be
+  getProtectedReason(dest) {
+    if (net.isIP(dest)) {
+      if (sysManager.isMyIP(dest, false)) {
+        return 'an address of the router itself';
+      }
+      const publicIps = Object.values(sysManager.getPublicIPs() || {});
+      if (sysManager.publicIp) {
+        publicIps.push(sysManager.publicIp);
+      }
+      if (publicIps.includes(dest)) {
+        return 'the public address of the router itself';
+      }
+      return null;
+    }
+
+    const ddns = sysManager.myDDNS();
+    if (ddns && dest === ddns.toLowerCase()) {
+      return 'the DDNS name of the router itself';
+    }
+    for (const domain of FIREWALLA_DOMAINS) {
+      if (dest === domain || dest.endsWith(`.${domain}`)) {
+        return 'a Firewalla service';
+      }
+    }
+    return null;
   }
 
   // lifts the block before its time and drops the record
