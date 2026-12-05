@@ -72,7 +72,7 @@ UV_THREADPOOL_SIZE=16 $FIREWALLA_HOME/bin/node \
     -max-old-space-size=$MAX_OLD_SPACE_SIZE \
     $service_run $extra_opts
 )
-# node_rc=$?
+node_rc=$?
 #
 # # Reached only when node exits on its own (systemctl stop/restart kills this script too).
 # # If the upgraded Node exits within 5 minutes 3 times in 30 minutes, latch its version into
@@ -90,4 +90,4 @@ UV_THREADPOOL_SIZE=16 $FIREWALLA_HOME/bin/node \
 # fi
 
 #    --inspect=0.0.0.0:$dport\
-exit $rc
+exit $node_rc
