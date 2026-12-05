@@ -147,12 +147,19 @@ class InternalScanSensor extends Sensor {
     if (_.has(previousScanResult, "tasks"))
       this.scheduledScanTasks = previousScanResult.tasks || {};
     // set state of previous pending/running tasks to "stopped" on service restart
+    let interruptedTaskFound = false;
     for (const key of Object.keys(this.scheduledScanTasks)) {
       const task = this.scheduledScanTasks[key];
       if (task.state === STATE_QUEUED || task.state === STATE_SCANNING) {
         task.state = STATE_STOPPED;
         task.ets = Date.now() / 1000;
+        interruptedTaskFound = true;
       }
+    }
+    if (interruptedTaskFound) {
+      await this.saveScanTasks().catch((err) => {
+        log.error(`Failed to save interrupted weak password scan tasks as stopped`, err.message);
+      });
     }
     await execFile("sudo", ["cp", "../extension/nmap/scripts/mysql.lua", "/usr/share/nmap/nselib/"]).catch((err) => {});
     setInterval(() => {
