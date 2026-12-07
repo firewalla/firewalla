@@ -5,12 +5,10 @@
 # $3: url
 # $4: fullcontrol
 
-STAGE=""
+STAGE=/home/pi/tmp/sendlog
 
 cleanup() {
-  if [[ -n "$STAGE" && -d "$STAGE" ]]; then
-    rm -rf -- "$STAGE" 2>/dev/null || sudo -n rm -rf -- "$STAGE"
-  fi
+  rm -rf -- "$STAGE" 2>/dev/null || sudo -n rm -rf -- "$STAGE"
 }
 
 fail() {
@@ -24,7 +22,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p /home/pi/tmp || fail "cannot create /home/pi/tmp"
-STAGE=$(mktemp -d /home/pi/tmp/sendlog.XXXXXX) || fail "cannot create staging directory"
+cleanup
+mkdir -m 700 "$STAGE" || fail "cannot create staging directory"
 
 FIREWALLA_TMP="$STAGE" /home/pi/firewalla/scripts/techsupport short 10
 [[ -s "$STAGE/support.tar.gz" ]] || fail "techsupport did not produce a bundle"
