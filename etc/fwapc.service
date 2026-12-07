@@ -6,7 +6,7 @@ After=network.target
 User=pi
 Restart=always
 LimitNOFILE=65535
-ExecStart=/bin/bash -c 'set -o pipefail; test -f /home/pi/.firewalla/run/assets/fwapc && ( /home/pi/.firewalla/run/assets/fwapc 2>&1 | { /home/pi/firewalla/scripts/tee_log.sh /home/pi/.forever/fwapc.log || tee -a /home/pi/.forever/fwapc.log; } &>/dev/null )'
+ExecStart=/bin/bash -c 'test -f /home/pi/.firewalla/run/assets/fwapc && ( /home/pi/.firewalla/run/assets/fwapc 2>&1 | { /home/pi/firewalla/scripts/tee_log.sh /home/pi/.forever/fwapc.log || tee -a /home/pi/.forever/fwapc.log; } &>/dev/null; exit $${PIPESTATUS[0]} )'
 RestartSec=3
 
 [Install]

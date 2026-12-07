@@ -8,7 +8,7 @@ Restart=always
 LimitNOFILE=65535
 WorkingDirectory=/home/pi/firewalla/net2
 OOMScoreAdjust=-600
-ExecStart=/bin/bash -c 'set -o pipefail; /home/pi/firewalla/scripts/start_service.sh FireMain 2>&1 | { /home/pi/firewalla/scripts/tee_log.sh /home/pi/.forever/main.log || tee -a /home/pi/.forever/main.log; } &>/dev/null'
+ExecStart=/bin/bash -c '/home/pi/firewalla/scripts/start_service.sh FireMain 2>&1 | { /home/pi/firewalla/scripts/tee_log.sh /home/pi/.forever/main.log || tee -a /home/pi/.forever/main.log; } &>/dev/null; exit $${PIPESTATUS[0]}'
 
 [Install]
 WantedBy=multi-user.target
