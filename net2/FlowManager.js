@@ -387,8 +387,8 @@ module.exports = class FlowManager {
             flow.du = o.ts + o.du - flow.ts;
           }
           if (flow.ts > o.ts) {
-            flow.ts = o.ts;
             flow.du = flow.ts + flow.du - o.ts;
+            flow.ts = o.ts;
           }
 
           flow.sp = _.union(flow.sp, o.sp)
