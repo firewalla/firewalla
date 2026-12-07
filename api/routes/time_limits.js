@@ -29,6 +29,7 @@ try { moment.tz.load(require('../../vendor_lib/moment-tz-data.json')); } catch (
 const TagManager = require('../../net2/TagManager.js');
 const firewalla = require('../../net2/Firewalla.js');
 const sem = require('../../sensor/SensorEventManager.js').getInstance();
+const { getPeerIP } = require('../lib/clientIP.js');
 
 const fs = require('fs');
 const Mustache = require('mustache');
@@ -37,14 +38,6 @@ const CLOUD_VIEW_ASSETS_PATH = "/home/pi/.firewalla/run/assets/views";
 
 const hostManager = new HostManager();
 const accessRequestManager = getAccessRequestManager();
-
-function getClientIP(req) {
-  let ip = req.connection && req.connection.remoteAddress;
-  if (ip && ip.startsWith('::ffff:')) {
-    ip = ip.substring(7);
-  }
-  return ip;
-}
 
 /**
  * Build rule tag values (prefix + uid) and names from AccessRequestManager.getUserRelatedTags result.
@@ -91,7 +84,7 @@ async function getDeviceUserFromRequest(req) {
   if (req.body && req.body.mac) {
     mac = req.body.mac;
   }
-  let target = getClientIP(req);
+  let target = getPeerIP(req);
 
   if (mac) {
     if (firewalla.isDevelopmentVersion()) {
@@ -112,7 +105,7 @@ async function getDeviceUserFromRequest(req) {
 }
 
 router.get('/', async (req, res) => {
-  let target = getClientIP(req);
+  let target = getPeerIP(req);
 
   if (req.query && req.query.mac) { 
     if (firewalla.isDevelopmentVersion()) {

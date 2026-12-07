@@ -32,14 +32,10 @@ const log = require('../../net2/logger.js')(__filename);
 const fwapc = require('../../net2/fwapc.js');
 const rclient = require('../../util/redis_manager.js').getRedisClient();
 const { isValidIp4, apIpInDeviceSubnet } = require('./apAddr.js');
+const { getPeerIP, unwrapMappedIPv4 } = require('../lib/clientIP.js');
 
 const AP_UI_PORT = 8833;
 const AP_UI_PATH = '/ss/';
-
-function unwrap(ip) {
-  if (ip && ip.startsWith('::ffff:')) ip = ip.slice(7); // unwrap IPv4-mapped IPv6
-  return ip;
-}
 
 // only a local reverse proxy (the box fronting this endpoint) is trusted to set
 // x-forwarded-for / x-real-ip. loopback peers are the box itself.
@@ -50,11 +46,12 @@ function isTrustedProxy(ip) {
 // Resolve the requesting device's ip. Default to the socket peer so a LAN client
 // cannot impersonate another device by sending its own x-forwarded-for header.
 // Forwarded headers are honoured only when the immediate peer is a trusted proxy.
+// Kept here, not in clientIP.js: other routes must never trust forwarded headers.
 function clientIp(req) {
-  const peer = unwrap((req.socket && req.socket.remoteAddress) || '');
+  const peer = getPeerIP(req) || '';
   if (isTrustedProxy(peer)) {
     const fwd = req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
-    if (fwd) return unwrap(fwd.split(',')[0].trim());
+    if (fwd) return unwrapMappedIPv4(fwd.split(',')[0].trim());
   }
   return peer;
 }
