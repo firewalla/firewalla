@@ -1429,7 +1429,7 @@ class FreeRadius {
 
   // redact secret values in a JSON string, values may contain escaped quotes
   mask(jsonStr) {
-    return jsonStr.replace(/"(secret|passwd|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
+    return jsonStr.replace(/"(secret|passwd|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
   }
 }
 
