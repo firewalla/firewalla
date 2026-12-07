@@ -121,10 +121,13 @@ function delay(t) {
   });
 }
 
-const keysToRedact = new Set(["password", "passwd", "psk", "key", "psks", "secret", "private_key_pass"]);
+const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken"]);
 function redactLog(obj, redactRequired = false, depth) {
-  if (!obj || depth > 6)
+  if (!obj)
     return obj;
+  // past the depth limit a value under a redacted key is still masked whole
+  if (depth > 6)
+    return redactRequired ? "*** redacted ***" : obj;
   // obj should be either object or array
   const objCopy = _.isArray(obj) ? [] : _.clone(obj);
   try {
@@ -471,6 +474,7 @@ module.exports = {
   difference,
   versionCompare,
   argumentsToString,
+  redactLog,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,

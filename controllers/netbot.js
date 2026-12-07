@@ -4261,16 +4261,18 @@ class netBot extends ControllerBot {
       ignoreRate = rawmsg.message.obj.data.ignoreRate;
       delete rawmsg.message.obj.data.ignoreRate;
     }
+    // metadata only, a batchAction response echoes each subrequest past redactLog's depth
+    const logResponse = (response) => log.silly('msgHandler returned', response && response.mtype, response && response.replyid, response && response.code)
     if (ignoreRate) {
       // log.info('ignore rate limit');
       const response = await this.msgHandler(gid, rawmsg)
-      log.silly('msgHandler returned', response)
+      logResponse(response)
       return response
     } else {
       try {
         await this.rateLimiter[from].consume('msg_handler')
         const response = await this.msgHandler(gid, rawmsg)
-        log.silly('msgHandler returned', response)
+        logResponse(response)
         return response
       } catch (err) {
         log.error(err)
@@ -4291,7 +4293,9 @@ class netBot extends ControllerBot {
   }
 
   async msgHandler(gid, rawmsg, cloudOptions) {
-    log.debug(gid, rawmsg, cloudOptions)
+    // metadata only, a payload nested past redactLog's depth (e.g. batchAction) would be logged unredacted
+    const obj = _.get(rawmsg, 'message.obj');
+    log.debug(gid, rawmsg.mtype, obj && obj.mtype, obj && obj.data && obj.data.item, obj && obj.id, obj && obj.target, cloudOptions)
 
     if(rawmsg.err === "decrypt_error") {
       return this.simpleTxData(rawmsg, null, { code: 412, msg: "decryption error" }, cloudOptions);
@@ -4337,7 +4341,7 @@ class netBot extends ControllerBot {
             (aplt == "ios" || aplt == "android" )
           ) {
             if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
-              log.warn('deny access from eid', eid, "with", version, JSON.stringify(rawmsg));
+              log.warn('deny access from eid', eid, "with", version, rawmsg.message.obj.mtype, msg.data.item);
               return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
             }
           }
