@@ -1289,3 +1289,90 @@ describe('Test one time rule with a future start time', function() {
     });
   });
 });
+
+describe('Test activatedTime rollback when _enforce fails', function() {
+  this.timeout(10000);
+
+  const rclient = require('../util/redis_manager.js').getRedisClient();
+  const pid = 'testActivatedTimeRollbackPid';
+  const key = `policy:${pid}`;
+  const pm2 = new PolicyManager2();
+  let origIsFirewallaOrCloud;
+  let origEnforceRules;
+
+  beforeEach(async () => {
+    await rclient.delAsync(key);
+    await rclient.hmsetAsync(key, { pid, type: 'dns', target: 'rollback-test.example', action: 'block', timestamp: String(Date.now() / 1000) });
+    origIsFirewallaOrCloud = pm2.isFirewallaOrCloud;
+    origEnforceRules = pm2._enforceRules;
+  });
+
+  afterEach(async () => {
+    pm2.isFirewallaOrCloud = origIsFirewallaOrCloud;
+    pm2._enforceRules = origEnforceRules;
+    await rclient.delAsync(key);
+  });
+
+  it('clears the activatedTime it wrote and rethrows the original error', async () => {
+    pm2.isFirewallaOrCloud = () => true;
+    const policy = new Policy({ pid, type: 'dns', target: 'rollback-test.example', action: 'block' });
+
+    let error = null;
+    await pm2._enforce(policy).catch(err => { error = err; });
+
+    expect(error).to.not.be.null;
+    expect(error.message).to.equal("Firewalla and it's cloud service can't be blocked.");
+    expect(await rclient.hgetAsync(key, 'activatedTime')).to.be.null;
+    expect(policy.activatedTime).to.be.undefined;
+  });
+
+  it('keeps an activatedTime that was already set before this enforcement', async () => {
+    await rclient.hsetAsync(key, 'activatedTime', '1700000000.5');
+    pm2.isFirewallaOrCloud = () => true;
+    const policy = new Policy({ pid, type: 'dns', target: 'rollback-test.example', action: 'block', activatedTime: '1700000000.5' });
+
+    let error = null;
+    await pm2._enforce(policy).catch(err => { error = err; });
+
+    expect(error).to.not.be.null;
+    expect(await rclient.hgetAsync(key, 'activatedTime')).to.equal('1700000000.5');
+    expect(policy.activatedTime).to.equal('1700000000.5');
+  });
+
+  it('keeps activatedTime when enforcement succeeds', async () => {
+    pm2._enforceRules = async () => {};
+    const policy = new Policy({ pid, type: 'dns', target: 'rollback-test.example', action: 'block' });
+
+    await pm2._enforce(policy);
+
+    expect(policy.activatedTime).to.be.a('number');
+    expect(await rclient.hgetAsync(key, 'activatedTime')).to.equal(String(policy.activatedTime));
+  });
+
+  it('does not clear an activatedTime written by another enforcement in the meantime', async () => {
+    pm2._enforceRules = async () => {
+      await rclient.hsetAsync(key, 'activatedTime', '1800000000.25');
+      throw new Error('enforce failed');
+    };
+    const policy = new Policy({ pid, type: 'dns', target: 'rollback-test.example', action: 'block' });
+
+    let error = null;
+    await pm2._enforce(policy).catch(err => { error = err; });
+
+    expect(error.message).to.equal('enforce failed');
+    expect(await rclient.hgetAsync(key, 'activatedTime')).to.equal('1800000000.25');
+  });
+
+  it('still throws "Policy not exist" before enforcing a deleted policy', async () => {
+    await rclient.delAsync(key);
+    let enforceRulesCalled = false;
+    pm2._enforceRules = async () => { enforceRulesCalled = true; };
+    const policy = new Policy({ pid, type: 'dns', target: 'rollback-test.example', action: 'block' });
+
+    let error = null;
+    await pm2._enforce(policy).catch(err => { error = err; });
+
+    expect(error.message).to.equal('Policy not exist');
+    expect(enforceRulesCalled).to.be.false;
+  });
+});
