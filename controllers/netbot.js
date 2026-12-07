@@ -704,9 +704,11 @@ class netBot extends ControllerBot {
         "p.vpn.overrideDefaultRoute", "p.vpn.strictvpn", "p.vpn.subtype", "p.vpn.displayname", "p.vpn.devicecount", "p.vpn.protocol", // VPN disconnect/restore alarm
         "p.vwg.name", "p.vwg.uuid", "p.vwg.strictvpn", "p.vwg.devicecount", // VPN group connectivity change alarm
         "p.wan.name", // data usage alarm
+        "p.notif.title", "p.notif.message", // customized and msp alarms
       ];
       Object.assign(alarmData, _.pick(alarm, appUsedKeys));
       Object.assign(alarmData, _.pickBy(alarm, (value, key) => key.startsWith("p.suricata.extra."))); // suricata notice alarm
+      if (_.isFunction(alarm.mspExtForPush)) Object.assign(alarmData, alarm.mspExtForPush()); // msp alarm: its short fields only
 
       let data = {
         gid: this.primarygid,
@@ -747,25 +749,33 @@ class netBot extends ControllerBot {
 
       if (alarm) {
         const includeNameInNotification = await rclient.hgetAsync("sys:config", "includeNameInNotification");
-        const newArray = alarm.localizedNotificationTitleArray().slice(0);
+        let boxNamePrefix = "";
         if (includeNameInNotification === "1") {
-          newArray.push(`[${this.getDeviceName()}] `);
+          boxNamePrefix = `[${this.getDeviceName()}] `;
           data.boxName = this.getDeviceName();
-        } else {
-          newArray.push("");
         }
 
-        notifMsg["title-loc-key"] = alarm.localizedNotificationTitleKey();
-        notifMsg["title-loc-args"] = newArray;
-        notifMsg["loc-key"] = alarm.localizedNotificationContentKey();
-        notifMsg["loc-args"] = alarm.localizedNotificationContentArray();
-        notifMsg["title_loc_key"] = alarm.localizedNotificationTitleKey().replace(/[.:-]/g, '_');
-        notifMsg["title_loc_args"] = newArray;
-        notifMsg["body_loc_key"] = alarm.localizedNotificationContentKey().replace(/[.:-]/g, '_');
-        notifMsg["body_loc_args"] = alarm.localizedNotificationContentArray();
+        const plain = alarm.plainNotification();
+        if (plain) {
+          // shown as is; tx2 adds the box name
+          notifMsg.title = plain.title;
+          notifMsg.body = plain.body;
+        } else {
+          const newArray = alarm.localizedNotificationTitleArray().slice(0);
+          newArray.push(boxNamePrefix);
 
-        delete notifMsg.title;
-        delete notifMsg.body;
+          notifMsg["title-loc-key"] = alarm.localizedNotificationTitleKey();
+          notifMsg["title-loc-args"] = newArray;
+          notifMsg["loc-key"] = alarm.localizedNotificationContentKey();
+          notifMsg["loc-args"] = alarm.localizedNotificationContentArray();
+          notifMsg["title_loc_key"] = alarm.localizedNotificationTitleKey().replace(/[.:-]/g, '_');
+          notifMsg["title_loc_args"] = newArray;
+          notifMsg["body_loc_key"] = alarm.localizedNotificationContentKey().replace(/[.:-]/g, '_');
+          notifMsg["body_loc_args"] = alarm.localizedNotificationContentArray();
+
+          delete notifMsg.title;
+          delete notifMsg.body;
+        }
       }
 
       this.tx2(this.primarygid, "test", notifMsg, data);
