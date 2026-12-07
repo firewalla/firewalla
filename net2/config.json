@@ -1029,6 +1029,7 @@
       ]
     },
     "CountryIntelPlugin": {},
+    "ASNIntelPlugin": {},
     "DeviceSTPSensor": {},
     "FanSensor": {},
     "LEDSensor": {},
@@ -1522,6 +1523,7 @@
     "dns_proxy": false,
     "fast_intel": true,
     "country": true,
+    "asn": false,
     "dnsmasq_log_allow": true,
     "dnsmasq_log_allow_redis": false,
     "dns_flow": true,

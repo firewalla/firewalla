@@ -1461,6 +1461,8 @@ module.exports = class {
             else
               obj[key] = JSON.parse(value);
           } catch (err) { log.warn("fail to convert to alarm, key", key, err.message) }
+        } else if (_.isString(value) && Alarm.numberKeys.has(key)) {
+          obj[key] = Number(value);
         }
       }
       return obj;
