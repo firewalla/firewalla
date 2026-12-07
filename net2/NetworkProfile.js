@@ -118,6 +118,7 @@ class NetworkProfile extends Monitorable {
   static defaultPolicy() {
     return Object.assign(super.defaultPolicy(), {
       ntp_redirect: { state: false },
+      apiAccess: { enabled: true },
     })
   }
 
