@@ -474,6 +474,7 @@ module.exports = {
   difference,
   versionCompare,
   argumentsToString,
+  redactLog,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,
