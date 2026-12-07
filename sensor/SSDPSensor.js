@@ -29,6 +29,7 @@ const xml2json = require('../extension/xml2json/xml2json.js')
 const l2 = require('../util/Layer2.js');
 
 const URL = require('url').URL;
+const os = require('os');
 const sm = require('../net2/SysManager.js');
 const Message = require('../net2/Message.js');
 
@@ -165,6 +166,17 @@ class SSDPSensor extends Sensor {
     }
   }
 
+  hasIPv4Interface(ifaces) {
+    let addresses;
+    try {
+      addresses = os.networkInterfaces();
+    } catch (err) {
+      log.warn(`Failed to read network interfaces`, err.message);
+      return true;
+    }
+    return ifaces.some(name => Array.isArray(addresses[name]) && addresses[name].some(a => a.internal == false && a.family == "IPv4"));
+  }
+
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
@@ -174,6 +186,14 @@ class SSDPSensor extends Sensor {
       this.ssdpClient = null;
       const monitoringInterfaces = sm.getMonitoringInterfaces();
       const ifaces = monitoringInterfaces.filter(i => i.name && !i.name.endsWith(":0")).map(i => i.name);
+      if (!this.hasIPv4Interface(ifaces)) {
+        if (!this.noIPv4InterfaceLogged) {
+          log.info(`No IPv4 address on monitored interfaces [${ifaces.join(",")}], skip SSDP search until one is available`);
+          this.noIPv4InterfaceLogged = true;
+        }
+        return;
+      }
+      this.noIPv4InterfaceLogged = false;
       this.ssdpClient = new SSDPClient({interfaces: ifaces, explicitSocketBind: true});
       this.ssdpClient.on('response', (header, statusCode, rinfo) => {
         this.onResponse(header, statusCode, rinfo)
