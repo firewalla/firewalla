@@ -20,7 +20,6 @@ const net = require('net');
 
 const log = require('../net2/logger.js')(__filename);
 const Sensor = require('./Sensor.js').Sensor;
-const fc = require('../net2/config.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const sclient = require('../util/redis_manager.js').getSubscriptionClient();
 const country = require('../extension/country/country.js');
@@ -38,7 +37,6 @@ const sysManager = require('../net2/SysManager.js');
 const FireRouter = require('../net2/FireRouter.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
-const FEATURE_NAME = 'device_review';
 // publish a MAC to review that device now, or anything else to run a round now
 const RUN_CHANNEL = 'device_review:run';
 const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
@@ -109,11 +107,7 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   async runRound() {
-    if (!fc.isFeatureOn(FEATURE_NAME)) {
-      return;
-    }
     if (!aiAdvisor.isReady()) {
-      log.info('Skip a device review round, the box has no cloud token yet');
       return;
     }
     // a round can take minutes; one asked for meanwhile is skipped, not queued, so rounds never pile up
@@ -224,12 +218,9 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   async reviewDevice(mac) {
-    if (!fc.isFeatureOn(FEATURE_NAME)) {
-      return;
-    }
     // without it the device would be marked reviewed without being asked about
     if (!aiAdvisor.isReady()) {
-      log.info(`Skip review of ${mac}, the box has no cloud token yet`);
+      log.info(`Skip review of ${mac}, the LLM advisor is off or the box has no cloud token`);
       return;
     }
     const settings = this.getSettings();

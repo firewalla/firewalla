@@ -24,8 +24,8 @@ const bone = require('../lib/Bone.js');
 const aiRuleManager = require('./AiRuleManager.js');
 const aiActionManager = require('./AiActionManager.js');
 
-// ask the LLM about security alarms no exception covers
-const ALARM_FEATURE_NAME = 'alarm_ask_ai';
+// the one switch for every LLM question; turning it on means agreeing to send findings, alarms and device summaries to the cloud
+const FEATURE_NAME = 'ai_advisor';
 const MAX_FIELD_LENGTH = 500;
 
 // the cloud reasoning types, one per kind of question
@@ -45,9 +45,9 @@ class AiAdvisor {
     return Object.assign({}, DEFAULTS, fc.getConfig().aiAdvisor || {});
   }
 
-  // true when the box can reach the cloud, which needs its cloud token
+  // true when the switch is on and the box can reach the cloud, which needs its cloud token
   isReady() {
-    return Boolean(bone.getToken());
+    return fc.isFeatureOn(FEATURE_NAME) && Boolean(bone.getToken());
   }
 
   // the cloud gets the device MAC hashed, the same way DAP sends it: base64(sha256(uppercase MAC with colons))
@@ -87,9 +87,6 @@ class AiAdvisor {
 
   // Alarm: a security alarm that was just created as aid; ACA alarms are left to the ACA judge, which already asked
   async adviseOnAlarm(alarm, aid) {
-    if (!fc.isFeatureOn(ALARM_FEATURE_NAME)) {
-      return;
-    }
     if (!alarm.isSecurityAlarm() || alarm.type === 'ALARM_ACA') {
       return;
     }

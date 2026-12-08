@@ -36,8 +36,6 @@ const hostTool = new HostTool();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
 
 const FEATURE_NAME = 'aca';
-// ask the LLM about findings no learned rule covers
-const ASK_AI_FEATURE_NAME = 'aca_ask_ai';
 const DEFAULT_LOG_FILE = '/blog/current/aca.log';
 const DEFAULT_COOLDOWN = 3600;
 const COOLDOWN_KEY_PREFIX = 'aca:cooldown:';
@@ -158,7 +156,7 @@ class AcaLogPlugin extends Sensor {
     }
 
     // 6. A default rule raised an alarm no learned rule covers: ask the LLM in the background, so next time a rule decides
-    if (!learnedRule && rule.action === 'alarm' && fc.isFeatureOn(ASK_AI_FEATURE_NAME)) {
+    if (!learnedRule && rule.action === 'alarm' && aiAdvisor.isReady()) {
       aiAdvisor.adviseOnFinding(context, defaultRule).catch((err) => {
         log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}`, err.message);
       });
