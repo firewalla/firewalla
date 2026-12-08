@@ -121,10 +121,13 @@ function delay(t) {
   });
 }
 
-const keysToRedact = new Set(["password", "passwd", "psk", "key", "psks", "secret", "private_key_pass"]);
+const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken"]);
 function redactLog(obj, redactRequired = false, depth) {
-  if (!obj || depth > 6)
+  if (!obj)
     return obj;
+  // past the depth limit a value under a redacted key is still masked whole
+  if (depth > 6)
+    return redactRequired ? "*** redacted ***" : obj;
   // obj should be either object or array
   const objCopy = _.isArray(obj) ? [] : _.clone(obj);
   try {
@@ -448,6 +451,21 @@ function spawnQuiet(command, args) {
   });
 }
 
+// On Node 24 a plain gc() keeps freed old-space pages pooled; only a last-resort GC returns them,
+// as Node 12 does after any full GC. The `flavor` option exists from V8 12.3, and V8 before 7.9
+// runs a minor GC for any argument.
+const lastResortGCSupported = !versionCompare(process.versions.v8, '12.3');
+
+// returns false when the process runs without --expose-gc
+function gc() {
+  if (!global.gc) return false;
+  if (lastResortGCSupported)
+    global.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' });
+  else
+    global.gc();
+  return true;
+}
+
 module.exports = {
   extend,
   getPreferredBName,
@@ -456,6 +474,7 @@ module.exports = {
   difference,
   versionCompare,
   argumentsToString,
+  redactLog,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,
@@ -475,4 +494,5 @@ module.exports = {
   withTimeout,
   spawnQuiet,
   isValidCommonName,
+  gc,
 };
