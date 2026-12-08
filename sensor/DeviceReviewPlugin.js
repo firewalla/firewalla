@@ -112,8 +112,8 @@ class DeviceReviewPlugin extends Sensor {
     if (!fc.isFeatureOn(FEATURE_NAME)) {
       return;
     }
-    if (!await aiAdvisor.getLlmUrl()) {
-      log.info('Skip a device review round, no LLM url is set');
+    if (!aiAdvisor.isReady()) {
+      log.info('Skip a device review round, the box has no cloud token yet');
       return;
     }
     // a round can take minutes; one asked for meanwhile is skipped, not queued, so rounds never pile up
@@ -228,8 +228,8 @@ class DeviceReviewPlugin extends Sensor {
       return;
     }
     // without it the device would be marked reviewed without being asked about
-    if (!await aiAdvisor.getLlmUrl()) {
-      log.info(`Skip review of ${mac}, no LLM url is set`);
+    if (!aiAdvisor.isReady()) {
+      log.info(`Skip review of ${mac}, the box has no cloud token yet`);
       return;
     }
     const settings = this.getSettings();
