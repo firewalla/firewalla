@@ -36,6 +36,8 @@ const LAYERS = ['ids', 'aca_detect', 'aca_judge', 'alarm'];
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
 const IDS_SID_BASE = 9100000;
 const IDS_SID_KEY = 'ai:rule:sid';
+// options that change what the IDS does with traffic instead of only alerting on it
+const IDS_FORBIDDEN_OPTION_PATTERN = /(^|[(;])\s*(bypass|noalert|drop|reject|pass)\s*(;|$)|flowbits\s*:\s*noalert/i;
 
 // aca_detect: which ignore list each detector has, besides ignore_macs that all of them have
 const ACA_CONFIG_FILE = `${f.getUserConfigFolder()}/zssids-aca.json`;
@@ -192,6 +194,9 @@ class AiRuleManager {
     let signature = String(rule.signature || '').trim();
     if (!/^alert\s+(tcp|udp|ip|http|dns|tls)\s+\S+\s+\S+\s+(->|<>)\s+\S+\s+\S+\s*\(.*\)$/.test(signature)) {
       throw new Error('not an alert signature');
+    }
+    if (IDS_FORBIDDEN_OPTION_PATTERN.test(signature)) {
+      throw new Error('a signature may only alert, not bypass or silence traffic');
     }
     // what the LLM put in these is replaced, so it cannot break Firewalla's alarm format or take a used sid
     signature = signature.replace(/\s*msg\s*:\s*"(?:[^"\\]|\\.)*"\s*;/g, '');
