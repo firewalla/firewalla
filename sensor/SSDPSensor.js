@@ -31,6 +31,8 @@ const l2 = require('../util/Layer2.js');
 const URL = require('url').URL;
 const sm = require('../net2/SysManager.js');
 const Message = require('../net2/Message.js');
+const scheduler = require('../util/scheduler.js');
+const os = require('os');
 
 class SSDPSensor extends Sensor {
 
@@ -165,36 +167,60 @@ class SSDPSensor extends Sensor {
     }
   }
 
-  scheduleReload() {
+  // a forced reload is kept on the gate until the timer below runs, a later call in the same window cannot drop it
+  scheduleReload(force = false) {
+    if (force)
+      this.reloadGate.requestForce();
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
     this.reloadTask = setTimeout(() => {
-      if (this.ssdpClient)
-        this.ssdpClient.stop();
-      this.ssdpClient = null;
-      const monitoringInterfaces = sm.getMonitoringInterfaces();
-      const ifaces = monitoringInterfaces.filter(i => i.name && !i.name.endsWith(":0")).map(i => i.name);
-      this.ssdpClient = new SSDPClient({interfaces: ifaces, explicitSocketBind: true});
-      this.ssdpClient.on('response', (header, statusCode, rinfo) => {
-        this.onResponse(header, statusCode, rinfo)
-      });
-      process.nextTick(() => {
-        this.ssdpClient.search('ssdp:all').catch((err) => {
-          log.error(`Failed to do SSDP search`, err.message);
-        });
+      this.reloadGate.run(() => this.restartClient()).catch((err) => {
+        log.error(`Failed to reload SSDP client`, err.message);
       });
     }, 5000);
+  }
+
+  listenIntfNames() {
+    return sm.getMonitoringInterfaces().filter(i => i.name && !i.name.endsWith(":0")).map(i => i.name);
+  }
+
+  // node-ssdp binds one socket per IPv4 address of the interfaces os.networkInterfaces() returns,
+  // which skips those without carrier
+  async listenInputs() {
+    const osInterfaces = os.networkInterfaces();
+    return {
+      monitored: await sm.interfaceInputs(sm.getMonitoringInterfaces(), ['name', 'ip4_addresses'], true),
+      osInterfaces: this.listenIntfNames().filter(name => osInterfaces[name]).sort()
+    };
+  }
+
+  restartClient() {
+    if (this.ssdpClient)
+      this.ssdpClient.stop();
+    this.ssdpClient = null;
+    const ifaces = this.listenIntfNames();
+    this.ssdpClient = new SSDPClient({interfaces: ifaces, explicitSocketBind: true});
+    this.ssdpClient.on('response', (header, statusCode, rinfo) => {
+      this.onResponse(header, statusCode, rinfo)
+    });
+    process.nextTick(() => {
+      this.ssdpClient.search('ssdp:all').catch((err) => {
+        log.error(`Failed to do SSDP search`, err.message);
+      });
+    });
   }
 
   run() {
     this.locationCache = {};
     this.CACHE_INTERVAL = this.config.cacheTTL || 3600; // one hour
+    this.reloadGate = new scheduler.ChangeGate("SSDPSensor", () => this.listenInputs(), () => sm.isInputGateOn());
 
     sem.once('IPTABLES_READY', () => {
       this.scheduleReload();
 
       sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
         log.info("Schedule reload SSDPSensor since network info is reloaded");
+        this.reloadGate.touch();
         this.scheduleReload();
       })
 
@@ -206,7 +232,7 @@ class SSDPSensor extends Sensor {
       setInterval(() => {
         // there is a bug in os.networkInterfaces() that is used in node-ssdp. It will not return interface without carrier.
         // this is a workaround to refresh the listen instances of ssdp client in case carrier changes.
-        this.scheduleReload();
+        this.scheduleReload(true);
       }, 900 * 1000);
     });
   }

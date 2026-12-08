@@ -57,6 +57,7 @@ const crypto = require('crypto');
 const moment = require('moment');
 
 const { isValidCommonName } = require('../util/util.js');
+const scheduler = require('../util/scheduler.js');
 
 const INSTANCE_NAME = "server";
 
@@ -64,8 +65,10 @@ class VpnManager {
   constructor() {
     if (instance == null) {
       this.upnp = new UPNP();
+      this.reloadGate = new scheduler.ChangeGate("VpnManager", () => this.reloadInputs(), () => sysManager.isInputGateOn());
       if (firewalla.isMain()) {
         sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
+          this.reloadGate.touch();
           this.scheduleReload();
         });
       }
@@ -82,24 +85,59 @@ class VpnManager {
       try {
         if (!this.started)
           return;
-        // this.configure() with out arguments will leave the current config unchanged
-        await this.configure().then(() => this.start()).catch((err) => {
-          log.error("Failed to reconfigure and start VPN server", err.message);
-        });
-        await this.setIptables();
-        // update UPnP port mapping
-        await this.removeUpnpPortMapping().catch((err) => {});
-        this.portmapped = await this.addUpnpPortMapping(this.protocol, this.localPort, this.externalPort, "Firewalla VPN")
-        await this.updateOverlayNetworkDNAT().catch((err) => {
-          log.error("Failed to update overlay network DNAT", err.message);
-        });
-        await this.updateMultiWanDNAT().catch((err) => {
-          log.error("Failed to update multi WAN DNAT", err.message);
-        });
+        await this.reloadGate.run(() => this.reload());
       } catch(err) {
         log.error("Failed to set Upnp port mapping", err);
       }
     }, 15000);
+  }
+
+  // resolves false when a step logged a failure, so the next network reload runs it again
+  async reload() {
+    let ok = true;
+    try {
+      // this.configure() with out arguments will leave the current config unchanged
+      await this.configure();
+      // the conf on disk is still the old one, restarting openvpn on it would apply nothing
+      if (this.confgenFailed) {
+        ok = false;
+      } else {
+        const result = await this.start();
+        if (!result || !result.state)
+          ok = false;
+      }
+    } catch (err) {
+      log.error("Failed to reconfigure and start VPN server", err.message);
+      ok = false;
+    }
+    await this.setIptables();
+    // update UPnP port mapping
+    await this.removeUpnpPortMapping().catch((err) => {});
+    this.portmapped = await this.addUpnpPortMapping(this.protocol, this.localPort, this.externalPort, "Firewalla VPN")
+    await this.updateOverlayNetworkDNAT().catch((err) => {
+      log.error("Failed to update overlay network DNAT", err.message);
+      ok = false;
+    });
+    await this.updateMultiWanDNAT().catch((err) => {
+      log.error("Failed to update multi WAN DNAT", err.message);
+      ok = false;
+    });
+    return ok;
+  }
+
+  // the upnp generation moves when the UPnP clients are rebuilt, which drops the port mapping
+  async reloadInputs() {
+    return {
+      upnpGeneration: this.upnp.generation,
+      mode: await mode.getSetupMode(),
+      wanNames: (fireRouter.getWanIntfNames() || []).slice().sort(),
+      wans: await sysManager.interfaceInputs(sysManager.getWanInterfaces(), ['name', 'ip4_addresses', 'gateway']),
+      defaultWan: await sysManager.interfaceInputs([sysManager.getDefaultWanInterface()], ['name', 'ip_address', 'gateway', 'dns', 'dns6']),
+      logic: await sysManager.interfaceInputs(sysManager.getLogicInterfaces(), ['name', 'ip4_subnets', 'ip6_subnets', 'resolver', 'resolverFromWan']),
+      vpnIntf: await sysManager.interfaceInputs([sysManager.getInterface("tun_fwvpn")], ['resolver', 'resolverFromWan']),
+      // setIptables() leaves these WANs out of the SNAT rules
+      noSNATS: _.clone(this.noSNATS)
+    };
   }
 
   install(instance, callback) {
@@ -417,10 +455,16 @@ class VpnManager {
       this.needRestart = true;
     this.mydns = mydns;
     const confGenLockFile = "/dev/shm/vpn_confgen_lock_file";
-    const cmd = `cd ${fHome}/vpn; flock -n ${confGenLockFile} -c 'sudo ENCRYPT=${platform.getDHKeySize()} ./confgen.sh ${this.instanceName} ${mydns} ${this.serverNetwork} ${this.netmask} ${this.localPort} ${this.protocol} ${mydns6} ${this.serverNetwork6}'; sync`
+    const cmd = `cd ${fHome}/vpn; flock -n ${confGenLockFile} -c 'sudo ENCRYPT=${platform.getDHKeySize()} ./confgen.sh ${this.instanceName} ${mydns} ${this.serverNetwork} ${this.netmask} ${this.localPort} ${this.protocol} ${mydns6} ${this.serverNetwork6}' && sync`
     log.info("VPNManager:CONFIGURE:cmd", cmd);
+    this.confgenFailed = false;
     await execAsync(cmd).catch((err) => {
       log.error("VPNManager:CONFIGURE:Error", "Unable to generate server config for " + this.instanceName, err);
+      this.confgenFailed = true;
+      // the conf on disk is still the old one: the next configure must restart openvpn on the new one,
+      // and the next network reload must run it even if its inputs are unchanged
+      this.mydns = null;
+      this.reloadGate.reset();
       return null;
     });
       log.info("VPNManager:CONFIGURE:Done");
@@ -586,9 +630,13 @@ class VpnManager {
   }
 
   async stop() {
+    // reloads are not gated while stopped, so the baseline would go stale: the first reload after start runs
+    this.reloadGate.reset();
     try {
       if (this.refreshTask)
         clearInterval(this.refreshTask);
+      // start() installs the refresh only when none is set
+      this.refreshTask = null;
       await this.removeUpnpPortMapping();
       this.portmapped = false;
       log.info("Stopping OpenVPN ...");

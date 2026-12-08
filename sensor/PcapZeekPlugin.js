@@ -33,6 +33,9 @@ const conntrack = require('../net2/Conntrack.js')
 const uuid = require('uuid');
 const Constants = require('../net2/Constants.js');
 
+// set to true if capture on a parent interface does not survive a firerouter re-apply of its port
+const RESTART_ON_IFACE_CHANGE_IN_PARENT_MODE = false;
+
 class PcapZeekPlugin extends PcapPlugin {
 
   async initLogProcessing() {
@@ -42,9 +45,9 @@ class PcapZeekPlugin extends PcapPlugin {
   async restart() {
     // a restart queued or retried after the role was switched off
     if (!this.roleOn())
-      return;
+      return false;
     if (this.deferWhileApplying())
-      return;
+      return false;
     const zeekOptions = await this.calculateZeekOptions();
     if (platform.isFireRouterManaged())
       await broControl.writeClusterConfig(zeekOptions);
@@ -53,9 +56,23 @@ class PcapZeekPlugin extends PcapPlugin {
     await broControl.writeNetworksConfig(localNetworks);
     // an apply that started while the configuration above was written makes
     // BroControl refuse: retry after it (or now, if it is already over)
-    await broControl.restart().then((started) => started === false && this.retryRefusedRestart() ? null : broControl.addCronJobs()).then(() => {
-      log.info("Zeek restarted");
-    });
+    const started = await broControl.restart();
+    if (!(started === false && this.retryRefusedRestart()))
+      await broControl.addCronJobs();
+    log.info("Zeek restarted");
+    return started !== false;
+  }
+
+  restartOnIfaceChange() {
+    return RESTART_ON_IFACE_CHANGE_IN_PARENT_MODE && this.listenOnParentIntf === true;
+  }
+
+  async captureInputs() {
+    const inputs = await super.captureInputs();
+    inputs.wanAddresses = this.wanAddresses();
+    // changes the restrict filters, and nothing else restarts zeek for it
+    inputs.fastSpeedtest = fc.isFeatureOn("fast_speedtest");
+    return inputs;
   }
 
   async stop() {
@@ -107,14 +124,25 @@ class PcapZeekPlugin extends PcapPlugin {
     return localNetworks;
   }
 
+  // what the not-self-wan filters exclude: every WAN address, backups included
+  wanAddresses() {
+    const ip4 = [];
+    const ip6 = [];
+    for (const intf of sysManager.getWanInterfaces()) {
+      if (_.isArray(intf.ip4_addresses))
+        ip4.push(...intf.ip4_addresses);
+      if (_.isArray(intf.ip6_addresses))
+        ip6.push(...(intf.ip6_addresses.filter(addr => !addr.startsWith("fe80"))));
+    }
+    return { ip4, ip6 };
+  }
+
   async calculateZeekOptions() {
     const listenInterfaces = await this.calculateListenInterfaces();
     const monitoredNetworks4 = [];
     const monitoredNetworks6 = [];
     const selfIp4 = [];
     const selfIp6 = [];
-    const wanIp4 = [];
-    const wanIp6 = [];
     for (const intf of sysManager.getMonitoringInterfaces()) {
       if (intf.name === Constants.INTF_AP_CTRL)
         continue;
@@ -137,12 +165,7 @@ class PcapZeekPlugin extends PcapPlugin {
         }
       }
     }
-    for (const intf of sysManager.getWanInterfaces()) {
-      if (_.isArray(intf.ip4_addresses))
-        wanIp4.push(...intf.ip4_addresses);
-      if (_.isArray(intf.ip6_addresses))
-        wanIp6.push(...(intf.ip6_addresses.filter(addr => !addr.startsWith("fe80"))));
-    }
+    const { ip4: wanIp4, ip6: wanIp6 } = this.wanAddresses();
     // do not capture intranet traffic, but still keep tcp SYN/FIN/RST for port scan detection
     const restrictFilters = {};
     if (!fc.isFeatureOn(Constants.FEATURE_LOCAL_FLOW)) {

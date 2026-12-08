@@ -1549,7 +1549,8 @@
     "dap": false,
     "dap_bg_task": true,
     "record_activity_flow": false,
-    "alarm_skip_device_info_enrich": false
+    "alarm_skip_device_info_enrich": false,
+    "network_input_gate": true
   },
   "hiddenFeatures": [
     "naughty_monkey",

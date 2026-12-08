@@ -142,6 +142,7 @@ const TimeUsageTool = require('../flow/TimeUsageTool.js');
 const NetworkProfile = require('./NetworkProfile.js');
 const KernelCrashMonitor = require('./KernelCrashMonitor.js');
 const lock = new AsyncLock();
+const scheduler = require('../util/scheduler.js');
 // one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
@@ -188,6 +189,7 @@ module.exports = class HostManager extends Monitorable {
 
       // ONLY register for these events in FireMain process
       if(f.isMain()) {
+        this.qosGate = new scheduler.ChangeGate("HostManager", () => this.qosInputs(), () => sysManager.isInputGateOn());
         sem.once('IPTABLES_READY', async () => {
           try {
             await this.getHostsAsync()
@@ -197,12 +199,15 @@ module.exports = class HostManager extends Monitorable {
           }
 
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
-            // global qos config will be applied to default WAN, need to re-apply in case of network change
-            if (this.policy && _.has(this.policy, "qos"))
-              await this.qos(this.policy.qos);
+            this.qosGate.touch();
+            await this.qosGate.run(async () => {
+              // global qos config will be applied to default WAN, need to re-apply in case of network change
+              if (this.policy && _.has(this.policy, "qos"))
+                await this.qos(this.policy.qos);
 
-            if (this.policy && _.has(this.policy, "app"))
-              await this.app(this.policy.app);
+              if (this.policy && _.has(this.policy, "app"))
+                await this.app(this.policy.app);
+            });
           })
 
           setInterval(() => this.validateSpoofs(), 5 * 60 * 1000)
@@ -2666,6 +2671,27 @@ module.exports = class HostManager extends Monitorable {
       log.error('Error reading policy:system => app', err)
       return null
     }
+  }
+
+  // what qos() and app() read from the network: the WAN roles, and readiness where it counts
+  async qosInputs() {
+    const wans = sysManager.getWanInterfaces();
+    const wanConfUUIDs = Object.keys(_.get(this.policy, "app.bandwidth.wanConfs") || {});
+    const uuids = _.uniq(wans.map(w => w.uuid).concat(wanConfUUIDs)).sort();
+    const primaryWan = sysManager.getPrimaryWanInterface();
+    const uuidViews = await sysManager.interfaceInputs(uuids.map(uuid => sysManager.getInterfaceViaUUID(uuid)), ['uuid', 'type', 'backup', 'ready']);
+    // app() skips backups whatever their readiness
+    for (const view of uuidViews)
+      if (view.backup === true)
+        delete view.ready;
+    return {
+      policy: _.cloneDeep({ qos: this.policy && this.policy.qos, app: this.policy && this.policy.app }),
+      wanType: sysManager.getWanType(),
+      primaryWan: primaryWan && primaryWan.uuid,
+      wans: await sysManager.interfaceInputs(wans, ['name', 'uuid', 'type', 'backup']),
+      uuidViews,
+      defaultWan: await sysManager.interfaceInputs([sysManager.getDefaultWanInterface()], ['uuid', 'backup'])
+    };
   }
 
   async qos(policy, wanUUID) {

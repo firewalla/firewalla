@@ -3,7 +3,8 @@
 const log   = require("../net2/logger.js")(__filename),
       os    = require('os'),
       exec  = require('child_process').exec,
-      execAsync = require('child-process-promise').exec;
+      execAsync = require('child-process-promise').exec,
+      fsp   = require('fs').promises;
 
 function trim_exec(cmd, cb) {
   exec(cmd, function(err, out) {
@@ -24,6 +25,11 @@ async function trim_exec_async(cmd) {
     return null
   }
 }
+
+// null when unreadable, e.g. the device is gone or the name is an alias
+exports.getIfIndex = async function(name) {
+  return fsp.readFile(`/sys/class/net/${name}/ifindex`, {encoding: 'utf8'}).then(result => result.trim()).catch(() => null);
+};
 
 exports.ping6 = async function(ipv6addr) {
   let pcmd = `ping6 -c3 -W1 -w5 ${ipv6addr}`;

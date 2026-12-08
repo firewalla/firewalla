@@ -58,11 +58,19 @@ class PcapPlugin extends Sensor {
     this.enabled = false;
     this.listenInterfaces = [];
     this.hookFeature(this.getFeatureName());
-    this.restartJob = new scheduler.UpdateJob(this.restart.bind(this), 5000);
+    // the job runs with no args, so it keeps at most one run pending; a caller that must restart
+    // whatever the inputs say requests a force on the gate, which the next run reads
+    this.restartJob = new scheduler.UpdateJob(() => this.restartGate.run(() => this.restart()), 5000);
+    this.restartGate = new scheduler.ChangeGate(this.getFeatureName(), () => this.captureInputs(), () => sysManager.isInputGateOn());
     await this.initLogProcessing();
     sem.on(Message.MSG_PCAP_RESTART_NEEDED, (event) => {
       if (this.enabled) {
-        log.info(`Received event ${Message.MSG_PCAP_RESTART_NEEDED}, will restart pcap tool ${this.constructor.name}`);
+        const forced = event.reason !== Message.PCAP_RESTART_REASON_IFACE_CHANGE || this.restartOnIfaceChange();
+        // on an interface change alone the gate decides, and restart() logs a real restart
+        log.info(`Received event ${Message.MSG_PCAP_RESTART_NEEDED}${event.reason ? ` (${event.reason})` : ""}, will ${forced ? "restart" : "check"} pcap tool ${this.constructor.name}`);
+        if (forced)
+          this.restartGate.requestForce();
+        this.restartGate.touch();
         this.restartJob.exec().catch((err) => {
           log.error(`Failed to restart pcap job ${this.constructor.name}`, err.message);
         });
@@ -74,6 +82,7 @@ class PcapPlugin extends Sensor {
         return;
       if (this.enabled) {
         log.info(`Received feature change event ${feature} ${status}, will restart pcap tool ${this.constructor.name}`);
+        this.restartGate.requestForce();
         this.restartJob.exec().catch((err) => {
           log.error(`Failed to restart pcap job ${this.constructor.name}`, err.message);
         });
@@ -136,6 +145,8 @@ class PcapPlugin extends Sensor {
       this.retryAfterApply = null;
       if (!this.roleOn())
         return;
+      if (this.restartGate)
+        this.restartGate.requestForce();
       return this.restartJob ? this.restartJob.exec() : this.restart();
     }).catch((err) => {
       this.retryAfterApply = null;
@@ -146,6 +157,7 @@ class PcapPlugin extends Sensor {
   async globalOn() {
     this.enabled = true;
     log.info(`Pcap plugin ${this.getFeatureName()} is enabled`);
+    this.restartGate.requestForce();
     await this.restartJob.exec().catch((err) => {
       log.error(`Failed to start ${this.constructor.name}`, err.message);
     });
@@ -159,8 +171,51 @@ class PcapPlugin extends Sensor {
     });
   }
 
+  // resolves false when it did not restart: the role is off, or it was deferred or refused
   async restart() {
 
+  }
+
+  // whether an interface change alone restarts the capture, whatever its inputs say
+  restartOnIfaceChange() {
+    return false;
+  }
+
+  // what calculateListenInterfaces() and the capture filters are built on, read without side effects
+  async captureInputs() {
+    if (!platform.isFireRouterManaged())
+      return {};
+    const intfNameMap = await FireRouter.getInterfaceAll();
+    const monitoringIntfNames = FireRouter.getMonitoringIntfNames().sort();
+    const pcapTapIntfs = platform.isIFBSupported() ? platform.getInterfacesRedirectedToPcapTap(intfNameMap, true, monitoringIntfNames) : {};
+    const rspanIntfNames = platform.isIFBSupported() ? FireRouter.getRspanIntfNames().sort() : [];
+    const bridgeMode = !!(await sysManager.isBridgeMode());
+    const members = {};
+    const gateways = {};
+    const devices = new Set(rspanIntfNames.concat(Object.keys(pcapTapIntfs)));
+    for (const intfName of monitoringIntfNames) {
+      const intf = intfNameMap[intfName];
+      // the gateway picks which bridge port calculateListenInterfaces() drops in bridge mode
+      if (bridgeMode && this.isGatewayBridge(intfName, intf))
+        gateways[intfName] = intf.state.gateway;
+      let subIntfs = _.get(intf, "config.intf") || [];
+      if (typeof subIntfs === 'string')
+        subIntfs = [subIntfs];
+      members[intfName] = _.isArray(subIntfs) ? subIntfs.slice().sort() : [];
+      for (const subIntf of members[intfName])
+        devices.add(subIntf.split('.')[0]);
+    }
+    return {
+      monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'ip4_subnets', 'rt4_subnets', 'ip6_subnets'], true),
+      members,
+      assetsControllers: monitoringIntfNames.filter(name => _.get(intfNameMap, [name, "config", "assetsController"])),
+      pcapTap: _.mapValues(pcapTapIntfs, Boolean),
+      rspan: rspanIntfNames,
+      // bridge mode drops the gateway-facing port from the listen set
+      bridgeMode,
+      gateways,
+      devices: await sysManager.interfaceInputs(Array.from(devices).map(name => ({name})), ['name'], true)
+    };
   }
 
   async stop() {
@@ -238,7 +293,7 @@ class PcapPlugin extends Sensor {
           let gatewayIntf = null
           for (const intfName of monitoringInterfaces) {
             const intf = intfNameMap[intfName];
-            if (intfName.startsWith('br') && Array.isArray(_.get(intf, 'config.intf', null)) && intf.state.gateway) {
+            if (this.isGatewayBridge(intfName, intf)) {
               const gatewayMac = await sysManager.myGatewayMac(intfName);
               const { stdout } = await execFile("bridge", ["fdb", "show", "br", intfName]);
               const lines = stdout.split('\n');
@@ -268,6 +323,11 @@ class PcapPlugin extends Sensor {
       this.listenInterfaces = [intf];
       return listenInterfaces;
     }
+  }
+
+  // a bridge whose gateway-facing port is left out of the listen set in bridge mode
+  isGatewayBridge(intfName, intf) {
+    return intfName.startsWith('br') && Array.isArray(_.get(intf, 'config.intf', null)) && intf.state.gateway;
   }
 
   getListenInterfaces() {

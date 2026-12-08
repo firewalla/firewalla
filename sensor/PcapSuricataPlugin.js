@@ -12,6 +12,9 @@ const YAML = require('../vendor_lib/yaml');
 const suricataControl = require('../net2/SuricataControl.js');
 const sysManager = require('../net2/SysManager.js');
 
+// _restart() prepared the assets, but SuricataControl refused to start suricata
+const RESTART_REFUSED = 'refused';
+
 class PcapSuricataPlugin extends PcapPlugin {
 
   async initLogProcessing() {
@@ -23,16 +26,17 @@ class PcapSuricataPlugin extends PcapPlugin {
   async restart() {
     // a restart queued or retried after the role was switched off
     if (!this.roleOn())
-      return;
+      return false;
     // before the binary update and the rule watchers too: the rule directories
     // may not exist until the deferred restart prepares the assets
     if (this.deferWhileApplying())
-      return;
+      return false;
     await suricataControl.tryUpdateSuricataBinary();
     // the role switched off or an apply started during the binary update: the
     // watchers wait for a restart that prepares the assets
-    if (await this._restart() === false)
-      return;
+    const result = await this._restart();
+    if (result === false)
+      return false;
     suricataControl.watchRulesDir((eventType, filename) => {
       if (!this.isEnabled())
         return;
@@ -48,11 +52,12 @@ class PcapSuricataPlugin extends PcapPlugin {
         });
       }, 5000);
     });
+    return result !== RESTART_REFUSED;
   }
 
   // resolves false when it did not get to prepare the assets (the role is off,
   // or the restart is deferred to after a flow-engine apply), so restart() does
-  // not set up the rule watchers either
+  // not set up the rule watchers either; RESTART_REFUSED when the start was refused
   async _restart() {
     // the rule watchers call this directly, from a timer
     if (!this.roleOn())
@@ -74,9 +79,11 @@ class PcapSuricataPlugin extends PcapPlugin {
     }
     // an apply that started while the assets above were prepared makes
     // SuricataControl refuse: retry after it (or now, if it is already over)
-    await suricataControl.restart().then((started) => started === false && this.retryRefusedRestart() ? null : suricataControl.addCronJobs()).then(() => {
-      log.info("Suricata restarted");
-    });
+    const started = await suricataControl.restart();
+    if (!(started === false && this.retryRefusedRestart()))
+      await suricataControl.addCronJobs();
+    log.info("Suricata restarted");
+    return started === false ? RESTART_REFUSED : true;
   }
 
   async stop() {
