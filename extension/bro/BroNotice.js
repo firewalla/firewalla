@@ -152,6 +152,12 @@ class BroNotice {
   //  sub: "local" || "remote"
   async processPortScan(alarm, broObj) {
     this.localIsClient(alarm, broObj);
+    // a local device fanning out to an internet host is mostly a proxy, VPN or P2P client, not a scan
+    if (alarm["p.local_is_client"] == "1" && !sysManager.isLocalIP(alarm["p.dest.ip"])
+      && !await hostTool.getMacEntryByIPRecord(alarm["p.dest.ip"])) {
+      log.verbose("Ignoring outbound port scan notice", broObj);
+      return false;
+    }
     // zeek's src is always the scanner, but BroDetect files the alarm under the target
     // when src is not a local device, so the scanner is p.dest.ip in that case
     const scanner = alarm["p.local_is_client"] == "1" ? alarm["p.device.ip"] : alarm["p.dest.ip"];
@@ -165,6 +171,7 @@ class BroNotice {
       dstName = await hostTool.getName(target);
     }
     alarm['p.message'] = `${srcName ? srcName : scanner} was scanning ports of ${dstName ? dstName + `(${target})`: target}.`;
+    return true;
   }
 
   async processHeartbleed(alarm, broObj) {
@@ -310,7 +317,7 @@ class BroNotice {
         break;
 
       case "Scan::Port_Scan":
-        await this.processPortScan(alarm, broObj);
+        if (!await this.processPortScan(alarm, broObj)) return null;
         break;
 
       case "SSH::Interesting_Hostname_Login":

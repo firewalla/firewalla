@@ -99,6 +99,7 @@ function setupMocks() {
   });
   mock('../net2/HostTool.js', class HostTool {
     async getName(ip) { return names[ip] || null; }
+    async getMacEntryByIPRecord(ip) { return ip === KNOWN_OUTSIDE ? { mac: 'AA:BB:CC:DD:EE:FF' } : null; }
   });
 
   broNotice = mock.reRequire('../extension/bro/BroNotice.js');
@@ -163,13 +164,38 @@ describe('BroNotice port scan', function () {
     }
   });
 
-  it('names the alarm device as the scanner when zeek src is local', async () => {
-    const notice = portScan(LAN_DEVICE, REMOTE);
+  it('drops a scan from a local device to an internet host', async () => {
+    for (const target of [REMOTE, V6_OUTSIDE]) {
+      const notice = portScan(LAN_DEVICE, target);
+      expect(await broNotice.processNotice(noticeToAlarm(notice), notice)).to.equal(null);
+    }
+  });
+
+  it('names the alarm device as the scanner when a local device scans a local target', async () => {
+    const notice = portScan(LAN_DEVICE, LAN_SERVER);
     const alarm = await broNotice.processNotice(noticeToAlarm(notice), notice);
 
     expect(alarm['p.device.ip']).to.equal(LAN_DEVICE);
     expect(alarm['p.local_is_client']).to.equal('1');
-    expect(alarm['p.message']).to.equal(`Test Laptop was scanning ports of ${REMOTE}.`);
+    expect(alarm['p.message']).to.equal(`Test Laptop was scanning ports of ${LAN_SERVER}.`);
+  });
+
+  it('keeps a scan from a known device outside the local subnets to the box or to a local device', async () => {
+    for (const target of [BOX_IP, LAN_DEVICE]) {
+      const notice = portScan(KNOWN_OUTSIDE, target);
+      const alarm = await broNotice.processNotice(noticeToAlarm(notice), notice);
+
+      expect(alarm['p.device.ip']).to.equal(KNOWN_OUTSIDE);
+      expect(alarm['p.local_is_client']).to.equal('1');
+    }
+  });
+
+  it('keeps a scan from a local device to a known device outside the local subnets', async () => {
+    const notice = portScan(LAN_DEVICE, KNOWN_OUTSIDE);
+    const alarm = await broNotice.processNotice(noticeToAlarm(notice), notice);
+
+    expect(alarm['p.device.ip']).to.equal(LAN_DEVICE);
+    expect(alarm['p.local_is_client']).to.equal('1');
   });
 
   it('drops a notice whose zeek src is the box itself', async () => {
