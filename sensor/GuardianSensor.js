@@ -22,8 +22,6 @@ const Promise = require('bluebird')
 const extensionManager = require('./ExtensionManager.js')
 const guardianListKey = "guardian:alias:list";
 const Guardian = require('./Guardian');
-const sclient = require('../util/redis_manager.js').getSubscriptionClient();
-const Message = require('../net2/Message.js');
 const _ = require('lodash');
 const fc = require('../net2/config.js');
 const Constants = require('../net2/Constants.js');
@@ -34,29 +32,7 @@ class GuardianSensor extends Sensor {
     this.guardianMap = {};
   }
 
-  // firerouter applied a network config (an edit, or its revert) or a WAN came up: a session lost meanwhile
-  // reconnects now instead of after its socket.io backoff (firecommit#11576)
-  reconnectOnNetworkBack() {
-    sclient.on('message', (channel, message) => {
-      if (channel !== Message.MSG_FR_CHANGE_APPLIED && channel !== Message.MSG_FR_WAN_CONN_CHANGED) return;
-      if (channel === Message.MSG_FR_WAN_CONN_CHANGED) {
-        let change = null;
-        try { change = JSON.parse(message); } catch (err) { }
-        if (change && change.ready === false) return; // a WAN going down brings nothing back
-      }
-      for (const guardian of Object.values(this.guardianMap)) {
-        guardian.reconnectNow(channel).catch((err) => {
-          log.error(`Failed to reconnect guardian ${guardian.name}`, err && err.message || err);
-        });
-      }
-    });
-    sclient.subscribe(Message.MSG_FR_CHANGE_APPLIED);
-    sclient.subscribe(Message.MSG_FR_WAN_CONN_CHANGED);
-  }
-
   async apiRun() {
-    this.reconnectOnNetworkBack();
-
     extensionManager.onGet("guardianSocketioServer", (msg, data) => {
       return this.getServer(data);
     });
