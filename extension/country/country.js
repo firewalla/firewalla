@@ -18,7 +18,8 @@ const log = require('../../net2/logger.js')(__filename);
 const f = require('../../net2/Firewalla.js');
 const fc = require('../../net2/config.js');
 global.geodatadir = `${__dirname}/data`;
-const geoip = require('../../vendor_lib/geoip-lite/geoip');
+// geoip loads its tables when it is required. FireMon looks up no country, so it does not require it
+const geoip = f.isMonitor() ? null : require('../../vendor_lib/geoip-lite/geoip');
 const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const { fileExist } = require('../../util/util.js')
 let instance = null;
@@ -29,6 +30,7 @@ class Country {
         if (instance == null) {
             instance = this;
             this.geoip = geoip;
+            if (!geoip) return instance;
             sem.on('GEO_DAT_CHANGE', (event) => {
                 this.updateGeodatadir(event.dir)
             });
@@ -61,6 +63,7 @@ class Country {
     }
 
     getCountry(ip) {
+        if (!this.geoip) return null;
         try {
             const result = this.geoip.lookup(ip);
             if (result) {

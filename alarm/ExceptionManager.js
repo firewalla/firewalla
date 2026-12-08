@@ -56,7 +56,7 @@ module.exports = class {
   constructor() {
     if (instance == null) {
       this.categoryMap = null;
-      if (firewalla.isMain() || firewalla.isMonitor()) {
+      if (firewalla.isMain()) {
         const updateJob = new scheduler.UpdateJob(this.refreshCategoryMap.bind(this), 3000);
         sem.on('UPDATE_CATEGORY_DOMAIN', async (event) => {
           await updateJob.exec(event.category);
@@ -70,14 +70,12 @@ module.exports = class {
           await updateJob.exec();
         });
 
-        if (firewalla.isMain()) {
-          sem.on('CategoryUpdateSensorReady', async () => {
-            await updateJob.exec();
-          });
-        } else {
-          // in firemon
-          void updateJob.exec();
-        }
+        // queued alarms are checked before CategoryUpdateSensorReady, so the map is first built from
+        // redis alone; activating a category creates ipsets, which waits for that event
+        void updateJob.exec(undefined, false);
+        sem.on('CategoryUpdateSensorReady', async () => {
+          await updateJob.exec();
+        });
 
         setInterval(() => {
           this.deleteExpiredExceptions().catch((err) => {
@@ -96,9 +94,9 @@ module.exports = class {
     await this.deleteExceptions(expiredEids);
   }
 
-  async refreshCategoryMap(category) {
+  async refreshCategoryMap(category, activate) {
     if (category && this.categoryMap && this.categoryMap.has(category)) {
-      this.categoryMap.set(category, await CategoryMatcher.newCategoryMatcher(category));
+      this.categoryMap.set(category, await CategoryMatcher.newCategoryMatcher(category, activate));
     } else {
       const newCategoryMap = new Map();
       const exceptions = await this.loadExceptionsAsync();
@@ -106,7 +104,7 @@ module.exports = class {
         const category = exception.getCategory();
         if (category && !newCategoryMap.has(category)) {
           log.verbose("New category matcher", category);
-          newCategoryMap.set(category, await CategoryMatcher.newCategoryMatcher(category));
+          newCategoryMap.set(category, await CategoryMatcher.newCategoryMatcher(category, activate));
         }
       }
       this.categoryMap = newCategoryMap;

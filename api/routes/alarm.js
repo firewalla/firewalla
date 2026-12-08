@@ -64,12 +64,13 @@ router.post('/create',
                   return;
                 }
 
-                am2.checkAndSave(alarm, (err, alarmID) => {
-                  if(err) {
-                    log.error(err)
-                    res.status(500).send('Failed to create json: ' + err);
+                // FireMain creates the alarm, the result of its job is the alarm ID or why there is none
+                am2.enqueueAlarm(alarm, true, undefined, true).then(result => {
+                  if (typeof result !== 'number') {
+                    log.error('Alarm is not created:', result)
+                    res.status(500).send('Failed to create json: ' + result);
                   } else {
-                    res.status(201).json({alarmID:alarmID});
+                    res.status(201).json({alarmID:result});
                   }
                 });
               });

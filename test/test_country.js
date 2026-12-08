@@ -41,6 +41,22 @@ describe('Country', () => {
       }
     })
 
+    // the module decides by process.title when it is required, so it is required again as FireMon
+    it('should return null in FireMon and not load the geoip module there', () => {
+      const title = process.title;
+      const paths = ['../extension/country/country.js', '../vendor_lib/geoip-lite/geoip.js'].map(p => require.resolve(p));
+      const cached = paths.map(p => require.cache[p]);
+      try {
+        process.title = 'FireMon';
+        for (const p of paths) delete require.cache[p];
+        expect(require(paths[0]).getCountry('58.38.224.108')).to.be.null;
+        expect(require.cache[paths[1]]).to.be.undefined;
+      } finally {
+        process.title = title;
+        paths.forEach((p, i) => { require.cache[p] = cached[i]; });
+      }
+    })
+
   });
 
 });

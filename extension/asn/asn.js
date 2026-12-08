@@ -24,13 +24,15 @@ const { decode } = require('./AsnMapDecoder.js');
 
 const featureName = 'asn';
 
-// IP to ASN lookup. In FireMain ASNIntelPlugin decodes and saves the tables. FireMon (alarms) and
-// FireApi (flow queries) load the saved files, and reload one when FireMain sends ASN_REFRESH.
+// IP to ASN lookup. In FireMain ASNIntelPlugin decodes and saves the tables; FireApi (flow queries)
+// loads the saved files, and reloads one when FireMain sends ASN_REFRESH. FireMain also loads them at
+// start, because the plugin waits for iptables and the alarm queue is processed before that. Other
+// processes have no table.
 class ASN {
   constructor() {
     this.asnDataFolder = `${f.getRuntimeInfoFolder()}/asnData`;
     this.tables = { 4: null, 6: null };
-    if (f.isMonitor() || f.isApi()) {
+    if (f.isApi()) {
       // a load can finish after the feature is turned off, so the flag is checked again after it
       sem.on('ASN_REFRESH', async (event) => {
         if (fc.isFeatureOn(featureName)) await this.loadTable(event.family);
@@ -41,8 +43,8 @@ class ASN {
         if (!fc.isFeatureOn(featureName)) for (const family of [4, 6]) this.clearTable(family);
       });
     }
-    // FireMain loads them here as well, because the plugin's first globalOn waits for iptables
-    if (f.isMain() || f.isMonitor() || f.isApi()) this.init();
+    if (f.isMain() || f.isApi())
+      this.initialized = this.init();
   }
 
   async init() {
