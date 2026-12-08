@@ -36,6 +36,8 @@ const LAYERS = ['ids', 'aca_detect', 'aca_judge', 'alarm'];
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
 const IDS_SID_BASE = 9100000;
 const IDS_SID_KEY = 'ai:rule:sid';
+// quoted option values, which may hold any character, set aside before counting the rule's brackets
+const IDS_QUOTED_PATTERN = /"(?:[^"\\]|\\.)*"/g;
 // options that change what the IDS does with traffic instead of only alerting on it
 const IDS_FORBIDDEN_OPTION_PATTERN = /(^|[(;])\s*(bypass|noalert|drop|reject|pass)\s*(;|$)|flowbits\s*:\s*noalert/i;
 
@@ -194,6 +196,11 @@ class AiRuleManager {
     let signature = String(rule.signature || '').trim();
     if (!/^alert\s+(tcp|udp|ip|http|dns|tls)\s+\S+\s+\S+\s+(->|<>)\s+\S+\s+\S+\s*\(.*\)$/.test(signature)) {
       throw new Error('not an alert signature');
+    }
+    // one rule only: outside quoted values there is exactly one option list, and nothing after it
+    const unquoted = signature.replace(IDS_QUOTED_PATTERN, '""');
+    if ((unquoted.match(/\(/g) || []).length !== 1 || (unquoted.match(/\)/g) || []).length !== 1 || !unquoted.endsWith(')')) {
+      throw new Error('a signature must be exactly one rule');
     }
     if (IDS_FORBIDDEN_OPTION_PATTERN.test(signature)) {
       throw new Error('a signature may only alert, not bypass or silence traffic');
