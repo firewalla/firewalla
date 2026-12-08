@@ -99,7 +99,7 @@ function setupMocks() {
   });
   mock('../net2/HostTool.js', class HostTool {
     async getName(ip) { return names[ip] || null; }
-    async getMacEntryByIPRecord(ip) { return ip === KNOWN_OUTSIDE ? { mac: 'AA:BB:CC:DD:EE:FF' } : null; }
+    async isLocalOrKnownIP(ip) { return localIPs.has(ip) || ip === KNOWN_OUTSIDE; }
   });
 
   broNotice = mock.reRequire('../extension/bro/BroNotice.js');

@@ -153,8 +153,7 @@ class BroNotice {
   async processPortScan(alarm, broObj) {
     this.localIsClient(alarm, broObj);
     // a local device fanning out to an internet host is mostly a proxy, VPN or P2P client, not a scan
-    if (alarm["p.local_is_client"] == "1" && !sysManager.isLocalIP(alarm["p.dest.ip"])
-      && !await hostTool.getMacEntryByIPRecord(alarm["p.dest.ip"])) {
+    if (alarm["p.local_is_client"] == "1" && !await hostTool.isLocalOrKnownIP(alarm["p.dest.ip"])) {
       log.verbose("Ignoring outbound port scan notice", broObj);
       return false;
     }

@@ -122,7 +122,7 @@ class DestInfoIntel extends Intel {
       return alarm;
     }
     // same rule as the device side in BroDetect: a known device outside the box's subnets is local
-    if (sysManager.isLocalIP(destIP) || await hostTool.getMacEntryByIPRecord(destIP)) {
+    if (await hostTool.isLocalOrKnownIP(destIP)) {
       try {
         if (sysManager.isMyIP(destIP) || sysManager.isMyIP6(destIP)) {
           Object.assign(alarm, {
