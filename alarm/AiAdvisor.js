@@ -19,6 +19,8 @@ const _ = require('lodash');
 const crypto = require('crypto');
 
 const log = require('../net2/logger.js')(__filename);
+const AsyncLock = require('../vendor_lib/async-lock');
+const delay = require('../util/util.js').delay;
 const fc = require('../net2/config.js');
 const bone = require('../lib/Bone.js');
 const aiRuleManager = require('./AiRuleManager.js');
@@ -46,6 +48,17 @@ const DEFAULTS = {
   // seconds; the cloud path drops a request with no answer after about a minute
   timeout: 55,
 };
+
+// fishbone answers "busy" to any question within about 10 seconds of the box's last one, whatever its type, so questions wait in one line
+const CLOUD_LOCK = 'cloud_reasoning';
+const MAX_WAITING = 20;
+const cloudLock = new AsyncLock({ maxPending: MAX_WAITING });
+// counted from the end of the last question, which covers the cooldown whether fishbone starts it when a question arrives or when it is answered
+const COOLDOWN_MS = 11000;
+// more than one only for a cooldown started by another process on the box, such as dap
+const MAX_ATTEMPTS = 3;
+// when the last question to the cloud ended, in ms
+let lastAskEnd = 0;
 
 // Every question to the LLM goes through here, to the cloud reasoning service; answers become rules through AiRuleManager and actions through AiActionManager
 class AiAdvisor {
@@ -162,7 +175,17 @@ class AiAdvisor {
   // the answer, or null after logging why there is none; mac is the real MAC of the device the question is about
   async ask(type, meta, mac, timeout) {
     const cloudMeta = this.prepareForCloud(type, meta, mac);
-    const answer = await bone.fingerReason(type, cloudMeta, timeout);
+    // what left the box, which can be tens of KB, so only at debug
+    log.debug(`Cloud reasoning request for ${type} of ${mac}: ${JSON.stringify(cloudMeta)}`);
+    let answer = null;
+    try {
+      answer = await cloudLock.acquire(CLOUD_LOCK, () => this.askCloud(type, cloudMeta, timeout));
+    } catch (err) {
+      // askCloud never throws, so this is the line already holding too many questions
+      log.warn(`Skip cloud reasoning for ${type} of ${mac}: ${err.message}`);
+      return null;
+    }
+    log.verbose(`Cloud reasoning answer for ${type} of ${mac}: ${JSON.stringify(answer)}`);
     if (!answer || typeof answer !== 'object') {
       return null;
     }
@@ -172,6 +195,29 @@ class AiAdvisor {
     }
     this.restoreMacs(answer.rules, mac, cloudMeta.mac);
     return answer;
+  }
+
+  // the answer, or null; waits out fishbone's cooldown before each try, and a busy answer without a cooldown means no quota, which waiting does not fix
+  async askCloud(type, cloudMeta, timeout) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const waitMs = lastAskEnd + COOLDOWN_MS - Date.now();
+      if (waitMs > 0) {
+        log.verbose(`Wait ${waitMs} ms for the cloud reasoning cooldown before asking ${type}`);
+        await delay(waitMs);
+      }
+      const answer = await bone.fingerReason(type, cloudMeta, timeout);
+      lastAskEnd = Date.now();
+      if (!answer || !answer.busy) {
+        return answer;
+      }
+      if (!answer.cooldown) {
+        log.warn(`Cloud reasoning is busy without a cooldown for ${type}, no answer`);
+        return null;
+      }
+      log.info(`Cloud reasoning still in cooldown for ${type} on attempt ${attempt}`);
+    }
+    log.warn(`Cloud reasoning stayed in cooldown for ${type} after ${MAX_ATTEMPTS} attempts, no answer`);
+    return null;
   }
 
   // a copy of meta without fields shared with the rest of the box that the LLM does not need, and with the MAC hashed
