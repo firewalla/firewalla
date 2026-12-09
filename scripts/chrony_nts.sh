@@ -115,11 +115,16 @@ render() {
   grep -q '^server ' "$out"
 }
 
-# 0 when chrony is up, owns udp/123 and answers chronyc; whether it has synced yet does not matter
+# a revert, or an ensure cut short after the conf was written, leaves chronyd on another conf while ours is unchanged
+on_conf() {
+  pgrep -a -x chronyd | grep -qF -- "-f $CONF"
+}
+
+# 0 when chrony is up on our conf, owns udp/123 and answers chronyc; whether it has synced yet does not matter
 healthy() {
   local i
   for i in $(seq 15); do
-    if systemctl -q is-active chrony && ss -lunp 'sport = :123' | grep -q chronyd && "$(chronyc_bin)" -n tracking >/dev/null 2>&1; then
+    if systemctl -q is-active chrony && on_conf && ss -lunp 'sport = :123' | grep -q chronyd && "$(chronyc_bin)" -n tracking >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -193,7 +198,7 @@ ensure_bundled() {
   install -d -o pi -g pi -m 750 "$DIR/nts"
   ln -sfn "$BIN/chronyd" /usr/local/bin/chronyd
   ln -sfn "$BIN/chronyc" /usr/local/bin/chronyc
-  systemctl -q is-active chrony || restart=1
+  { systemctl -q is-active chrony && on_conf; } || restart=1
   [[ $BIN/chronyd -nt /run/chrony/chronyd.pid ]] && restart=1
   if [[ -n $restart ]]; then
     # Conflicts=ntp.service stops ntpd
@@ -221,7 +226,7 @@ ensure_system() {
     rm -f "$PENDING"
     return 0
   fi
-  systemctl -q is-active chrony || restart=1
+  { systemctl -q is-active chrony && on_conf; } || restart=1
   [[ -n $restart ]] && systemctl restart chrony
   if healthy; then
     [[ -n $restart ]] && log "chrony running on $CONF"
