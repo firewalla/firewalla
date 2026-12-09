@@ -1290,9 +1290,10 @@ module.exports = class HostManager extends Monitorable {
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
-    // server secret, client secrets and user passwords
-    if (json.policy && json.policy.freeradius_server)
-      json.policy = Object.assign({}, json.policy, { freeradius_server: omitSecrets(json.policy.freeradius_server) });
+    // freeradius server, client and user secrets; the mspd token saved at onboarding
+    for (const section of ['freeradius_server', 'mspd'])
+      if (json.policy && json.policy[section])
+        json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
     return json;
   }
 
