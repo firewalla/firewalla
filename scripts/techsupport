@@ -26,15 +26,15 @@ scrubLogs() {
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
   s/(-----BEGIN [A-Z ]*PRIVATE KEY-----)([^-]|-[^-])*(-----END [A-Z ]*PRIVATE KEY-----)/\1******\3/g
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*$/,/-----END [A-Z ]*PRIVATE KEY-----/ s/^([[:space:]]*(\x1b\[[0-9;]*m)?\x27)[A-Za-z0-9+\/=]+([[:blank:]]*(\\r)?\\n\x27(\x1b\[[0-9;]*m)? \+)$/\1******\3/
-  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
+  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3]):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
   ' {} +
 
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"presharedKey"|"keypass"|"private_key_pass"|"ddnsToken"|"jwtToken"|"serverKey"|"user_password"|"pass"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
+  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"presharedKey"|"keypass"|"private_key_pass"|"ddnsToken"|"jwtToken"|"serverKey"|"user_password"|"pass"|"wpa_psk"|"sae_password"|"wep_key[0-3]"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
   ' {} +
 
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass)\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
+  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3])\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
   ' {} +
 
   find . -type f -name "*.conf" -exec sudo sed -i -E '
@@ -100,7 +100,7 @@ else
   # find -type f: sed -i stops at a directory in its file list, and hostapd keeps per-band confs in subdirectories
   find .router/config/pppoe -type f -exec sed -i -E 's/^(\s*(user|password)) .*$/\1 ****/' {} +
   find .router/config/wpa_supplicant -type f -exec sed -i -E 's/^(\s*(ssid|.*identity|.*password|psk|wep_key.|phase.|.*_passwd))=.*$/\1=****/' {} +
-  find .router/config/hostapd -type f -exec sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase|sae_password))=.*$/\1=****/' {} +
+  find .router/config/hostapd -type f -exec sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase|sae_password|wep_key[0-3]))=.*$/\1=****/' {} +
 
   if [ -z "$1" ]; then
     echo 'dumping redis ... '
@@ -119,7 +119,8 @@ else
   cp -rfp /home/pi/.forever/* .
   cp  /log/redis/redis-server.log .
   timeout 40 /home/pi/firewalla/scripts/sanity_check.sh > scc.log
-  (curl -s "http://localhost:8837/v1/config/active" | jq 'del(.interface.pppoe.pppoe0.password, .interface.pppoe.pppoe1.password, .interface.wlan.wlan0.wpaSupplicant, .interface.wlan.wlan1.wpaSupplicant, .hostapd.wlan0.params.ssid, .hostapd.wlan0.params.wpa_passphrase, .hostapd.wlan1.params.ssid, .hostapd.wlan1.params.wpa_passphrase, .apc.profile[]?.key, .apc.assets_template.ap_default.wifiNetworks[]?.aliasSSIDs[]?.password)' | cat) &> frcc.log
+  # drop secret fields by name at any depth (same names as keysToRedact in util/util.js), any wlan or hostapd interface
+  (curl -s "http://localhost:8837/v1/config/active" | jq 'del(.hostapd[]?.params?.ssid, .interface.wlan[]?.wpaSupplicant) | del(.. | objects | (.password, .passwd, .passhash, .psk, .key, .psks, .secret, .private_key_pass, .privateKey, .presharedKey, .keypass, .serverKey, .serverCA, .pass, .ddnsToken, .jwtToken, .token, .bearer, .wpa_passphrase, .wpa_psk, .sae_password, .wep_key0, .wep_key1, .wep_key2, .wep_key3, .auth_server_shared_secret, .acct_server_shared_secret, .private_key_passwd))' | cat) &> frcc.log
 
   # unzip all gz tar.gz files
   find . -type f -name "*.gz" -exec sudo gunzip {} +

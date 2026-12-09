@@ -121,7 +121,10 @@ function delay(t) {
   });
 }
 
-const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken", "token", "bearer"]);
+const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken", "token", "bearer",
+  // hostapd params and wpa_supplicant networks carry these by name, same list as firerouter's logger
+  "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
+  "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd"]);
 const REDACTED = "*** redacted ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;

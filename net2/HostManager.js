@@ -1589,7 +1589,7 @@ module.exports = class HostManager extends Monitorable {
       if (config && config.hostapd) {
         for (const key of Object.keys(config.hostapd)) {
           if (config.hostapd[key].params) {
-            const temp = _.omit(config.hostapd[key].params, ['ssid', 'wpa_passphrase']);
+            const temp = _.omit(config.hostapd[key].params, ['ssid']);
             config.hostapd[key].params = temp;
           }
         }
