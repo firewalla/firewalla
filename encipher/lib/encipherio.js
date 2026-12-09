@@ -1795,7 +1795,7 @@ let legoEptCloud = class {
       }
     };
 
-    log.info("group find ", options);
+    log.info("group find ", options.uri);
 
     request(options, (err, httpResponse, body) => {
       if (err != null) {
