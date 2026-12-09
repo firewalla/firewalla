@@ -10,12 +10,14 @@
 #            does not come up, go back to ntpd and count an attempt, 3 attempts write hold.
 #            system chrony (goldplus2, crystal): the drop-in from `dropin` makes chrony read our conf;
 #            if chrony does not come up on it, drop the conf so it restarts on the Ubuntu default.
+#            The drop-in survives a rollback, so it only selects our conf while this script exists.
 #   revert   operator path: go back to ntpd (system chrony: the Ubuntu default conf) and write hold.
 #            Binaries, conf, drift and NTS cookies are kept, so clearing hold and `ensure` re-migrates.
 #   dropin   before_main_run hook on system chrony platforms: install the ExecStart drop-in, then ensure.
 
 [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
 
+SELF=/home/pi/firewalla/scripts/chrony_nts.sh
 DIR=/home/pi/.firewalla/run/chrony
 BIN=$DIR/bin
 TARBALL=/home/pi/.firewalla/run/chrony.tar.gz
@@ -270,13 +272,14 @@ revert() {
 }
 
 dropin_content() {
-  # chrony reads our conf unless it is missing or on hold; $$ is a literal $ for systemd
+  # chrony reads our conf unless it is missing, on hold or this branch has no $SELF (the drop-in
+  # outlives a rollback, and an older branch neither renders nor maintains our conf); $$ is a literal $ for systemd
   cat <<EOS
-# Written by /home/pi/firewalla/scripts/chrony_nts.sh: chrony reads $CONF
-# unless it is missing or $HOLD exists, then the Ubuntu default /etc/chrony/chrony.conf.
+# Written by $SELF: chrony reads $CONF
+# unless it is missing, $HOLD exists or $SELF is gone, then the Ubuntu default /etc/chrony/chrony.conf.
 [Service]
 ExecStart=
-ExecStart=!/bin/sh -c 'c=$CONF; { [ -s "\$\$c" ] && [ ! -e $HOLD ]; } || c=/etc/chrony/chrony.conf; exec $SYSTEM_STARTER -n \$\$DAEMON_OPTS -f "\$\$c"'
+ExecStart=!/bin/sh -c 'c=$CONF; { [ -s "\$\$c" ] && [ ! -e $HOLD ] && [ -x $SELF ]; } || c=/etc/chrony/chrony.conf; exec $SYSTEM_STARTER -n \$\$DAEMON_OPTS -f "\$\$c"'
 EOS
 }
 
