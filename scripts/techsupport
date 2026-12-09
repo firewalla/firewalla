@@ -38,11 +38,11 @@ scrubLogs() {
   ' {} +
 
   find . -type f -name "*.conf" -exec sudo sed -i -E '
-  s/(PrivateKey[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI
+  s/((PrivateKey|PresharedKey)[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI
   ' {} +
 
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" \) -exec sudo sed -i -E '
-  s/('\''PrivateKey[[:space:]]*=[[:space:]]*)[^'\'']*('\'')/\1******\2/gI
+  s/('\''(PrivateKey|PresharedKey)[[:space:]]*=[[:space:]]*)[^'\'']*('\'')/\1******\3/gI
   ' {} +
 
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" \) -exec sudo sed -i -E '
@@ -97,9 +97,10 @@ else
   rm -f ./.firewalla/run/ovpn_profile/*.password
   rm -r ./.firewalla/run/ovpn_profile/*.userpass
 
-  sed -i -E 's/^(\s*(user|password)) .*$/\1 ****/' .router/config/pppoe/*
-  sed -i -E 's/^(\s*(ssid|.*identity|.*password|psk|wep_key.|phase.|.*_passwd))=.*$/\1=****/' .router/config/wpa_supplicant/*
-  sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase))=.*$/\1=****/' .router/config/hostapd/*
+  # find -type f: sed -i stops at a directory in its file list, and hostapd keeps per-band confs in subdirectories
+  find .router/config/pppoe -type f -exec sed -i -E 's/^(\s*(user|password)) .*$/\1 ****/' {} +
+  find .router/config/wpa_supplicant -type f -exec sed -i -E 's/^(\s*(ssid|.*identity|.*password|psk|wep_key.|phase.|.*_passwd))=.*$/\1=****/' {} +
+  find .router/config/hostapd -type f -exec sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase|sae_password))=.*$/\1=****/' {} +
 
   if [ -z "$1" ]; then
     echo 'dumping redis ... '
