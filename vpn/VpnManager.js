@@ -1000,7 +1000,8 @@ class VpnManager {
     await execFile('flock', ['-n', vpnLockFile, 'sudo', './ovpngen.sh', commonName, String(password), ip, String(externalPort), protocol], {
       cwd: `${fHome}/vpn`
     }).catch(err => {
-      log.error("VPNManager:GEN:Error", "Unable to ovpngen.sh", err);
+      // err.message and err.cmd carry the profile password from argv
+      log.error("VPNManager:GEN:Error", "Unable to ovpngen.sh", err.code, err.stderr);
     });
     await execFile('sync', []).catch(() => {});
     const event = {
