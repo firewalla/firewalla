@@ -16,6 +16,7 @@
 
 const log = require('../net2/logger.js')(__filename);
 const rclient = require('../util/redis_manager.js').getRedisClient()
+const sclient = require('../util/redis_manager.js').getSubscriptionClient()
 const fc = require('../net2/config.js')
 const platform = require('../platform/PlatformLoader.js').getPlatform()
 const MonitorablePolicyPlugin = require('./MonitorablePolicyPlugin.js')
@@ -24,6 +25,8 @@ const { Rule } = require('../net2/Iptables.js');
 const Constant = require('../net2/Constants.js')
 
 const execAsync = require('child-process-promise').exec
+const fs = require('fs')
+const fsp = fs.promises
 
 const ipset = require('../net2/Ipset.js');
 const iptc = require('../control/IptablesControl.js');
@@ -38,6 +41,19 @@ const NTP_CHAIN_DNAT = 'FW_PREROUTING_NTP_DNAT'
 
 const NTP_SVC_CHRONY = 'chrony'
 const NTP_SVC_NTP = 'ntp'
+
+// shared with scripts/chrony_nts.sh, which renders the chrony.conf every platform runs on
+const CHRONY_DIR = '/home/pi/.firewalla/run/chrony'
+const CHRONY_CONF = `${CHRONY_DIR}/chrony.conf`
+const CHRONY_SERVERS = `${CHRONY_DIR}/servers.json`
+const CHRONY_LOCK = `${CHRONY_DIR}/lock`
+const CHRONY_HOLD = `${CHRONY_DIR}/hold`
+const CHRONY_PENDING = `${CHRONY_DIR}/pending`
+const CHRONY_NTS_SH = '/home/pi/firewalla/scripts/chrony_nts.sh'
+const SYSTEM_CHRONYD = '/usr/sbin/chronyd'
+// flock's exit code when chrony_nts.sh holds the lock
+const LOCK_BUSY = 75
+const UNSYNCED_LOG_DELAY = 10 * 60 * 1000
 
 
 class NTPRedirectPlugin extends MonitorablePolicyPlugin {
@@ -74,9 +90,16 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     this.ruleDNAT6 = this.ruleDNAT.clone().fam(6)
 
     this.localServerStatus = true
+    this.runDone = false
+    this.ensuring = false
+    this.chronySince = 0
+    this.unsyncedChecked = false
   }
 
   async run() {
+    // the lock lives here, job() needs it on every platform
+    await fsp.mkdir(CHRONY_DIR, { recursive: true }).catch((err) => log.error('Failed to create', CHRONY_DIR, err.message));
+
     // create chains no matter feature is enabled or not
     // simple and minimal change as there's no feature guard on other iptables operations
     for (const chain of [NTP_CHAIN, NTP_CHAIN_DNAT])
@@ -88,16 +111,71 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     log.info('NTP service:', service);
     await this.prepareConfig(service);
     await this.restartService(service);
+
+    await this.writeServerList();
+    sclient.on('message', (channel) => {
+      if (channel === 'config:updated')
+        this.writeServerList().catch((err) => log.error('Failed to write NTP server list', err.message));
+    });
+    sclient.subscribe('config:updated');
+    this.runDone = true
+  }
+
+  // chrony_nts.sh cannot read the aggregated config, so hand it the list and let it re-render through pending
+  async writeServerList() {
+    const nts = fc.getConfig().ntp && fc.getConfig().ntp.nts || {};
+    const content = JSON.stringify({ servers: nts.servers || [], plain: nts.plain || [] });
+    if (content === this.serverListWritten) return
+    const current = await fsp.readFile(CHRONY_SERVERS, 'utf8').catch(() => null);
+    if (current !== content) {
+      await fsp.writeFile(`${CHRONY_SERVERS}.tmp`, content);
+      await fsp.rename(`${CHRONY_SERVERS}.tmp`, CHRONY_SERVERS);
+      await fsp.writeFile(CHRONY_PENDING, '');
+      log.info('NTP server list updated', content);
+    }
+    this.serverListWritten = content
+  }
+
+  // asset installs and server list changes set pending; ensure is serialised with the daemon restarts here by the lock
+  async ensureIfPending() {
+    if (!this.runDone || this.ensuring || !fs.existsSync(CHRONY_PENDING)) return
+    this.ensuring = true
+    try {
+      log.info('Running chrony_nts.sh ensure');
+      await execAsync(`sudo ${CHRONY_NTS_SH} ensure`, { timeout: 120000 });
+    } catch (err) {
+      log.warn('chrony_nts.sh ensure failed', err.message);
+    } finally {
+      this.ensuring = false
+    }
+  }
+
+  // not synced is no reason to leave chrony, local stratum 10 keeps LAN clients served; only leave a trace once
+  async logIfUnsynced(service) {
+    if (service !== NTP_SVC_CHRONY) {
+      this.chronySince = 0
+      return
+    }
+    if (!this.chronySince) this.chronySince = Date.now()
+    if (this.unsyncedChecked || Date.now() - this.chronySince < UNSYNCED_LOG_DELAY) return
+    this.unsyncedChecked = true
+    const out = await execAsync('chronyc -c tracking').then(r => r.stdout).catch(() => '');
+    // csv field 14 is the leap status, "Normal" once a source is selected
+    if (out.split(',')[13] !== 'Normal')
+      log.info('chrony not synchronised to any upstream 10 minutes after it took over');
   }
 
   // keep NTP daemon working in orphan/local mode even if external peers are not available, in most cases the time on the box should be accurate
   // this is to avoid suspending NTP intercept, which may cause NTP flows being blocked if there is another internet block rule
   async prepareConfig(service) {
-    if (service === NTP_SVC_CHRONY) {
+    // chrony_nts.sh writes our chrony.conf with these lines; the system one is still used while ours is missing or on hold
+    if (fs.existsSync(SYSTEM_CHRONYD)) {
       await execAsync(String.raw`sudo bash -c 'grep -q "^local stratum" /etc/chrony/chrony.conf || echo "local stratum 10" >> /etc/chrony/chrony.conf'`).catch(() => { });
       // bare "allow" permits all IPs; WAN exposure is mitigated by FW_WAN_IN_DROP blocking new inbound connections not matching DNAT
       await execAsync(String.raw`sudo bash -c 'grep -qE "^allow\s*$" /etc/chrony/chrony.conf || echo "allow" >> /etc/chrony/chrony.conf'`).catch(() => { });
-    } else if (service === NTP_SVC_NTP) {
+    }
+    // ntpd stays installed as the fallback of chrony_nts.sh, keep it ready even while chrony runs
+    if (fs.existsSync('/etc/ntp.conf')) {
       // /etc/ntp.conf adjustments:
       // - tos orphan 10: keep ntpd working in orphan mode even if external peers are not available, in most cases
       //   the time on the box should be accurate. this is to avoid suspending NTP intercept, which may cause NTP
@@ -112,14 +190,16 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
         grep -q "^fudge 127.127.1.0" /etc/ntp.conf || echo "fudge 127.127.1.0 stratum 10" >> /etc/ntp.conf
         sed -i -E "s/(^restrict .*)limited(.*$)/\1\2/" /etc/ntp.conf
       '`).catch(()=>{});
-    } else {
-      log.warn(`NTP service: ${service}`);
     }
+    if (service !== NTP_SVC_CHRONY && service !== NTP_SVC_NTP)
+      log.warn(`NTP service: ${service}`);
   }
 
+  // a chrony running on our conf is started and restarted only by chrony_nts.sh
   async restartService(service) {
+    if (service === NTP_SVC_CHRONY && fs.existsSync(CHRONY_CONF) && !fs.existsSync(CHRONY_HOLD)) return
     if (service === NTP_SVC_CHRONY || service === NTP_SVC_NTP)
-      await execAsync(`sudo systemctl restart ${service}`).catch(() => { });
+      await execAsync(`sudo flock ${CHRONY_LOCK} systemctl restart ${service}`).catch(() => { });
   }
 
   async updateNtpOff(devId, op='add', updateRedis=false, useTemp=false) {
@@ -221,12 +301,16 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
   async job(retry = 5) {
     super.job()
 
+    await this.ensureIfPending();
+    const service = platform.getNtpServiceName();
+    await this.logIfUnsynced(service);
+
     if (!fc.isFeatureOn(this.config.featureName)) return
 
-    const service = platform.getNtpServiceName();
     while (retry--)
       try {
-        await execAsync(service === NTP_SVC_CHRONY ? "chronyd -Q 'server 127.0.0.1 iburst'" : 'ntpdate -q 127.0.0.1')
+        // a shared lock, so the check never sees the daemon switch half way
+        await execAsync(`flock -n -s -E ${LOCK_BUSY} ${CHRONY_LOCK} ` + (service === NTP_SVC_CHRONY ? "chronyd -Q 'server 127.0.0.1 iburst'" : 'ntpdate -q 127.0.0.1'))
         if (!this.localServerStatus)
           log.info('NTP is back online on localhost')
         await iptc.addRule(this.ruleFeature.opr('-A'));
@@ -236,6 +320,10 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
         await this.syncNtpOffSet();
         return
       } catch(err) {
+        if (err.code === LOCK_BUSY) {
+          log.verbose('chrony_nts.sh is switching the NTP daemon, skip the check');
+          return
+        }
         (this.localServerStatus ? log.warn : log.verbose)('NTP not available on localhost, retries left', retry)
         log.debug(err.message)
       }

@@ -1,0 +1,16 @@
+# Installed by scripts/chrony_nts.sh on ntpd platforms, removed again when it falls back to ntpd.
+# ntp is only stopped through Conflicts, never masked, so an older branch can still restart it.
+[Unit]
+Description=chrony with NTS sources (Firewalla)
+Documentation=man:chronyd(8) man:chrony.conf(5)
+Conflicts=ntp.service
+After=network.target ntp.service
+
+[Service]
+Type=simple
+ExecStart=/home/pi/.firewalla/run/chrony/bin/chronyd -n -u pi -f /home/pi/.firewalla/run/chrony/chrony.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1581,6 +1581,23 @@
       "version": "v1"
     }
   },
+  "ntp": {
+    "nts": {
+      "servers": [
+        "time.cloudflare.com",
+        "nts.netnod.se",
+        "nts.meta.com",
+        "any.time.nl",
+        "virginia.time.system76.com",
+        "ptbtime1.ptb.de"
+      ],
+      "plain": [
+        "pool.ntp.org",
+        "time.apple.com",
+        "time.nist.gov"
+      ]
+    }
+  },
   "profiles": {
     "alarm": {
       "default":{
