@@ -133,8 +133,10 @@ class DeviceReviewPlugin extends Sensor {
   // devices not reviewed lately, and devices reviewed lately that show new signals since; new signals first, then recent findings, then IoT
   async pickDevices() {
     const settings = this.getSettings();
-    const activeHosts = hostManager.getActiveHosts();
     const now = Date.now() / 1000;
+    // getActiveHosts covers 7 days, but a review only reads the last windowHours, so a device quiet since then would only take a slot
+    const windowStart = now - settings.windowHours * 3600;
+    const activeHosts = hostManager.getActiveHosts().filter((host) => Number(host.o.lastActiveTimestamp) >= windowStart);
     const newestAlarmTimes = await this.getNewestSecurityAlarmTimes(settings.reviewCooldown);
     const candidates = [];
     let recheckCount = 0;

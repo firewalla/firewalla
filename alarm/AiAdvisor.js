@@ -47,14 +47,14 @@ const FINDING_FIELDS_NOT_SENT = ['src', 'src_l2_addr', 'uid'];
 const DEFAULTS = {
   // seconds; the cloud path drops a request with no answer after about a minute
   timeout: 55,
+  // counted from the end of the last question, which covers the cooldown whether fishbone starts it when a question arrives or when it is answered
+  cooldownMs: 11000,
 };
 
 // fishbone answers "busy" to any question within about 10 seconds of the box's last one, whatever its type, so questions wait in one line
 const CLOUD_LOCK = 'cloud_reasoning';
 const MAX_WAITING = 20;
 const cloudLock = new AsyncLock({ maxPending: MAX_WAITING });
-// counted from the end of the last question, which covers the cooldown whether fishbone starts it when a question arrives or when it is answered
-const COOLDOWN_MS = 11000;
 // more than one only for a cooldown started by another process on the box, such as dap
 const MAX_ATTEMPTS = 3;
 // when the last question to the cloud ended, in ms
@@ -200,7 +200,7 @@ class AiAdvisor {
   // the answer, or null; waits out fishbone's cooldown before each try, and a busy answer without a cooldown means no quota, which waiting does not fix
   async askCloud(type, cloudMeta, timeout) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const waitMs = lastAskEnd + COOLDOWN_MS - Date.now();
+      const waitMs = lastAskEnd + this.getSettings().cooldownMs - Date.now();
       if (waitMs > 0) {
         log.verbose(`Wait ${waitMs} ms for the cloud reasoning cooldown before asking ${type}`);
         await delay(waitMs);
