@@ -405,6 +405,12 @@ case "$UNAME" in
     ;;
 esac
 
+# ntpd platforms switch to chrony once scripts/chrony_nts.sh installs its unit, and back when it
+# removes it; Platform.getNtpServiceName() resolves the same way
+if [[ $NTP_SVC == ntp && -e /etc/systemd/system/chrony.service ]]; then
+  NTP_SVC=chrony
+fi
+
 branch=$(cd "${FIREWALLA_HOME:-/home/pi/firewalla}" 2>/dev/null && git rev-parse --abbrev-ref HEAD 2>/dev/null)
 if [ "$branch" = "master" ]; then
   XT_UDP_TLS_SUPPORTED=yes # it's development branch, enable xt_udp_tls for testing

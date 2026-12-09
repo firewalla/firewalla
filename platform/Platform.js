@@ -332,8 +332,10 @@ class Platform {
     }
   }
 
+  // ntpd platforms switch to chrony once scripts/chrony_nts.sh installs its unit, and back when it
+  // removes it; platform/platform.sh resolves NTP_SVC with the same test
   getNtpServiceName() {
-    return "ntp";
+    return fs.existsSync('/etc/systemd/system/chrony.service') ? "chrony" : "ntp";
   }
 
   getDNSServiceName() {

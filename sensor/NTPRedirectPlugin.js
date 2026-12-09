@@ -84,15 +84,20 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
         await iptc.addRule(new Rule('nat').chn(chain).fam(fam).opr('-N'));
 
     await super.run();
-    this.ntpService = platform.getNtpServiceName();
-    log.info('NTP service:', this.ntpService);
-    // keep NTP daemon working in orphan/local mode even if external peers are not available, in most cases the time on the box should be accurate
-    // this is to avoid suspending NTP intercept, which may cause NTP flows being blocked if there is another internet block rule
-    if (this.ntpService === NTP_SVC_CHRONY) { 
+    const service = platform.getNtpServiceName();
+    log.info('NTP service:', service);
+    await this.prepareConfig(service);
+    await this.restartService(service);
+  }
+
+  // keep NTP daemon working in orphan/local mode even if external peers are not available, in most cases the time on the box should be accurate
+  // this is to avoid suspending NTP intercept, which may cause NTP flows being blocked if there is another internet block rule
+  async prepareConfig(service) {
+    if (service === NTP_SVC_CHRONY) {
       await execAsync(String.raw`sudo bash -c 'grep -q "^local stratum" /etc/chrony/chrony.conf || echo "local stratum 10" >> /etc/chrony/chrony.conf'`).catch(() => { });
       // bare "allow" permits all IPs; WAN exposure is mitigated by FW_WAN_IN_DROP blocking new inbound connections not matching DNAT
-      await execAsync(String.raw`sudo bash -c 'grep -qE "^allow\s*$" /etc/chrony/chrony.conf || echo "allow" >> /etc/chrony/chrony.conf'; sudo systemctl restart chrony`).catch(() => { });
-    } else if (this.ntpService === NTP_SVC_NTP) {
+      await execAsync(String.raw`sudo bash -c 'grep -qE "^allow\s*$" /etc/chrony/chrony.conf || echo "allow" >> /etc/chrony/chrony.conf'`).catch(() => { });
+    } else if (service === NTP_SVC_NTP) {
       // /etc/ntp.conf adjustments:
       // - tos orphan 10: keep ntpd working in orphan mode even if external peers are not available, in most cases
       //   the time on the box should be accurate. this is to avoid suspending NTP intercept, which may cause NTP
@@ -106,11 +111,15 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
         grep -q "^server 127.127.1.0" /etc/ntp.conf || echo "server 127.127.1.0" >> /etc/ntp.conf
         grep -q "^fudge 127.127.1.0" /etc/ntp.conf || echo "fudge 127.127.1.0 stratum 10" >> /etc/ntp.conf
         sed -i -E "s/(^restrict .*)limited(.*$)/\1\2/" /etc/ntp.conf
-        systemctl restart ntp
       '`).catch(()=>{});
     } else {
-      log.warn(`NTP service: ${this.ntpService}`);
+      log.warn(`NTP service: ${service}`);
     }
+  }
+
+  async restartService(service) {
+    if (service === NTP_SVC_CHRONY || service === NTP_SVC_NTP)
+      await execAsync(`sudo systemctl restart ${service}`).catch(() => { });
   }
 
   async updateNtpOff(devId, op='add', updateRedis=false, useTemp=false) {
@@ -214,9 +223,10 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
     if (!fc.isFeatureOn(this.config.featureName)) return
 
+    const service = platform.getNtpServiceName();
     while (retry--)
       try {
-        await execAsync(this.ntpService === NTP_SVC_CHRONY ? "chronyd -Q 'server 127.0.0.1 iburst'" : 'ntpdate -q 127.0.0.1')
+        await execAsync(service === NTP_SVC_CHRONY ? "chronyd -Q 'server 127.0.0.1 iburst'" : 'ntpdate -q 127.0.0.1')
         if (!this.localServerStatus)
           log.info('NTP is back online on localhost')
         await iptc.addRule(this.ruleFeature.opr('-A'));
