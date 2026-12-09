@@ -196,17 +196,6 @@ function redactLog(obj) {
   }
 }
 
-const secretKeyPattern = [...keysToRedact].join("|");
-// secrets inside JSON text (JSON.stringify output, template strings), plain and escaped
-const jsonSecretRegex = new RegExp(`("(?:${secretKeyPattern})"\\s*:\\s*")(?:[^"\\\\]|\\\\.)*(")`, "g");
-const escapedJsonSecretRegex = new RegExp(`(\\\\"(?:${secretKeyPattern})\\\\"\\s*:\\s*\\\\")(?:(?!\\\\").)*(\\\\")`, "g");
-
-function redactString(str) {
-  if (str.indexOf('"') === -1)
-    return str;
-  return str.replace(jsonSecretRegex, `$1${REDACTED}$2`).replace(escapedJsonSecretRegex, `$1${REDACTED}$2`);
-}
-
 // drops secret fields at any depth, for data that leaves the box rather than a log line
 function omitSecrets(obj) {
   if (_.isArray(obj))
@@ -234,7 +223,7 @@ function argumentsToString(v) {
       }
     }
   } catch (err) {}
-  return redactString(args.join(" "));
+  return args.join(" ");
 }
 
 function isSimilarHost(h1, h2) {
