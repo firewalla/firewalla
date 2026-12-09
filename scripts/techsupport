@@ -26,15 +26,16 @@ scrubLogs() {
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
   s/(-----BEGIN [A-Z ]*PRIVATE KEY-----)([^-]|-[^-])*(-----END [A-Z ]*PRIVATE KEY-----)/\1******\3/g
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*$/,/-----END [A-Z ]*PRIVATE KEY-----/ s/^([[:space:]]*(\x1b\[[0-9;]*m)?\x27)[A-Za-z0-9+\/=]+([[:blank:]]*(\\r)?\\n\x27(\x1b\[[0-9;]*m)? \+)$/\1******\3/
-  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3]):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
+  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3]|token):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
   ' {} +
 
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"presharedKey"|"keypass"|"private_key_pass"|"ddnsToken"|"jwtToken"|"serverKey"|"user_password"|"pass"|"wpa_psk"|"sae_password"|"wep_key[0-3]"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
+  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"presharedKey"|"keypass"|"private_key_pass"|"ddnsToken"|"jwtToken"|"serverKey"|"user_password"|"pass"|"wpa_psk"|"sae_password"|"wep_key[0-3]"|"token"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
   ' {} +
 
+  # escaped JSON: a value may hold escapes such as \\\/ (a / escaped twice), so take escape pairs instead of stopping at the first backslash
   find . -type f \( -name "*.log" -o -name "*.log.*" -o -name "*.log-*" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3])\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
+  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|presharedKey|keypass|private_key_pass|ddnsToken|jwtToken|serverKey|user_password|pass|wpa_psk|sae_password|wep_key[0-3]|token)\\"\s*:\s*\\"((\\\\|\\[^"\\]|[^\\"])+)\\"\s*/\\"\1\\":\\"******\\"/gI
   ' {} +
 
   find . -type f -name "*.conf" -exec sudo sed -i -E '
