@@ -36,6 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
+const { omitSecrets } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -1289,13 +1290,9 @@ module.exports = class HostManager extends Monitorable {
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
-    if (json.policy && json.policy.freeradius_server && json.policy.freeradius_server.radius && json.policy.freeradius_server.radius.clients) {
-      for (const client of json.policy.freeradius_server.radius.clients) {
-        if (client.secret) {
-          delete client.secret;
-        }
-      }
-    }
+    // server secret, client secrets and user passwords
+    if (json.policy && json.policy.freeradius_server)
+      json.policy = Object.assign({}, json.policy, { freeradius_server: omitSecrets(json.policy.freeradius_server) });
     return json;
   }
 
@@ -1574,24 +1571,20 @@ module.exports = class HostManager extends Monitorable {
   async networkConfig(json, filterSensitive = false) {
     if (!platform.isFireRouterManaged())
       return;
-    const config = await FireRouter.getConfig(true);
+    let config = await FireRouter.getConfig(true);
     if (filterSensitive) {
+      // keys and passwords sit in many sections (VPN peers, AP profiles, mesh), strip them at every depth
+      config = omitSecrets(config);
       if (config && config.interface && config.interface.pppoe) {
         for (const key in config.interface.pppoe) {
-          const temp = _.omit(config.interface.pppoe[key], ['password', 'username']);
+          const temp = _.omit(config.interface.pppoe[key], ['username']);
           config.interface.pppoe[key] = temp;
-        }
-      }
-      if (config && config.interface && config.interface.wireguard) {
-        for (const key in config.interface.wireguard) {
-          const temp = _.omit(config.interface.wireguard[key], ['privateKey']);
-          config.interface.wireguard[key] = temp;
         }
       }
       if (config && config.hostapd) {
         for (const key of Object.keys(config.hostapd)) {
           if (config.hostapd[key].params) {
-            const temp = _.omit(config.hostapd[key].params, ['ssid', 'wpa_passphrase']);
+            const temp = _.omit(config.hostapd[key].params, ['ssid']);
             config.hostapd[key].params = temp;
           }
         }
