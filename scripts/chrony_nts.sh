@@ -264,35 +264,47 @@ revert() {
   fi
 }
 
-dropin() {
-  local dir file writable
-  [[ -x $SYSTEM_STARTER ]] || exit 0
-  file=$RO_ROOT/etc/systemd/system/$DROPIN_NAME
-  if [[ ! -e $file ]]; then
-    dir=$(dirname "$file")
-    mount -t ext4 | grep "$RO_ROOT" | awk '{print $6}' | grep -q -w rw
-    writable=$?
-    if [[ $writable -ne 0 ]]; then
-      mount -o remount,rw "$RO_ROOT" || exit 1
-    fi
-    mkdir -p "$dir"
-    # chrony reads our conf unless it is missing or on hold; $$ is a literal $ for systemd
-    cat > "$file" <<EOS
+dropin_content() {
+  # chrony reads our conf unless it is missing or on hold; $$ is a literal $ for systemd
+  cat <<EOS
 # Written by /home/pi/firewalla/scripts/chrony_nts.sh: chrony reads $CONF
 # unless it is missing or $HOLD exists, then the Ubuntu default /etc/chrony/chrony.conf.
 [Service]
 ExecStart=
 ExecStart=!/bin/sh -c 'c=$CONF; { [ -s "\$\$c" ] && [ ! -e $HOLD ]; } || c=/etc/chrony/chrony.conf; exec $SYSTEM_STARTER -n \$\$DAEMON_OPTS -f "\$\$c"'
 EOS
+}
+
+dropin() {
+  local live=/etc/systemd/system/$DROPIN_NAME file=$RO_ROOT/etc/systemd/system/$DROPIN_NAME writable content
+  [[ -x $SYSTEM_STARTER ]] || exit 0
+  content=$(dropin_content)
+  if [[ -e $file && -e $live ]]; then
+    ensure
+    return
+  fi
+  # write the live copy through the overlay first: a file put only into the lower layer under a mounted
+  # overlay may stay invisible in /etc until reboot, after prep's ensure has already looked it up
+  if [[ ! -e $live ]]; then
+    mkdir -p "$(dirname "$live")"
+    echo "$content" > "$live"
+  fi
+  # the lower layer keeps it across reboots; an existing one is never overwritten
+  if [[ ! -e $file ]]; then
+    mount -t ext4 | grep "$RO_ROOT" | awk '{print $6}' | grep -q -w rw
+    writable=$?
+    if [[ $writable -ne 0 ]]; then
+      mount -o remount,rw "$RO_ROOT" || exit 1
+    fi
+    mkdir -p "$(dirname "$file")"
+    echo "$content" > "$file"
     if [[ $writable -ne 0 ]]; then
       mount -o remount,ro "$RO_ROOT"
     fi
-    systemctl daemon-reload
     log "installed $file"
-    ensure 1
-    return
   fi
-  ensure
+  systemctl daemon-reload
+  ensure 1
 }
 
 case $1 in
