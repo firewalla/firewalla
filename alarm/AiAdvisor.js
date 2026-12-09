@@ -33,6 +33,15 @@ const FINDING_TYPE = 'aca_judge';
 const ALARM_TYPE = 'alarm_judge';
 const REVIEW_TYPE = 'device_review';
 
+// never sent to the cloud: who the user is and where, not what the traffic did
+const ALARM_FIELDS_NOT_SENT = [
+  'p.device.name', 'p.device.id', 'p.device.ip', 'p.device.guid', 'p.device.real.ip',
+  'p.device.latitude', 'p.device.longitude', 'p.device.country', 'p.device.wgPeer', 'p.device.awgPeer',
+];
+// interfaces and the user's own groups and tags
+const ALARM_FIELD_PREFIXES_NOT_SENT = ['p.intf.', 'p.tag.', 'p.utag.'];
+const FINDING_FIELDS_NOT_SENT = ['src', 'src_l2_addr', 'uid'];
+
 const DEFAULTS = {
   // seconds; the cloud path drops a request with no answer after about a minute
   timeout: 55,
@@ -74,10 +83,9 @@ class AiAdvisor {
         summary: context.summary,
       },
       matchedRule: defaultRule,
-      mac: this.hashMac(mac),
     };
     log.info(`Ask the LLM about ${finding.type} of ${mac}`);
-    const answer = await this.ask(FINDING_TYPE, meta, settings.timeout);
+    const answer = await this.ask(FINDING_TYPE, meta, mac, settings.timeout);
     if (!answer) {
       return;
     }
@@ -119,7 +127,7 @@ class AiAdvisor {
     }
 
     log.info(`Ask the LLM about alarm ${aid} ${alarm.type} of ${mac} to ${dest}`);
-    const answer = await this.ask(ALARM_TYPE, { alarm: fields, mac: this.hashMac(mac) }, settings.timeout);
+    const answer = await this.ask(ALARM_TYPE, { alarm: fields }, mac, settings.timeout);
     if (!answer) {
       return;
     }
@@ -135,7 +143,7 @@ class AiAdvisor {
     const settings = this.getSettings();
     const mac = summary.device.mac;
     log.info(`Ask the LLM to review ${mac}: ${summary.traffic.totals.destinations} destinations, ${summary.traffic.flaggedCount} flagged`);
-    const answer = await this.ask(REVIEW_TYPE, { summary: summary, mac: this.hashMac(mac) }, settings.timeout);
+    const answer = await this.ask(REVIEW_TYPE, { summary: summary }, mac, settings.timeout);
     if (!answer) {
       return null;
     }
@@ -151,9 +159,10 @@ class AiAdvisor {
     return answer;
   }
 
-  // the answer, or null after logging why there is none
-  async ask(type, meta, timeout) {
-    const answer = await bone.fingerReason(type, meta, timeout);
+  // the answer, or null after logging why there is none; mac is the real MAC of the device the question is about
+  async ask(type, meta, mac, timeout) {
+    const cloudMeta = this.prepareForCloud(type, meta, mac);
+    const answer = await bone.fingerReason(type, cloudMeta, timeout);
     if (!answer || typeof answer !== 'object') {
       return null;
     }
@@ -161,7 +170,83 @@ class AiAdvisor {
       log.warn(`Cloud reasoning gave no answer for ${type}: ${answer.error}`);
       return null;
     }
+    this.restoreMacs(answer.rules, mac, cloudMeta.mac);
     return answer;
+  }
+
+  // a copy of meta without fields shared with the rest of the box that the LLM does not need, and with the MAC hashed
+  prepareForCloud(type, meta, mac) {
+    const cloudMeta = _.cloneDeep(meta);
+    const hashedMac = this.hashMac(mac);
+    cloudMeta.mac = hashedMac;
+
+    if (type === FINDING_TYPE) {
+      const context = cloudMeta.context;
+      context.finding = _.omit(context.finding, FINDING_FIELDS_NOT_SENT);
+      context.device = _.omit(context.device, ['name']);
+      context.device.id = hashedMac;
+      return cloudMeta;
+    }
+
+    if (type === ALARM_TYPE) {
+      const alarm = cloudMeta.alarm;
+      const deviceName = alarm['p.device.name'];
+      for (const key of Object.keys(alarm)) {
+        let sent = !ALARM_FIELDS_NOT_SENT.includes(key);
+        for (const prefix of ALARM_FIELD_PREFIXES_NOT_SENT) {
+          if (key.startsWith(prefix)) {
+            sent = false;
+          }
+        }
+        if (!sent) {
+          delete alarm[key];
+        }
+      }
+      alarm['p.device.mac'] = hashedMac;
+      // the detector's sentence names the device, e.g. "Wei's iPhone accessed site ..."
+      if (deviceName && typeof alarm['p.message'] === 'string') {
+        alarm['p.message'] = alarm['p.message'].split(deviceName).join('The device');
+      }
+      return cloudMeta;
+    }
+
+    // device review: DeviceReviewPlugin already left out names and the router's own addresses, only the MAC is left to hash
+    const summary = cloudMeta.summary;
+    summary.device.mac = hashedMac;
+
+    // rules the box already has name the device by its real MAC; the cloud's copy names it the way the rest of the summary does
+    for (const rule of summary.existingRules) {
+      if (_.isPlainObject(rule.match)) {
+        for (const key of ['device.id', 'p.device.mac']) {
+          if (rule.match[key] === mac) {
+            rule.match[key] = hashedMac;
+          }
+        }
+      }
+      if (rule.field === 'ignore_macs' && rule.value === mac) {
+        rule.value = hashedMac;
+      }
+    }
+    return cloudMeta;
+  }
+
+  // the cloud only saw the hashed MAC, so its rules name the device by it; the box installs them with the real one
+  restoreMacs(rules, mac, hashedMac) {
+    for (const rule of rules || []) {
+      if (!_.isPlainObject(rule)) {
+        continue;
+      }
+      if (_.isPlainObject(rule.match)) {
+        for (const key of ['device.id', 'p.device.mac']) {
+          if (rule.match[key] === hashedMac) {
+            rule.match[key] = mac;
+          }
+        }
+      }
+      if (rule.field === 'ignore_macs' && rule.value === hashedMac) {
+        rule.value = mac;
+      }
+    }
   }
 }
 

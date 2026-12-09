@@ -43,6 +43,10 @@ const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
 // issues raised for a device, one field per destination, kept as history for later reviews
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
+// the summary names the router's own public address or DDNS name only by this, so neither leaves the box
+const OWN_ROUTER = 'own-router';
+// a finding's own fields the review does not need: the device's local address and MAC, and the connection id
+const FINDING_FIELDS_NOT_SENT = ['src', 'src_l2_addr', 'uid'];
 const ALARM_TYPE = 'ai_review';
 // ends every action alarm
 const UNDO_SENTENCE = 'Delete the rule in the app to undo it.';
@@ -251,6 +255,10 @@ class DeviceReviewPlugin extends Sensor {
     // each issue gets its own alarm in the LLM's words; the alarm dedup drops the same issue again within the hour
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
     for (const issue of answer.issues) {
+      // the router itself is never an issue, whatever the LLM thought
+      if (issue.dest === OWN_ROUTER) {
+        continue;
+      }
       const dedup = `device_review:${mac}:${issue.dest}`;
       const sent = await this.sendAlarm(host, issue.dest, issue.what, issue.severity, dedup);
       if (!sent) {
@@ -329,31 +337,40 @@ class DeviceReviewPlugin extends Sensor {
       const seenOfType = counts[finding.type] || 0;
       counts[finding.type] = seenOfType + 1;
 
+      const summaryFinding = _.omit(finding, FINDING_FIELDS_NOT_SENT);
       if (settings.keyFindingTypes.includes(finding.type)) {
         if (keyCount < settings.keyFindingsMax) {
-          findings.push(finding);
+          findings.push(summaryFinding);
           keyCount++;
         }
       } else if (seenOfType < settings.otherFindingsPerType) {
-        findings.push(finding);
+        findings.push(summaryFinding);
       }
     }
     return { findings: findings, counts: counts };
   }
 
-  // what the router itself answers on, so traffic from a device to its own router is not taken for an outside server
-  async getBoxInfo() {
-    const publicIps = [];
+  // the router's public addresses and DDNS name, lower case; they identify the home, so the summary only marks destinations that are one of them
+  getOwnAddresses() {
+    const addresses = [];
     const publicIpsByWan = sysManager.getPublicIPs() || {};
     for (const ip of Object.values(publicIpsByWan)) {
-      if (ip && !publicIps.includes(ip)) {
-        publicIps.push(ip);
+      if (ip) {
+        addresses.push(String(ip).toLowerCase());
       }
     }
-    if (sysManager.publicIp && !publicIps.includes(sysManager.publicIp)) {
-      publicIps.push(sysManager.publicIp);
+    if (sysManager.publicIp) {
+      addresses.push(String(sysManager.publicIp).toLowerCase());
     }
+    const ddns = sysManager.myDDNS();
+    if (ddns) {
+      addresses.push(String(ddns).toLowerCase());
+    }
+    return addresses;
+  }
 
+  // what the router itself runs and which networks are local, so traffic from a device to its own router is not taken for an outside server
+  async getBoxInfo() {
     const vpnServers = [];
     try {
       const openvpn = JSON.parse(await rclient.hgetAsync('policy:system', 'vpn') || 'null');
@@ -377,16 +394,15 @@ class DeviceReviewPlugin extends Sensor {
       }
     }
 
+    // the subnets say what is local; the names are the user's own and stay on the box
     const localNetworks = [];
     for (const intf of sysManager.getMonitoringInterfaces()) {
       for (const subnet of intf.ip4_subnets || []) {
-        localNetworks.push({ name: intf.desc || intf.name, subnet: subnet });
+        localNetworks.push({ subnet: subnet });
       }
     }
 
     return {
-      publicIps: publicIps,
-      ddns: sysManager.myDDNS() || null,
       vpnServers: vpnServers,
       localNetworks: localNetworks,
     };
@@ -509,7 +525,7 @@ class DeviceReviewPlugin extends Sensor {
     const rest = unflagged.slice(settings.topCount);
 
     const findingPick = await this.pickFindings(mac, since, settings);
-    const recentAlarms = await this.getRecentAlarms(mac, settings.windowHours * 3600);
+    const recentAlarms = await this.getRecentAlarms(mac, host.getReadableName(), settings.windowHours * 3600);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -552,6 +568,22 @@ class DeviceReviewPlugin extends Sensor {
       destinations.push(row);
     }
 
+    // the router's own public address or DDNS name goes out only as a placeholder with a tag
+    const ownAddresses = this.getOwnAddresses();
+    for (const row of destinations) {
+      let own = ownAddresses.includes(String(row.dest).toLowerCase());
+      for (const ip of row.sampleIps || []) {
+        if (ownAddresses.includes(String(ip).toLowerCase())) {
+          own = true;
+        }
+      }
+      if (own) {
+        row.dest = OWN_ROUTER;
+        delete row.sampleIps;
+        row.tags = (row.tags || []).concat(['ownRouter']);
+      }
+    }
+
     let dapSummary = null;
     if (dap) {
       dapSummary = { state: dap.state, usualDestinationCount: dap.usual.length };
@@ -561,7 +593,6 @@ class DeviceReviewPlugin extends Sensor {
       box: await this.getBoxInfo(),
       device: {
         mac: mac,
-        name: host.getReadableName(),
         type: this.getDeviceType(host),
         vendor: host.o.macVendor || null,
         firstSeen: firstSeen,
@@ -634,7 +665,7 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   // the device's alarms in the window, with the fields an alarm rule can match on
-  async getRecentAlarms(mac, seconds) {
+  async getRecentAlarms(mac, deviceName, seconds) {
     const alarms = await am2.loadRecentAlarmsAsync(seconds);
     const recent = [];
     for (const alarm of alarms) {
@@ -657,9 +688,13 @@ class DeviceReviewPlugin extends Sensor {
         'p.noticeType': alarm['p.noticeType'],
         ts: new Date(Number(alarm.timestamp) * 1000).toISOString(),
       };
-      // the ACA message already says it; for the others p.message is the detector's own sentence
-      if (alarm.type !== 'ALARM_ACA') {
-        row['p.message'] = alarm['p.message'];
+      // the ACA message already says it; for the others p.message is the detector's own sentence, which names the device
+      if (alarm.type !== 'ALARM_ACA' && typeof alarm['p.message'] === 'string') {
+        let message = alarm['p.message'];
+        if (deviceName) {
+          message = message.split(deviceName).join('The device');
+        }
+        row['p.message'] = message;
       }
       recent.push(_.omitBy(row, _.isNil));
       if (recent.length >= 20) {
