@@ -160,9 +160,16 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     if (this.unsyncedChecked || Date.now() - this.chronySince < UNSYNCED_LOG_DELAY) return
     this.unsyncedChecked = true
     const out = await execAsync('chronyc -c tracking').then(r => r.stdout).catch(() => '');
-    // csv field 14 is the leap status, "Normal" once a source is selected
-    if (out.split(',')[13] !== 'Normal')
+    if (!NTPRedirectPlugin.upstreamSynced(out))
       log.info('chrony not synchronised to any upstream 10 minutes after it took over');
+  }
+
+  // same test as ntp_upstream_synced() in scripts/sync_clock.sh: csv field 3 is the stratum, field 14 the
+  // leap status; local stratum 10 also reports "Normal", so only stratum 1-9 means a real upstream
+  static upstreamSynced(trackingCsv) {
+    const fields = String(trackingCsv || '').trim().split(',')
+    const stratum = Number(fields[2])
+    return fields[13] === 'Normal' && stratum >= 1 && stratum < 10
   }
 
   // keep NTP daemon working in orphan/local mode even if external peers are not available, in most cases the time on the box should be accurate
