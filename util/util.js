@@ -1,4 +1,4 @@
-/*    Copyright 2016-2024 Firewalla Inc.
+/*    Copyright 2016-2026 Firewalla Inc.
  *
  *    This program is free software: you can redistribute it and/or  modify
  *    it under the terms of the GNU Affero General Public License, version 3,
@@ -20,8 +20,7 @@ const { spawn } = require('child_process');
 const _ = require('lodash');
 const stream = require('stream');
 const moment = require('moment');
-const AsyncLock = require('../vendor_lib/async-lock');
-const lock = new AsyncLock();
+const Constants = require('../net2/Constants.js');
 
 const validDomainRegex = /^[a-zA-Z0-9-_.]+$/
 const validVersionRegex = /^[0-9.]+/
@@ -122,51 +121,112 @@ function delay(t) {
   });
 }
 
-const keysToRedact = new Set(["password", "passwd", "psk", "key", "psks", "secret", "private_key_pass"]);
-function redactLog(obj, redactRequired = false, depth) {
-  if (!obj || depth > 6)
+const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken", "token", "bearer",
+  // hostapd params and wpa_supplicant networks carry these by name, same list as firerouter's logger
+  "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
+  "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd"]);
+const REDACTED = "*** redacted ***";
+// bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
+const REDACT_NODE_BUDGET = 10000;
+const TOO_LARGE = new Error("redact budget exceeded");
+
+function redactCopy(obj) {
+  if (Array.isArray(obj))
+    return obj.slice();
+  if (obj instanceof Error) {
+    // keep it a real Error so inspect still prints the stack
+    const err = new Error(obj.message);
+    Object.defineProperty(err, "stack", { value: obj.stack, writable: true, configurable: true });
+    return Object.assign(err, obj);
+  }
+  return Object.assign({}, obj);
+}
+
+function redactCount(state) {
+  if (++state.nodes > REDACT_NODE_BUDGET)
+    throw TOO_LARGE;
+}
+
+// everything under a redacted key, keeping its shape
+function redactAll(v, state) {
+  if (v === null || typeof v !== "object" || ArrayBuffer.isView(v) || state.inProgress.has(v))
+    return REDACTED;
+  redactCount(state);
+  state.inProgress.add(v);
+  const out = Array.isArray(v) ? v.map(e => redactAll(e, state)) : {};
+  if (!Array.isArray(v))
+    for (const key of Object.keys(v))
+      out[key] = redactAll(v[key], state);
+  state.inProgress.delete(v);
+  return out;
+}
+
+// copy-on-write: only the path to a redacted key is copied, an object without secrets is returned as is
+function redactWalk(obj, state) {
+  if (obj === null || typeof obj !== "object" || ArrayBuffer.isView(obj))
     return obj;
-  // obj should be either object or array
-  const objCopy = _.isArray(obj) ? [] : _.clone(obj);
-  try {
-    for (const key of Object.keys(obj)) {
-      if (_.isFunction(obj[key]))
-        continue;
-      if (key === "freeradius_server") {
-        depth = 0; // need more depth for freeradius_server
-      }
-      if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
-        objCopy[key] = redactLog(obj[key], redactRequired || keysToRedact.has(key), depth + 1);
-      else {
-        if (redactRequired || keysToRedact.has(key))
-          objCopy[key] = "*** redacted ***";
-        else
-          objCopy[key] = obj[key];
-      }
+  if (state.done.has(obj))
+    return state.done.get(obj);
+  // a cycle back into an object being walked: its original may hold secrets not yet masked
+  if (state.inProgress.has(obj))
+    return "[Circular]";
+  redactCount(state);
+  state.inProgress.add(obj);
+  let copy = null;
+  for (const key of Object.keys(obj)) {
+    const v = obj[key];
+    const nv = keysToRedact.has(key) ? redactAll(v, state) : redactWalk(v, state);
+    if (nv !== v) {
+      if (!copy)
+        copy = redactCopy(obj);
+      copy[key] = nv;
     }
-  } catch (err) {}
-  return objCopy;
+  }
+  state.inProgress.delete(obj);
+  const result = copy || obj;
+  state.done.set(obj, result);
+  return result;
+}
+
+// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances
+function redactLog(obj) {
+  try {
+    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0 });
+  } catch (err) {
+    if (err === TOO_LARGE)
+      return "*** too large to redact, not logged ***";
+    throw err;
+  }
+}
+
+// drops secret fields at any depth, for data that leaves the box rather than a log line
+function omitSecrets(obj) {
+  if (_.isArray(obj))
+    return obj.map(omitSecrets);
+  if (!_.isPlainObject(obj))
+    return obj;
+  const result = {};
+  for (const key of Object.keys(obj)) {
+    if (!keysToRedact.has(key))
+      result[key] = omitSecrets(obj[key]);
+  }
+  return result;
 }
 
 // pass in function arguments object and returns string with whitespaces
 function argumentsToString(v) {
   // convert arguments object to real array
   var args = Array.prototype.slice.call(v);
-  let depth = 0;
   try {
     for (var k in args) {
       if (typeof args[k] === "object") {
-        // args[k] = JSON.stringify(args[k]);
-        if (_.isFunction(args[k]))
-          continue;
-        if (_.isArray(args[k]) || _.isPlainObject(args[k]))
-          args[k] = redactLog(args[k], false, depth + 1);
-        args[k] = require('util').inspect(args[k], false, null, true);
+        args[k] = redactLog(args[k]);
+        if (typeof args[k] === "object")
+          args[k] = require('util').inspect(args[k], false, null, true);
       }
     }
   } catch (err) {}
-  var str = args.join(" ");
-  return str;
+  return args.join(" ");
 }
 
 function isSimilarHost(h1, h2) {
@@ -215,6 +275,50 @@ function isDomainValid(domain) {
   return validDomainRegex.test(domain);
 }
 
+// a rule target or a TLS host, i.e. a domain name that may carry a leading "*." wildcard.
+// the same shape dnsmasq entries and iptables --tls-host arguments are built from
+function isDomainTargetValid(domain) {
+  if (!domain || !_.isString(domain))
+    return false;
+  return isDomainValid(domain.startsWith("*.") ? domain.substring(2) : domain);
+}
+
+// a category or target list member. unlike a rule target these carry "*" anywhere, not
+// only as a leading label, e.g. "*webapp*.tiktok.com" and "vod-hulu-*.media.dssott.com"
+function isCategoryDomainValid(domain) {
+  if (!domain || !_.isString(domain) || domain.length > 253)
+    return false;
+  return /^[-_a-zA-Z0-9.*]+$/.test(domain);
+}
+
+// Returns true if the policy holds a control character, or an object that could hide one.
+// JSON.stringify is used here as a tree walk. The replacer sees raw values, so a line break is
+// still a line break, unlike in the stringify output where it has become a backslash and an n.
+function objHasControlChar(policy) {
+  let found = false;
+  JSON.stringify(policy, function (key, value) {
+    if (found) return;
+    // stringify calls toJSON before the replacer, so what it returns would be scanned instead of
+    // the real fields. this[key] is the value before that call
+    const original = this[key];
+    if (original && typeof original.toJSON === 'function') {
+      found = true;
+      return;
+    }
+    if (_.isString(value)) {
+      // notes is user input for policy rules and may hold a line break
+      const regex = key === "notes" && this === policy
+        ? Constants.REGEX_CONTROL_CHARS_MULTILINE : Constants.REGEX_CONTROL_CHARS;
+      if (regex.test(value)) found = true;
+      return;
+    }
+    // returning undefined for a leaf drops it from the result, so stringify does not copy or
+    // escape it. the result is discarded either way
+    return value && typeof value === 'object' ? value : undefined;
+  });
+  return found;
+}
+
 function isValidCommonName(cn) {
   if (!cn || typeof cn !== 'string') return false;
   return /^[a-zA-Z0-9]{1,32}$/.test(cn);
@@ -235,7 +339,8 @@ function generateStrictDateTs(ts) {
 function isHashDomain(domain) {
   if (!domain || !_.isString(domain))
     return false;
-  return domain.endsWith("=") && domain.length == 44
+  // a sha256 digest in standard base64: 32 bytes always encode to 43 characters plus one pad
+  return /^[A-Za-z0-9+/]{43}=$/.test(domain)
 }
 
 class LineSplitter extends stream.Transform {
@@ -404,6 +509,21 @@ function spawnQuiet(command, args) {
   });
 }
 
+// On Node 24 a plain gc() keeps freed old-space pages pooled; only a last-resort GC returns them,
+// as Node 12 does after any full GC. The `flavor` option exists from V8 12.3, and V8 before 7.9
+// runs a minor GC for any argument.
+const lastResortGCSupported = !versionCompare(process.versions.v8, '12.3');
+
+// returns false when the process runs without --expose-gc
+function gc() {
+  if (!global.gc) return false;
+  if (lastResortGCSupported)
+    global.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' });
+  else
+    global.gc();
+  return true;
+}
+
 module.exports = {
   extend,
   getPreferredBName,
@@ -412,10 +532,15 @@ module.exports = {
   difference,
   versionCompare,
   argumentsToString,
+  redactLog,
+  omitSecrets,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,
   isDomainValid,
+  isDomainTargetValid,
+  isCategoryDomainValid,
+  hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,
   LineSplitter,
@@ -428,4 +553,5 @@ module.exports = {
   withTimeout,
   spawnQuiet,
   isValidCommonName,
+  gc,
 };

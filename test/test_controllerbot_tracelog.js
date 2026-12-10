@@ -121,4 +121,49 @@ describe('Test ControllerBot.recordTracelog msp.data', function () {
     expect(traced).to.have.lengthOf(1);
     expect(traced[0].tracelog.action.value).to.deep.equal(value);
   });
+
+  // shapes as the iOS app sends them (saveOvpnProfile for every vpn type), values made up
+  const R = '*** redacted ***';
+  const vpnCases = [
+    {
+      name: 'wireguard conf text',
+      value: { type: 'wireguard', profileId: 'wg1', config: {}, settings: { routeDNS: true },
+        content: '[Interface]\nPrivateKey=AAAA\nAddress=10.0.0.2/32\n[Peer]\nPublicKey=BBBB\nPresharedKey=CCCC\nEndpoint=vpn.example.com:51820\n' },
+      expected: { type: 'wireguard', profileId: 'wg1', config: {}, settings: { routeDNS: true }, content: R },
+    },
+    {
+      name: 'openvpn file and credentials',
+      value: { type: 'openvpn', profileId: 'ov1', config: {}, settings: { strictVPN: true }, user: 'u', pass: 'p1', password: 'p2',
+        content: 'client\nremote vpn.example.com 1194\n<key>\n-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n</key>\n' },
+      expected: { type: 'openvpn', profileId: 'ov1', config: {}, settings: { strictVPN: true }, user: 'u', pass: R, password: R, content: R },
+    },
+    {
+      name: 'amneziawg keys in config',
+      value: { type: 'amneziawg', profileId: 'awg1', settings: { mtu: 1380 },
+        config: { privateKey: 'AAAA', addresses: ['10.0.0.2/32'], peers: [{ publicKey: 'BBBB', presharedKey: 'CCCC', endpoint: 'vpn.example.com:50077' }] } },
+      expected: { type: 'amneziawg', profileId: 'awg1', settings: { mtu: 1380 },
+        config: { privateKey: R, addresses: ['10.0.0.2/32'], peers: [{ publicKey: 'BBBB', presharedKey: R, endpoint: 'vpn.example.com:50077' }] } },
+    },
+    {
+      name: 'ipsec files',
+      value: { type: 'ipsec', profileId: 'ip1', config: {}, files: [{ path: 'certs/client.key', content: '-----BEGIN PRIVATE KEY-----', permission: '600' }] },
+      expected: { type: 'ipsec', profileId: 'ip1', config: {}, files: [{ path: 'certs/client.key', content: R, permission: '600' }] },
+    },
+  ];
+
+  for (const c of vpnCases) {
+    it(`redacts the vpn profile in Trace.log and action:history: ${c.name}`, async () => {
+      const original = JSON.parse(JSON.stringify(c.value));
+      const msg = { id: `tracelog-test-vpn-${c.value.profileId}`, mtype: 'cmd', target: '0.0.0.0', appInfo, data: { item: 'saveOvpnProfile', value: c.value } };
+      const { traced, events } = await record(msg);
+
+      expect(traced).to.have.lengthOf(1);
+      expect(traced[0].tracelog.action.value).to.deep.equal(c.expected);
+      const emitted = events.filter(e => e.type === 'RecordAction');
+      expect(emitted).to.have.lengthOf(1);
+      expect(emitted[0].action.action.value).to.deep.equal(c.expected);
+      // the request the handler applies is left as sent
+      expect(c.value).to.deep.equal(original);
+    });
+  }
 });
