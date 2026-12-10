@@ -96,9 +96,10 @@ render() {
   if system_chrony; then state=/var/lib/chrony; else state=$DIR; fi
   {
     echo "# written by /home/pi/firewalla/scripts/chrony_nts.sh, local changes are overwritten"
-    # authenticated sources are preferred, plain ones take over only while none of them is selectable
+    # authenticated sources are preferred and trusted, plain ones take over only while none of them is
+    # selectable; trust keeps a few forged plain sources from outvoting the NTS sources still reachable
     echo "authselectmode ignore"
-    for h in $(hosts "$list" servers); do echo "server $h iburst nts prefer"; done
+    for h in $(hosts "$list" servers); do echo "server $h iburst nts prefer trust"; done
     for h in $(hosts "$list" plain); do echo "server $h iburst"; done
     echo "sourcedir /run/chrony-dhcp"
     if system_chrony; then
