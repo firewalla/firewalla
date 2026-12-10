@@ -26,8 +26,11 @@ const fc = require('../net2/config.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const pclient = require('../util/redis_manager.js').getPublishClient();
 const Message = require('../net2/Message.js');
+const Constants = require('../net2/Constants.js');
 const sysManager = require('../net2/SysManager.js');
 const FireRouter = require('../net2/FireRouter.js');
+const HostTool = require('../net2/HostTool.js');
+const hostTool = new HostTool();
 const DNSTool = require('../net2/DNSTool.js');
 const dnsTool = new DNSTool();
 const delay = require('../util/util.js').delay;
@@ -293,6 +296,25 @@ class BoxEgressSensor extends Sensor {
     return null;
   }
 
+  // a port 43 connection to a whois server util/Whois.js recorded in the last day, by its name or by the address it falls back to;
+  // which servers that is follows from IANA's referrals, so it covers every top-level domain without a list to keep up
+  async isOwnWhoisLookup(conn, domains) {
+    if (conn.proto !== 'tcp' || conn.dport !== 43) {
+      return false;
+    }
+    const since = Date.now() / 1000 - 86400;
+    const servers = await rclient.zrangebyscoreAsync(Constants.REDIS_KEY_WHOIS_RECENT_SERVERS, since, '+inf');
+    if (servers.includes(conn.dst)) {
+      return true;
+    }
+    for (const domain of domains) {
+      if (servers.includes(domain)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async getNames(ip) {
     const names = await dnsTool.getAllDns(ip);
     return names.map((name) => String(name).toLowerCase());
@@ -310,10 +332,16 @@ class BoxEgressSensor extends Sensor {
     let domains = await this.getNames(conn.dst);
     // the DNS answer comes before the connection, but the two are read apart, so the name may land a moment later
     if (!domains.length && !this.findKnownService(conn, domains)) {
-      await delay(this.getSettings().nameWait * 1000);
+      const nameWait = this.getSettings().nameWait;
+      await delay(nameWait * 1000);
       domains = await this.getNames(conn.dst);
+      // a destination that never gets a name was reached without a lookup the box saw, which is worth knowing apart from the alarm
+      log.warn(`No name for ${conn.proto} ${conn.dst}:${conn.dport} at first, after waiting ${nameWait}s: ${domains.join(', ') || 'still none'}`);
     }
     if (this.findKnownService(conn, domains)) {
+      return;
+    }
+    if (await this.isOwnWhoisLookup(conn, domains)) {
       return;
     }
 
@@ -343,11 +371,25 @@ class BoxEgressSensor extends Sensor {
     await rclient.expireAsync(SEEN_KEY, SEEN_TTL);
   }
 
+  // the LAN interface that stands for the box itself: AcaLogPlugin finds a device by its host record, which a VPN interface's
+  // placeholder MAC does not have, and the interfaces come in no fixed order, so the first one is not good enough
+  async getBoxLan() {
+    for (const intf of sysManager.getMonitoringInterfaces()) {
+      if (!intf.ip_address || !intf.mac_address) {
+        continue;
+      }
+      const entry = await hostTool.getMACEntry(intf.mac_address.toUpperCase());
+      if (entry) {
+        return intf;
+      }
+    }
+    return null;
+  }
+
   // the same shape as a line of aca.log, so AcaLogPlugin decides on it like on any other finding;
   // its device is the box itself, named by its LAN address and MAC because the box keeps no host record for its WAN address
   async publishFinding(conn, domains, key) {
-    // the first LAN the box serves; sysManager.myIp() can be the WAN on a router
-    const lan = sysManager.getMonitoringInterfaces().find((intf) => intf.ip_address && intf.mac_address);
+    const lan = await this.getBoxLan();
     if (!lan) {
       log.warn(`No LAN address to report ${key} under`);
       return;

@@ -21,6 +21,7 @@ const expect = chai.expect;
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const pclient = require('../util/redis_manager.js').getPublishClient();
 const DNSTool = require('../net2/DNSTool.js');
+const HostTool = require('../net2/HostTool.js');
 const sysManager = require('../net2/SysManager.js');
 const BoxEgressSensor = require('../sensor/BoxEgressSensor.js');
 
@@ -48,6 +49,8 @@ describe('BoxEgressSensor', function () {
   const originals = {};
   // the seen records, kept in memory instead of redis so a test never touches the box's own data
   let sensor, domainsByIp, published, seen;
+  // the whois servers util/Whois.js recorded lately
+  let whoisServers;
 
   before(() => {
     originals.getAllDns = DNSTool.prototype.getAllDns;
@@ -56,13 +59,21 @@ describe('BoxEgressSensor', function () {
     originals.hgetAsync = rclient.hgetAsync;
     originals.hsetAsync = rclient.hsetAsync;
     originals.expireAsync = rclient.expireAsync;
+    originals.zrangebyscoreAsync = rclient.zrangebyscoreAsync;
+    rclient.zrangebyscoreAsync = async () => whoisServers;
     rclient.hgetAsync = async (key, field) => seen.has(field) ? seen.get(field) : null;
     rclient.hsetAsync = async (key, field, value) => {
       seen.set(field, value);
       return 1;
     };
     rclient.expireAsync = async () => 1;
-    sysManager.getMonitoringInterfaces = () => [{ name: 'br0', ip_address: '192.168.135.1', mac_address: '20:6d:31:41:8f:72' }];
+    originals.getMACEntry = HostTool.prototype.getMACEntry;
+    // wg0 comes first and has only a placeholder MAC with no host record, as on a real box
+    sysManager.getMonitoringInterfaces = () => [
+      { name: 'wg0', ip_address: '10.82.170.1', mac_address: '02:01:22:22:22:22' },
+      { name: 'br0', ip_address: '192.168.135.1', mac_address: '20:6d:31:41:8f:72' },
+    ];
+    HostTool.prototype.getMACEntry = async (mac) => mac === '20:6D:31:41:8F:72' ? { mac: mac } : null;
     DNSTool.prototype.getAllDns = async (ip) => domainsByIp[ip] || [];
     pclient.publishAsync = async (channel, message) => {
       published.push({ channel: channel, finding: JSON.parse(message) });
@@ -73,9 +84,11 @@ describe('BoxEgressSensor', function () {
     DNSTool.prototype.getAllDns = originals.getAllDns;
     pclient.publishAsync = originals.publishAsync;
     sysManager.getMonitoringInterfaces = originals.getMonitoringInterfaces;
+    HostTool.prototype.getMACEntry = originals.getMACEntry;
     rclient.hgetAsync = originals.hgetAsync;
     rclient.hsetAsync = originals.hsetAsync;
     rclient.expireAsync = originals.expireAsync;
+    rclient.zrangebyscoreAsync = originals.zrangebyscoreAsync;
   });
 
   beforeEach(() => {
@@ -86,6 +99,7 @@ describe('BoxEgressSensor', function () {
     domainsByIp = {};
     published = [];
     seen = new Map();
+    whoisServers = [];
   });
 
   it('reads the original direction of a new connection', () => {
@@ -120,7 +134,7 @@ describe('BoxEgressSensor', function () {
     const finding = published[0].finding;
     expect(published[0].channel).to.equal('aca:finding');
     expect(finding.type).to.equal('box_new_egress');
-    // the box has no host record for its WAN address, so the finding names the box by its LAN address and MAC
+    // the box has no host record for its WAN address, so the finding names the box by a LAN that has one, not the VPN listed first
     expect(finding.src).to.equal('192.168.135.1');
     expect(finding.src_l2_addr).to.equal('20:6d:31:41:8f:72');
     expect(finding.evidence.wanAddress).to.equal(WAN);
@@ -161,22 +175,37 @@ describe('BoxEgressSensor', function () {
     expect(published).to.have.lengthOf(0);
   });
 
-  it('knows whois servers and NTP servers of other clients by their names, and reports them without one', async () => {
-    await sensor.processLine(LINES.whois);
+  it('knows NTP servers of other clients by their names, and reports them without one', async () => {
     await sensor.processLine(LINES.ntpOtherPort);
-    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['tcp/43/192.0.47.59', 'udp/123/185.125.190.122']);
+    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['udp/123/185.125.190.122']);
 
     published = [];
-    domainsByIp['192.0.47.59'] = ['whois.iana.org'];
     domainsByIp['185.125.190.122'] = ['1.ntp.ubuntu.com'];
-    await sensor.processLine(LINES.whois);
     await sensor.processLine(LINES.ntpOtherPort);
+    expect(published).to.have.lengthOf(0);
+  });
+
+  it('knows a whois server only when the box itself chose to ask it', async () => {
+    domainsByIp['192.0.47.59'] = ['whois.iana.org'];
+    await sensor.processLine(LINES.whois);
+    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['tcp/43/whois.iana.org']);
+
+    published = [];
+    whoisServers = ['whois.iana.org', '192.0.32.59'];
+    await sensor.processLine(LINES.whois);
+    expect(published).to.have.lengthOf(0);
+
+    // the client falls back to the address when the name does not resolve, and then there is no name to match
+    delete domainsByIp['192.0.47.59'];
+    whoisServers = ['192.0.47.59'];
+    await sensor.processLine(LINES.whois);
     expect(published).to.have.lengthOf(0);
   });
 
   it('stays quiet about known services and the known kinds', async () => {
     domainsByIp['35.81.240.158'] = ['fwdev.encipher.io'];
     domainsByIp['192.0.47.59'] = ['whois.iana.org'];
+    whoisServers = ['whois.iana.org'];
     for (const name of ['cloud', 'dns', 'vpn', 'whois', 'ping', 'ntp']) {
       await sensor.processLine(LINES[name]);
     }

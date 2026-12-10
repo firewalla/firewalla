@@ -50,6 +50,8 @@ module.exports = {
   REDIS_KEY_EPT_MEMBER_EMAILS: "sys:ept:memberEmails",
   REDIS_KEY_EPT_PAIRED_PENDING: "sys:ept:pairedPending",
   REDIS_KEY_GROUP_NAME: "groupName",
+  // whois servers util/Whois.js chose to ask lately, scored by when, so the box's own lookups are known apart from other port 43 traffic
+  REDIS_KEY_WHOIS_RECENT_SERVERS: "whois:recent_servers",
   REDIS_KEY_DDNS_UPDATE: "ddns:update",
   REDIS_KEY_CPU_USAGE: "cpu_usage_records",
   REDIS_KEY_REDIS_KEY_COUNT: 'sys:redis:count',
