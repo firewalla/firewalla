@@ -15,9 +15,9 @@
 
 'use strict';
 
-// Lists the issues, actions and rules an LLM left on this box, and takes a rule or action back by id
+// Lists the issues, actions, rules and alarm verdicts an LLM left on this box, and takes one back
 
-const USAGE = 'usage: bin/node scripts/ai_rules.js [list [issues | actions | rules] | remove-rule <id> | remove-action <id>]';
+const USAGE = 'usage: bin/node scripts/ai_rules.js [list [issues | actions | rules | verdicts | suppressed] | remove-rule <id> | remove-action <id> | forget-verdict <pattern>]';
 
 // keep the output to what this script prints: no node warnings, no info logs from the modules it loads
 process.removeAllListeners('warning');
@@ -178,7 +178,43 @@ async function listRules() {
   }
 }
 
-// section is issues, actions or rules; without it, all three
+// the LLM's verdict on each alarm pattern, used for every device until it expires
+async function listVerdicts() {
+  const keys = await rclient.keysAsync('ai:verdict:*');
+  const verdicts = [];
+  for (const key of keys) {
+    const verdict = await rclient.hgetallAsync(key);
+    if (!verdict) {
+      continue;
+    }
+    verdict.pattern = key.substring('ai:verdict:'.length);
+    verdict.ttl = await rclient.ttlAsync(key);
+    verdicts.push(verdict);
+  }
+  verdicts.sort((a, b) => Number(a.ts) - Number(b.ts));
+
+  console.log(`=== Alarm verdicts (${verdicts.length}) ===`);
+  for (const verdict of verdicts) {
+    const daysLeft = Math.round(verdict.ttl / 86400 * 10) / 10;
+    console.log(`${formatTime(Number(verdict.ts))}  [${verdict.verdict}]  ${verdict.pattern}  used ${verdict.hits} times, ${daysLeft} days left`);
+    console.log(`    why: ${verdict.reason}`);
+  }
+  console.log('');
+}
+
+// the alarms the user did not see because the LLM judged them noise
+async function listSuppressed() {
+  const entries = await rclient.lrangeAsync('ai:suppressed', 0, -1);
+  console.log(`=== Alarms kept from the user, newest first (${entries.length}) ===`);
+  for (const raw of entries) {
+    const entry = JSON.parse(raw);
+    console.log(`${formatTime(entry.ts)}  ${entry.type}  ${await describeDevice(entry.device)}  ->  ${entry.dest}`);
+    console.log(`    why: ${entry.reason}`);
+  }
+  console.log('');
+}
+
+// section is one of issues, actions, rules, verdicts or suppressed; without it, all of them
 async function list(section) {
   if (!section || section === 'issues') {
     await listIssues();
@@ -188,6 +224,12 @@ async function list(section) {
   }
   if (!section || section === 'rules') {
     await listRules();
+  }
+  if (!section || section === 'verdicts') {
+    await listVerdicts();
+  }
+  if (!section || section === 'suppressed') {
+    await listSuppressed();
   }
 }
 
@@ -214,6 +256,16 @@ async function main() {
       console.log(`Action ${id} removed`);
     } else {
       console.log(`No action ${id}`);
+    }
+    return;
+  }
+  if (command === 'forget-verdict' && id) {
+    // the next alarm of the pattern asks the LLM again
+    const removed = await rclient.unlinkAsync(`ai:verdict:${id}`);
+    if (removed) {
+      console.log(`Verdict on ${id} forgotten`);
+    } else {
+      console.log(`No verdict on ${id}`);
     }
     return;
   }

@@ -21,6 +21,7 @@ const expect = chai.expect;
 const bone = require('../lib/Bone.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
+const aiRuleManager = require('../alarm/AiRuleManager.js');
 const HostManager = require('../net2/HostManager.js');
 const AM2 = require('../alarm/AlarmManager2.js');
 const DeviceReviewPlugin = require('../sensor/DeviceReviewPlugin.js');
@@ -58,7 +59,7 @@ describe('AiAdvisor', function () {
   before(() => {
     originals.fingerReason = bone.fingerReason;
     originals.getSettings = aiAdvisor.getSettings;
-    aiAdvisor.getSettings = () => ({ timeout: 55, cooldownMs: COOLDOWN_MS });
+    aiAdvisor.getSettings = () => ({ timeout: 55, cooldownMs: COOLDOWN_MS, verdictTtl: 600 });
     bone.fingerReason = async (type, meta) => {
       const call = { type: type, meta: meta, start: Date.now() };
       calls.push(call);
@@ -152,6 +153,112 @@ describe('AiAdvisor', function () {
       await aiAdvisor.ask('alarm_judge', meta, MAC, 55);
       expect(meta.alarm['p.device.name']).to.equal("Wei's iPhone");
       expect(meta.alarm['p.device.mac']).to.equal(MAC);
+    });
+  });
+
+  describe('judging an alarm before it is shown', () => {
+    // a destination of its own per test, so verdicts saved by one test are not reused by the next
+    let dest;
+    const suppressedEntries = [];
+
+    function securityAlarm(mac, fields) {
+      return Object.assign({
+        isSecurityAlarm: () => true,
+        type: 'ALARM_BRO_NOTICE',
+        'p.device.mac': mac,
+        'p.noticeType': 'SSL::Invalid_Server_Cert',
+        'p.dest.name': dest,
+      }, fields);
+    }
+
+    before(() => {
+      originals.isReady = aiAdvisor.isReady;
+      originals.recordSuppressed = aiAdvisor.recordSuppressed;
+      aiAdvisor.isReady = () => true;
+      aiAdvisor.recordSuppressed = async (alarm, pattern, reason) => {
+        suppressedEntries.push({ alarm, pattern, reason });
+      };
+    });
+
+    after(async () => {
+      aiAdvisor.isReady = originals.isReady;
+      aiAdvisor.recordSuppressed = originals.recordSuppressed;
+      const keys = await rclient.keysAsync('ai:verdict:*ai-advisor-test*');
+      for (const key of keys) {
+        await rclient.unlinkAsync(key);
+      }
+    });
+
+    beforeEach(() => {
+      dest = `ai-advisor-test-${Date.now()}-${Math.floor(Math.random() * 1000)}.example.com`;
+      suppressedEntries.length = 0;
+    });
+
+    it('shows a real alarm with the verdict and reason on it', async () => {
+      answers = [{ verdict: 'real', reason: 'the certificate is expired on a public site' }];
+      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judged['p.ai.verdict']).to.equal('real');
+      expect(judged['p.ai.reason']).to.equal('the certificate is expired on a public site');
+    });
+
+    it('keeps a noise alarm from the user and records it on the box', async () => {
+      answers = [{ verdict: 'noise', reason: 'a printer on the LAN with its own certificate' }];
+      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judged).to.be.null;
+      expect(suppressedEntries).to.have.lengthOf(1);
+      expect(suppressedEntries[0].reason).to.equal('a printer on the LAN with its own certificate');
+    });
+
+    it('reuses the verdict for the same pattern on another device without asking again', async () => {
+      answers = [{ verdict: 'noise', reason: 'harmless' }];
+      await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      const judged = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
+      expect(judged).to.be.null;
+      expect(calls).to.have.lengthOf(1);
+      const saved = await rclient.hgetallAsync(`ai:verdict:${aiAdvisor.getAlarmPattern(securityAlarm(MAC))}`);
+      expect(saved.hits).to.equal('1');
+    });
+
+    it('asks again for another destination', async () => {
+      answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'real', reason: 'bad' }];
+      await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC, { 'p.dest.name': `other-${dest}` }));
+      expect(judged['p.ai.verdict']).to.equal('real');
+      expect(calls).to.have.lengthOf(2);
+    });
+
+    it('asks once for alarms of one pattern that come together', async () => {
+      answers = [{ verdict: 'real', reason: 'scan' }];
+      const judged = await Promise.all([
+        aiAdvisor.judgeAlarm(securityAlarm(MAC)),
+        aiAdvisor.judgeAlarm(securityAlarm(MAC)),
+        aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09')),
+      ]);
+      expect(calls).to.have.lengthOf(1);
+      for (const alarm of judged) {
+        expect(alarm['p.ai.verdict']).to.equal('real');
+      }
+    });
+
+    it('raises the alarm as it is when the LLM gives no answer', async () => {
+      answers = [busy(false)];
+      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judged['p.ai.verdict']).to.equal('unanswered');
+      const saved = await rclient.existsAsync(`ai:verdict:${aiAdvisor.getAlarmPattern(securityAlarm(MAC))}`);
+      expect(saved).to.equal(0);
+    });
+
+    it('judges each security alarm once, and leaves ACA alarms to the ACA judge', () => {
+      expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC))).to.be.true;
+      expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { 'p.ai.verdict': 'real' }))).to.be.false;
+      expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { type: 'ALARM_ACA' }))).to.be.false;
+      expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { isSecurityAlarm: () => false }))).to.be.false;
+    });
+
+    it('no longer lets an LLM write an alarm exception', async () => {
+      const mute = { layer: 'alarm', reason: 'x', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': MAC } };
+      const records = await aiRuleManager.applyRules([mute], { source: 'device_review', device: MAC });
+      expect(records).to.have.lengthOf(0);
     });
   });
 });

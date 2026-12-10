@@ -22,6 +22,7 @@ const log = require('../net2/logger.js')(__filename);
 const AsyncLock = require('../vendor_lib/async-lock');
 const delay = require('../util/util.js').delay;
 const fc = require('../net2/config.js');
+const rclient = require('../util/redis_manager.js').getRedisClient();
 const bone = require('../lib/Bone.js');
 const aiRuleManager = require('./AiRuleManager.js');
 const aiActionManager = require('./AiActionManager.js');
@@ -49,7 +50,20 @@ const DEFAULTS = {
   timeout: 55,
   // counted from the end of the last question, which covers the cooldown whether fishbone starts it when a question arrives or when it is answered
   cooldownMs: 11000,
+  // seconds a verdict is reused for alarms of the same pattern before the LLM is asked again
+  verdictTtl: 7 * 86400,
 };
+
+// one hash per alarm pattern, for every device: the LLM's last verdict on it and how often it was reused
+const VERDICT_KEY_PREFIX = 'ai:verdict:';
+// the alarms the LLM kept from the user, newest first, so a person can check them
+const SUPPRESSED_KEY = 'ai:suppressed';
+const SUPPRESSED_MAX = 200;
+// set on an alarm once it was judged, so it is not judged again when it comes back to the alarm queue
+const VERDICT_FIELD = 'p.ai.verdict';
+const REASON_FIELD = 'p.ai.reason';
+// pattern -> the question about it still waiting for an answer
+const pendingAlarmPatterns = new Map();
 
 // fishbone answers "busy" to any question within about 10 seconds of the box's last one, whatever its type, so questions wait in one line
 const CLOUD_LOCK = 'cloud_reasoning';
@@ -106,27 +120,64 @@ class AiAdvisor {
     log.info(`LLM on ${finding.type} of ${mac}: ${answer.verdict}, applied ${records.length} of ${(answer.rules || []).length} rules`);
   }
 
-  // Alarm: a security alarm that was just created as aid; ACA alarms are left to the ACA judge, which already asked
-  async adviseOnAlarm(alarm, aid) {
+  // Alarm: true for a security alarm the LLM has not judged yet; ACA alarms are left to the ACA judge, which already asked
+  shouldJudgeAlarm(alarm) {
     if (!alarm.isSecurityAlarm() || alarm.type === 'ALARM_ACA') {
-      return;
+      return false;
+    }
+    if (alarm[VERDICT_FIELD]) {
+      return false;
     }
     // an IDS alarm from a signature the LLM wrote is its own conclusion already
     if (aiRuleManager.isAiSignature(alarm['p.suricata.signatureId'])) {
-      return;
+      return false;
     }
+    if (!alarm['p.device.mac']) {
+      return false;
+    }
+    return this.isReady();
+  }
+
+  // Alarm: decides whether a security alarm reaches the user; the alarm to raise, with the verdict on it, or null when the LLM kept it back as noise
+  async judgeAlarm(alarm) {
     const mac = alarm['p.device.mac'];
-    if (!mac) {
-      return;
-    }
-    if (!this.isReady()) {
-      return;
+    const pattern = this.getAlarmPattern(alarm);
+
+    let verdict = await this.getVerdict(pattern);
+    if (verdict) {
+      log.info(`Reuse the LLM verdict ${verdict.verdict} on ${pattern} for ${mac}, used ${verdict.hits} times`);
+    } else if (pendingAlarmPatterns.has(pattern)) {
+      // the same alarm often comes many times in a row: they all wait for the one question already asked
+      verdict = await pendingAlarmPatterns.get(pattern);
+    } else {
+      const question = this.askAboutAlarm(alarm, pattern); // question is a promise
+      pendingAlarmPatterns.set(pattern, question);
+      try {
+        verdict = await question;
+      } finally {
+        pendingAlarmPatterns.delete(pattern);
+      }
     }
 
-    const settings = this.getSettings();
-    const dest = alarm['p.dest.name'] || alarm['p.dest.ip'] || '';
+    // with no answer the alarm is raised as before: a missed attack costs more than an extra alarm
+    if (!verdict) {
+      alarm[VERDICT_FIELD] = 'unanswered';
+      return alarm;
+    }
+    if (verdict.verdict === 'noise') {
+      await this.recordSuppressed(alarm, pattern, verdict.reason);
+      log.info(`LLM kept back ${alarm.type} of ${mac} to ${alarm['p.dest.name'] || alarm['p.dest.ip']}: ${verdict.reason}`);
+      return null;
+    }
+    alarm[VERDICT_FIELD] = 'real';
+    alarm[REASON_FIELD] = verdict.reason;
+    return alarm;
+  }
 
-    // only the alarm's own fields, which an exception can match on; long values are evidence dumps, not needed
+  // the LLM's verdict on a new alarm pattern, saved for later alarms of the pattern; null without an answer
+  async askAboutAlarm(alarm, pattern) {
+    const mac = alarm['p.device.mac'];
+    // only the alarm's own fields; long values are evidence dumps, not needed
     const fields = {};
     for (const key of Object.keys(alarm)) {
       if (key !== 'type' && !key.startsWith('p.')) {
@@ -139,13 +190,53 @@ class AiAdvisor {
       fields[key] = value;
     }
 
-    log.info(`Ask the LLM about alarm ${aid} ${alarm.type} of ${mac} to ${dest}`);
-    const answer = await this.ask(ALARM_TYPE, { alarm: fields }, mac, settings.timeout);
-    if (!answer) {
-      return;
+    log.info(`Ask the LLM about ${pattern} for ${mac}`);
+    const answer = await this.ask(ALARM_TYPE, { alarm: fields }, mac, this.getSettings().timeout);
+    if (!answer || !['real', 'noise'].includes(answer.verdict)) {
+      return null;
     }
-    const records = await aiRuleManager.applyRules(answer.rules, { source: 'alarm', device: mac });
-    log.info(`LLM on alarm ${aid} of ${mac}: ${answer.verdict}, applied ${records.length} of ${(answer.rules || []).length} rules`);
+    const verdict = { verdict: answer.verdict, reason: String(answer.reason || '') };
+    await this.saveVerdict(pattern, verdict, ALARM_TYPE);
+    return verdict;
+  }
+
+  // what makes two alarms the same question, whichever device raised them: kind, signature or notice, and destination
+  getAlarmPattern(alarm) {
+    const detail = alarm['p.noticeType'] || alarm['p.suricata.signatureId'] || '';
+    const dest = String(alarm['p.dest.name'] || alarm['p.dest.ip'] || '').toLowerCase();
+    return `${alarm.type}|${detail}|${dest}`;
+  }
+
+  // the saved verdict on a pattern, counted as used once more, or null when there is none or it expired
+  async getVerdict(pattern) {
+    const key = `${VERDICT_KEY_PREFIX}${pattern}`;
+    const saved = await rclient.hgetallAsync(key);
+    if (!saved || !saved.verdict) {
+      return null;
+    }
+    const hits = await rclient.hincrbyAsync(key, 'hits', 1);
+    return { verdict: saved.verdict, reason: saved.reason, hits: hits };
+  }
+
+  async saveVerdict(pattern, verdict, by) {
+    const key = `${VERDICT_KEY_PREFIX}${pattern}`;
+    await rclient.hmsetAsync(key, 'verdict', verdict.verdict, 'reason', verdict.reason, 'by', by, 'ts', String(Date.now() / 1000), 'hits', '0');
+    await rclient.expireAsync(key, this.getSettings().verdictTtl);
+  }
+
+  // what the user did not see because of the LLM, kept on the box for a person to check
+  async recordSuppressed(alarm, pattern, reason) {
+    const entry = {
+      ts: Date.now() / 1000,
+      type: alarm.type,
+      device: alarm['p.device.mac'],
+      dest: alarm['p.dest.name'] || alarm['p.dest.ip'],
+      pattern: pattern,
+      reason: reason,
+    };
+    await rclient.lpushAsync(SUPPRESSED_KEY, JSON.stringify(entry));
+    await rclient.ltrimAsync(SUPPRESSED_KEY, 0, SUPPRESSED_MAX - 1);
+    await rclient.expireAsync(SUPPRESSED_KEY, this.getSettings().verdictTtl);
   }
 
   // Device review: a summary of what one device did lately; returns the answer, whose issues the caller raises

@@ -650,10 +650,6 @@ module.exports = class {
             let aid = await this.checkAndSaveAsync(alarm, event.profile);
             if (aid > 0) {
               log.info(`Alarm ${aid} is created successfully`);
-              // no exception covered it: let the LLM decide in the background whether it should be raised for this device
-              aiAdvisor.adviseOnAlarm(alarm, aid).catch((err) => {
-                log.warn(`Failed to ask the LLM about alarm ${aid}`, err.message);
-              });
             }
           } catch (err) {
             if (err.code === 'ERR_DUP_ALARM' ||
@@ -1219,7 +1215,9 @@ module.exports = class {
       throw trustErr;
     }
 
-    const arbitrationResult = alarm.needCloudArbitration() ? await bone.arbitration(alarm) : alarm;
+    // an alarm back from the LLM went through the cloud before it was judged
+    const backFromLlm = Boolean(alarm['p.ai.verdict']);
+    const arbitrationResult = alarm.needCloudArbitration() && !backFromLlm ? await bone.arbitration(alarm) : alarm;
 
     if (!arbitrationResult) {
       throw new Error("invalid alarm, failed to pass cloud verification");
@@ -1238,6 +1236,21 @@ module.exports = class {
       if (alarm["p.cloud.decision"] && alarm["p.cloud.decision"] === 'block') {
         log.info(`Decision from cloud is auto-block`, alarm.type, alarm["p.device.ip"], alarm["p.dest.ip"]);
       }
+    }
+
+    // a security alarm waits for the LLM before anyone sees it; the alarm comes back through the queue with the verdict on it,
+    // and every check above runs again then, so a mute the user made meanwhile still wins
+    if (aiAdvisor.shouldJudgeAlarm(alarm)) {
+      aiAdvisor.judgeAlarm(alarm).then((judged) => {
+        if (judged) {
+          return this.enqueueAlarm(judged, true, profile);
+        }
+      }).catch((err) => {
+        log.warn(`Failed to judge ${alarm.type} of ${alarm['p.device.mac']}, raising it as it is`, err.message);
+        alarm['p.ai.verdict'] = 'unanswered';
+        return this.enqueueAlarm(alarm, true, profile);
+      });
+      return 0;
     }
 
     // HACK, update rdns if missing, sometimes intel contains ip => domain, but rdns entry is missing

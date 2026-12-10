@@ -30,8 +30,8 @@ const suricataControl = require('../net2/SuricataControl.js');
 // every rule an LLM wrote, whatever layer it went to: id -> what it was, why, and how to take it back
 const RULES_KEY = 'ai:rules';
 const RULE_ID_KEY = 'ai:rule:id';
-// from the packets up
-const LAYERS = ['ids', 'aca_detect', 'aca_judge', 'alarm'];
+// from the packets up; no alarm layer: an exception is the user's own mute, the LLM's verdicts on alarms live in AiAdvisor and expire
+const LAYERS = ['ids', 'aca_detect', 'aca_judge'];
 
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
 const IDS_SID_BASE = 9100000;
@@ -94,10 +94,8 @@ class AiRuleManager {
       applied = await this.applyIdsRule(rule);
     } else if (rule.layer === 'aca_detect') {
       applied = await this.applyAcaDetectRule(rule);
-    } else if (rule.layer === 'aca_judge') {
-      applied = await this.applyAcaJudgeRule(rule, id, context);
     } else {
-      applied = await this.applyAlarmRule(rule, id);
+      applied = await this.applyAcaJudgeRule(rule, id, context);
     }
 
     const record = {
@@ -182,6 +180,7 @@ class AiRuleManager {
     } else if (record.layer === 'aca_judge') {
       await rclient.hdelAsync(ACA_LEARNED_RULES_KEY, applied.name);
     } else if (record.layer === 'alarm') {
+      // only rules written before the LLM lost the alarm layer, so they can still be taken back
       if (!applied.existed) {
         await exceptionManager.deleteException(applied.eid);
       }
@@ -332,34 +331,6 @@ class AiRuleManager {
     const learnedRule = { name: name, match: match, action: rule.action, reason: rule.reason };
     await rclient.hsetAsync(ACA_LEARNED_RULES_KEY, name, JSON.stringify(learnedRule));
     return { name: name };
-  }
-
-  // Alarm: an exception, the same thing a user's mute creates, so the alarm is not raised again
-  async applyAlarmRule(rule, id) {
-    const match = rule.match || {};
-    if (!match.type) {
-      throw new Error('match must have type');
-    }
-    if (!match['p.device.mac']) {
-      throw new Error('match must have p.device.mac');
-    }
-    for (const key of Object.keys(match)) {
-      if (key !== 'type' && !key.startsWith('p.')) {
-        throw new Error(`key ${key} is not an alarm field`);
-      }
-    }
-
-    const json = Object.assign({}, match, {
-      timestamp: Date.now() / 1000,
-      'ai.rule.id': String(id),
-      'ai.reason': rule.reason,
-    });
-    const exception = exceptionManager.jsonToException(json);
-    if (!exception) {
-      throw new Error('not a valid exception');
-    }
-    const result = await exceptionManager.checkAndSave(exception);
-    return { eid: result.exception.eid, existed: result.alreadyExists === true };
   }
 }
 
