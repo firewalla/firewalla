@@ -13,6 +13,7 @@
 #            The drop-in survives a rollback, so it only selects our conf while this script exists.
 #   revert   operator path: go back to ntpd (system chrony: the Ubuntu default conf) and write hold.
 #            Binaries, conf, drift and NTS cookies are kept, so clearing hold and `ensure` re-migrates.
+#            A hold of either kind expires after 72 hours, see hold_expired.
 #   dropin   before_main_run hook on system chrony platforms: install the ExecStart drop-in, then ensure.
 
 [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
@@ -29,6 +30,7 @@ HOLD=$DIR/hold
 ATTEMPTS=$DIR/attempts
 PENDING=$DIR/pending
 MAX_ATTEMPTS=3
+HOLD_TTL=$((72 * 3600))
 
 UNIT_SRC=/home/pi/firewalla/extension/chrony/chrony.service
 UNIT=/etc/systemd/system/chrony.service
@@ -247,7 +249,20 @@ ensure_system() {
   return 1
 }
 
+# a hold stops migration for 72 hours, from failed attempts and from revert alike; system chrony boxes get
+# no asset that would clear it. A hold dated in the future means the clock was wrong when it was written.
+hold_expired() {
+  local mtime now
+  mtime=$(stat -c %Y "$HOLD" 2>/dev/null) || return 1
+  now=$(date +%s)
+  (( mtime > now || now - mtime > HOLD_TTL ))
+}
+
 ensure() {
+  if [[ -e $HOLD ]] && hold_expired; then
+    log "$HOLD is older than 72 hours or dated in the future, clearing it"
+    rm -f "$HOLD" "$ATTEMPTS"
+  fi
   if [[ -e $HOLD ]]; then
     log "$HOLD present, not migrating"
     rm -f "$PENDING"
