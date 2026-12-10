@@ -1,5 +1,5 @@
 {
-  "version": 1.984,
+  "version": 1.985,
   "firewallaBoneServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneFallbackServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneServerDevURL": "https://firewalla.encipher.io/bone/api/v0",
@@ -49,6 +49,7 @@
     "notification.resend.duration": 86400,
     "notification.resend.maxcount": 50,
     "alarm.sshPwdGuess.cooldown": 3600,
+    "alarm.invalidServerCert.cooldown": 86400,
     "monitor.tick": 900,
     "monitor.window": 14400,
     "monitor.neighbor.max": 20,
@@ -99,6 +100,13 @@
   },
   "apiSensors": {
     "DigitalFenceSensor": {},
+    "OtaSensor": {
+      "baseUrl": "http://localhost:8844",
+      "checkWindowStartHour": 1,
+      "checkWindowEndHour": 3,
+      "rebootWindowStartHour": 3,
+      "rebootWindowEndHour": 5
+    },
     "WOLSensor": {},
     "APIRelaySensor": {},
     "VPNRelaySensor": {},
@@ -530,6 +538,7 @@
       "featureName": "ntp_redirect",
       "policyName": "ntp_redirect"
     },
+    "CaptivePortalPlugin": {},
     "AdblockPlugin": {},
     "DeviceNameUpdateSensor": {},
     "DeviceIdentificationSensor": {
@@ -596,6 +605,7 @@
     "OldDataCleanSensor": {
       "alarm": {
         "expires": 2592000,
+        "eventExpires": 1209600,
         "count": 1000
       },
       "monitor": {
@@ -716,8 +726,12 @@
         "expires": 3600
       },
       "action_history":{
-        "expires": 2592000,
-        "count": 10000
+        "expires": 604800,
+        "count": 1000,
+        "limits": {
+          "maxMem": 5242880,
+          "keepCount": 100
+        }
       },
       "cpu_usage": {
         "expires": 86400,
@@ -754,6 +768,10 @@
         "expires": 86400,
         "count": 1000
       },
+      "radius_event": {
+        "expires": 604800,
+        "count": 1000
+      },
       "flow_domain:": {
         "count": 200
       }
@@ -769,7 +787,9 @@
         "clairvoyant",
         "bipartite_graph",
         "per_wan_data_usage",
-        "flow_inline_intel"
+        "flow_inline_intel",
+        "subdomains_zset",
+        "flow_inline_intel_cc"
       ]
     },
     "FlowCompressionSensor": {
@@ -801,6 +821,7 @@
       "fireResetBluetooth": true,
       "bonelogInterval": 900
     },
+    "KernelCrashReportSensor": {},
     "NseScanPlugin": {},
     "ACLAuditLogPlugin": {
       "buffer": 2,
@@ -815,6 +836,112 @@
       "localCacheTtl": 300
     },
     "ACLAlarmLogPlugin": {},
+    "AcaLogPlugin": {
+      "logFile": "/blog/current/aca.log",
+      "defaultCooldown": 3600,
+      "deviceFromDst": ["brute_force"],
+      "rules": [
+        {
+          "name": "dns_bypass_firewalla",
+          "match": { "finding.type": "dns_bypass", "device.isFirewalla": true },
+          "feature": "aca_dns_bypass",
+          "action": "drop"
+        },
+        {
+          "name": "dns_bypass_encrypted",
+          "match": { "finding.type": "dns_bypass", "finding.evidence.method": ["doh", "dot"] },
+          "action": "alarm",
+          "feature": "aca_dns_bypass",
+          "cooldown": 2592000,
+          "dedupBy": ["device.id"]
+        },
+        {
+          "name": "c2_tunnel_or_mining",
+          "match": { "finding.type": "c2_destination", "finding.evidence.category": ["tunnel", "mining"] },
+          "action": "alarm",
+          "feature": "aca_c2_destination",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.category", "finding.evidence.matched"]
+        },
+        {
+          "name": "c2_messaging_from_iot",
+          "match": {
+            "finding.type": "c2_destination",
+            "finding.evidence.category": "messaging_api",
+            "device.type": ["camera", "tv", "printer", "smart speaker", "appliance", "iot_default"]
+          },
+          "action": "alarm",
+          "feature": "aca_c2_destination",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.category", "finding.evidence.matched"]
+        },
+        {
+          "name": "c2_messaging_other",
+          "match": { "finding.type": "c2_destination", "finding.evidence.category": "messaging_api" },
+          "action": "event",
+          "feature": "aca_c2_destination",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.category", "finding.evidence.matched"]
+        },
+        {
+          "name": "risky_port_unexpected_device",
+          "match": {
+            "finding.type": "risky_port",
+            "device.type": ["phone", "tablet", "tv", "camera", "printer", "smart speaker", "appliance", "iot_default"]
+          },
+          "action": "alarm",
+          "feature": "aca_risky_port",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.dst_p"]
+        },
+        {
+          "name": "risky_port_other",
+          "match": { "finding.type": "risky_port" },
+          "action": "event",
+          "feature": "aca_risky_port",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.dst_p"]
+        },
+        {
+          "name": "fan_out_subnet_sweep",
+          "match": { "finding.type": "fan_out", "finding.sampleInOneSubnet": true },
+          "action": "alarm",
+          "feature": "aca_fan_out",
+          "cooldown": 3600,
+          "dedupBy": ["device.id", "finding.evidence.trigger"]
+        },
+        {
+          "name": "lan_new_contact",
+          "match": { "finding.type": "lan_new_contact" },
+          "action": "event",
+          "feature": "aca_lan_new_contact",
+          "cooldown": 2592000,
+          "dedupBy": ["device.id", "finding.dst", "finding.dst_p"]
+        },
+        {
+          "name": "beacon_bare_ip",
+          "match": { "finding.type": "beacon", "finding.hasDomain": false },
+          "action": "event",
+          "feature": "aca_beacon",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.dst", "finding.dst_p", "finding.proto"]
+        },
+        {
+          "name": "new_country",
+          "match": { "finding.type": "new_country" },
+          "action": "alarm",
+          "feature": "aca_new_country",
+          "skipPolicyMatch": true,
+          "cooldown": 2592000,
+          "dedupBy": ["device.id", "finding.evidence.country"]
+        },
+        {
+          "name": "drop_others",
+          "match": {},
+          "action": "drop"
+        }
+      ]
+    },
     "WireGuardPlugin": {},
     "NewDeviceTagSensor": {},
     "DockerSensor": {},
@@ -1030,6 +1157,124 @@
             ]
           },
           "eventKeys": [ "state_key" ]
+        },
+        {
+          "period": 86400,
+          "key": "event::ap_ethernet_state",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "state"
+              },
+              {
+                "field": "state_type",
+                "value": "ap_ethernet_state"
+              }
+            ]
+          },
+          "labelKeys": [ "ap_mac", "intf" ]
+        },
+        {
+          "period": 86400,
+          "key": "event::ap_ethernet_speed_change",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "state"
+              },
+              {
+                "field": "state_type",
+                "value": "ap_ethernet_speed_change"
+              }
+            ]
+          },
+          "labelKeys": [ "ap_mac", "intf" ]
+        },
+        {
+          "period": 86400,
+          "key": "event::switch_port_state",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "state"
+              },
+              {
+                "field": "state_type",
+                "value": "switch_port_state"
+              }
+            ]
+          },
+          "labelKeys": [ "switch_mac", "port" ]
+        },
+        {
+          "period": 86400,
+          "key": "event::switch_port_speed_change",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "state"
+              },
+              {
+                "field": "state_type",
+                "value": "switch_port_speed_change"
+              }
+            ]
+          },
+          "labelKeys": [ "switch_mac", "port" ]
+        },
+        {
+          "period": 86400,
+          "key": "event::ping_RTT",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "action"
+              },
+              {
+                "field": "action_type",
+                "value": "ping_RTT"
+              }
+            ]
+          },
+          "labelKeys": [ "wan_intf_uuid", "target" ],
+          "aggrKeys": [
+            {
+              "key": "maxRtt",
+              "aggrLabelKey": "rtt",
+              "aggrFunc": "max",
+              "labelFields": [ "rtt" ]
+            }
+          ]
+        },
+        {
+          "period": 86400,
+          "key": "event::ping_lossrate",
+          "filter": {
+            "and": [
+              {
+                "field": "event_type",
+                "value": "action"
+              },
+              {
+                "field": "action_type",
+                "value": "ping_lossrate"
+              }
+            ]
+          },
+          "labelKeys": [ "wan_intf_uuid", "target" ],
+          "aggrKeys": [
+            {
+              "key": "maxLossrate",
+              "aggrLabelKey": "lossrate",
+              "aggrFunc": "max",
+              "labelFields": [ "lossrate" ]
+            }
+          ]
         }
       ]
     },
@@ -1087,6 +1332,9 @@
         }
       ]
     },
+    "BlockAlarmSensor": {
+      "blockAlarmSettings": []
+    },
     "PurposeDeviceAutoSecurePlugin":{},
     "DapSensor": {},
     "SuricataRuleSetSensor": {},
@@ -1110,7 +1358,6 @@
     "notice": {
       "monitor": {},
       "ignore": {
-        "SSL::Invalid_Server_Cert": "ignore",
         "PacketFilter::Dropped_Packets": "ignore",
         "Scan::Address_Scan": "ignore",
         "Traceroute::Detected": "ignore",
@@ -1222,6 +1469,11 @@
     "cyber_security": true,
     "cyber_security.autoBlock": true,
     "cyber_security.autoUnblock": true,
+    "cyber_security.invalidServerCert": true,
+    "cyber_security.invalidServerCert.cert_invalid_issuer": true,
+    "cyber_security.invalidServerCert.cert_expired": true,
+    "cyber_security.invalidServerCert.cert_not_yet_valid": true,
+    "cyber_security.invalidServerCert.cert_invalid": true,
     "vulnerability": false,
     "naughty_monkey": false,
     "redirect_httpd": false,
@@ -1251,6 +1503,14 @@
     "acl_audit": true,
     "quic_log_reader": true,
     "acl_alarm": true,
+    "aca": false,
+    "aca_dns_bypass": true,
+    "aca_c2_destination": true,
+    "aca_risky_port": true,
+    "aca_fan_out": true,
+    "aca_lan_new_contact": true,
+    "aca_beacon": false,
+    "aca_new_country": true,
     "new_device_tag": false,
     "dual_wan": true,
     "clash": false,
@@ -1334,6 +1594,9 @@
       "default": {"state": "ready"}
     }
   },
+  "invalidCertIssuerBlacklist": [
+    "CN=emSign ECC Root CA - G3,O=eMudhra Technologies Limited,OU=emSign PKI,C=IN"
+  ],
   "cloudcache": {
     "expirationDays": 90
   },
