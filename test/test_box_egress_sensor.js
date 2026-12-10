@@ -1,0 +1,186 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict'
+
+const chai = require('chai');
+const expect = chai.expect;
+
+const rclient = require('../util/redis_manager.js').getRedisClient();
+const pclient = require('../util/redis_manager.js').getPublishClient();
+const DNSTool = require('../net2/DNSTool.js');
+const sysManager = require('../net2/SysManager.js');
+const BoxEgressSensor = require('../sensor/BoxEgressSensor.js');
+
+const DEFAULT_CONFIG = require('../net2/config.json').sensors.BoxEgressSensor;
+
+const WAN = '192.168.201.140';
+
+// lines as conntrack -E -e NEW -o extended prints them
+const LINES = {
+  tcp: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=120.48.56.97 sport=40312 dport=59484 [UNREPLIED] src=120.48.56.97 dst=${WAN} sport=59484 dport=40312`,
+  dns: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.203.1 sport=36932 dport=53 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=53 dport=36932`,
+  ping: `    [NEW] ipv4     2 icmp     1 30 src=${WAN} dst=1.1.1.1 type=8 code=0 id=38340 [UNREPLIED] src=1.1.1.1 dst=${WAN} type=0 code=0 id=38340`,
+  vpn: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=117.64.81.64 sport=51820 dport=61240 [UNREPLIED] src=117.64.81.64 dst=${WAN} sport=61240 dport=51820`,
+  ntp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=5.161.94.12 sport=123 dport=123 [UNREPLIED] src=5.161.94.12 dst=${WAN} sport=123 dport=123`,
+  quad9: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=9.9.9.9 sport=50003 dport=443 [UNREPLIED] src=9.9.9.9 dst=${WAN} sport=443 dport=50003`,
+  ntpOtherPort: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=185.125.190.122 sport=48211 dport=123 [UNREPLIED] src=185.125.190.122 dst=${WAN} sport=123 dport=48211`,
+  whois: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.0.47.59 sport=50000 dport=43 [UNREPLIED] src=192.0.47.59 dst=${WAN} sport=43 dport=50000`,
+  cloud: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=35.81.240.158 sport=50001 dport=443 [UNREPLIED] src=35.81.240.158 dst=${WAN} sport=443 dport=50001`,
+  ipv6: `    [NEW] ipv6     10 tcp      6 120 SYN_SENT src=2409:871e:d00:40::1 dst=2620:2D:4000:1::1123 sport=50002 dport=443 [UNREPLIED] src=2620:2d:4000:1::1123 dst=2409:871e:d00:40::1 sport=443 dport=50002`,
+};
+
+describe('BoxEgressSensor', function () {
+  this.timeout(10000);
+
+  const originals = {};
+  // the seen records, kept in memory instead of redis so a test never touches the box's own data
+  let sensor, domainsByIp, published, seen;
+
+  before(() => {
+    originals.getAllDns = DNSTool.prototype.getAllDns;
+    originals.publishAsync = pclient.publishAsync;
+    originals.getMonitoringInterfaces = sysManager.getMonitoringInterfaces;
+    originals.hgetAsync = rclient.hgetAsync;
+    originals.hsetAsync = rclient.hsetAsync;
+    originals.expireAsync = rclient.expireAsync;
+    rclient.hgetAsync = async (key, field) => seen.has(field) ? seen.get(field) : null;
+    rclient.hsetAsync = async (key, field, value) => {
+      seen.set(field, value);
+      return 1;
+    };
+    rclient.expireAsync = async () => 1;
+    sysManager.getMonitoringInterfaces = () => [{ name: 'br0', ip_address: '192.168.135.1', mac_address: '20:6d:31:41:8f:72' }];
+    DNSTool.prototype.getAllDns = async (ip) => domainsByIp[ip] || [];
+    pclient.publishAsync = async (channel, message) => {
+      published.push({ channel: channel, finding: JSON.parse(message) });
+    };
+  });
+
+  after(() => {
+    DNSTool.prototype.getAllDns = originals.getAllDns;
+    pclient.publishAsync = originals.publishAsync;
+    sysManager.getMonitoringInterfaces = originals.getMonitoringInterfaces;
+    rclient.hgetAsync = originals.hgetAsync;
+    rclient.hsetAsync = originals.hsetAsync;
+    rclient.expireAsync = originals.expireAsync;
+  });
+
+  beforeEach(() => {
+    // no wait for a missing name, except in the test about it
+    sensor = new BoxEgressSensor(Object.assign({}, DEFAULT_CONFIG, { nameWait: 0 }));
+    sensor.upstreamDnses = ['192.168.203.1'];
+    sensor.vpnPorts = [51820];
+    domainsByIp = {};
+    published = [];
+    seen = new Map();
+  });
+
+  it('reads the original direction of a new connection', () => {
+    const conn = sensor.parseLine(LINES.tcp);
+    expect(conn).to.deep.equal({ proto: 'tcp', src: WAN, dst: '120.48.56.97', sport: 40312, dport: 59484 });
+    expect(sensor.parseLine(LINES.ipv6).dst).to.equal('2620:2d:4000:1::1123');
+    expect(sensor.parseLine('conntrack v1.4.6 (conntrack-tools): 4 flow events have been shown.')).to.be.null;
+  });
+
+  it('knows forwarded dns, vpn peers, ntpd and pings by how they look', () => {
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.dns))).to.equal('forwarded dns');
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.vpn))).to.equal('vpn peer');
+    // any server could listen on 43 or 123, so the port alone says nothing
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.whois))).to.be.null;
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.ntpOtherPort))).to.be.null;
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.ping))).to.equal('ping');
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.ntp))).to.equal('ntp');
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.tcp))).to.be.null;
+  });
+
+  it('knows a service by any of the names the box looked up for the address, on its own ports', () => {
+    const conn = sensor.parseLine(LINES.cloud);
+    expect(sensor.findKnownService(conn, ['ec2.example.com', 'fwdev.encipher.io']).name).to.equal('firewalla cloud');
+    expect(sensor.findKnownService(conn, ['encipher.io.evil.com'])).to.be.null;
+    expect(sensor.findKnownService(Object.assign({}, conn, { dport: 8443 }), ['fwdev.encipher.io'])).to.be.null;
+  });
+
+  it('reports every connection outside the known services as a finding about the box, and counts it', async () => {
+    await sensor.processLine(LINES.tcp);
+    await sensor.processLine(LINES.tcp);
+    expect(published).to.have.lengthOf(2);
+    const finding = published[0].finding;
+    expect(published[0].channel).to.equal('aca:finding');
+    expect(finding.type).to.equal('box_new_egress');
+    // the box has no host record for its WAN address, so the finding names the box by its LAN address and MAC
+    expect(finding.src).to.equal('192.168.135.1');
+    expect(finding.src_l2_addr).to.equal('20:6d:31:41:8f:72');
+    expect(finding.evidence.wanAddress).to.equal(WAN);
+    expect(finding.dst_p).to.equal(59484);
+    expect(finding.evidence.key).to.equal('tcp/59484/120.48.56.97');
+    expect(JSON.parse(seen.get('tcp/59484/120.48.56.97')).count).to.equal(2);
+  });
+
+  it('names a destination by the domain the box looked up', async () => {
+    domainsByIp['35.81.240.158'] = ['unknown-service.example.net'];
+    await sensor.processLine(LINES.cloud);
+    expect(published[0].finding.evidence.key).to.equal('tcp/443/unknown-service.example.net');
+    expect(published[0].finding.domain).to.equal('unknown-service.example.net');
+  });
+
+  it('reads the asked name and every answered address of a DNS answer', () => {
+    const answer = '    192.168.203.1.53 > 192.168.201.140.33729: [udp sum ok] 21955 q: A? www.github.com. 2/0/0 www.github.com. CNAME github.com., github.com. A 20.172.24.160 (72)';
+    expect(sensor.parseDnsLine(answer)).to.deep.equal([{ ip: '20.172.24.160', names: ['www.github.com', 'github.com'] }]);
+    const twoAddresses = '    192.168.203.1.53 > 192.168.201.140.40191: [udp sum ok] 6581 q: A? api.ipify.org. 2/0/0 api.ipify.org. A 104.26.12.205, api.ipify.org. A 104.26.13.205 (79)';
+    expect(sensor.parseDnsLine(twoAddresses).map((a) => a.ip)).to.deep.equal(['104.26.12.205', '104.26.13.205']);
+    const ipv6 = '    192.168.203.1.53 > 192.168.201.140.36634: [udp sum ok] 29085 q: AAAA? example.org. 1/0/0 example.org. AAAA 2606:4700:10::AC42:9DED (85)';
+    expect(sensor.parseDnsLine(ipv6)).to.deep.equal([{ ip: '2606:4700:10::ac42:9ded', names: ['example.org'] }]);
+    expect(sensor.parseDnsLine('    192.168.203.1.53 > 192.168.201.140.40191: [udp sum ok] 7589 q: AAAA? api.ipify.org. 0/0/0 (31)')).to.deep.equal([]);
+    expect(sensor.parseDnsLine('15:52:45.921351 IP (tos 0x0, ttl 64, id 50247, offset 0, flags [DF], proto UDP (17), length 107)')).to.deep.equal([]);
+  });
+
+  it('waits a moment for a name that has not landed yet', async () => {
+    sensor.config.nameWait = 0.2;
+    setTimeout(() => {
+      domainsByIp['35.81.240.158'] = ['fwdev.encipher.io'];
+    }, 50);
+    await sensor.processLine(LINES.cloud);
+    expect(published).to.have.lengthOf(0);
+  });
+
+  it('knows the public resolvers by their address alone', async () => {
+    await sensor.processLine(LINES.quad9);
+    expect(published).to.have.lengthOf(0);
+  });
+
+  it('knows whois servers and NTP servers of other clients by their names, and reports them without one', async () => {
+    await sensor.processLine(LINES.whois);
+    await sensor.processLine(LINES.ntpOtherPort);
+    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['tcp/43/192.0.47.59', 'udp/123/185.125.190.122']);
+
+    published = [];
+    domainsByIp['192.0.47.59'] = ['whois.iana.org'];
+    domainsByIp['185.125.190.122'] = ['1.ntp.ubuntu.com'];
+    await sensor.processLine(LINES.whois);
+    await sensor.processLine(LINES.ntpOtherPort);
+    expect(published).to.have.lengthOf(0);
+  });
+
+  it('stays quiet about known services and the known kinds', async () => {
+    domainsByIp['35.81.240.158'] = ['fwdev.encipher.io'];
+    domainsByIp['192.0.47.59'] = ['whois.iana.org'];
+    for (const name of ['cloud', 'dns', 'vpn', 'whois', 'ping', 'ntp']) {
+      await sensor.processLine(LINES[name]);
+    }
+    expect(published).to.have.lengthOf(0);
+    expect(seen.size).to.equal(0);
+  });
+});

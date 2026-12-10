@@ -1,0 +1,377 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict';
+
+const _ = require('lodash');
+const net = require('net');
+const readline = require('readline');
+const { spawn } = require('child_process');
+
+const log = require('../net2/logger.js')(__filename);
+const Sensor = require('./Sensor.js').Sensor;
+const fc = require('../net2/config.js');
+const rclient = require('../util/redis_manager.js').getRedisClient();
+const pclient = require('../util/redis_manager.js').getPublishClient();
+const Message = require('../net2/Message.js');
+const sysManager = require('../net2/SysManager.js');
+const FireRouter = require('../net2/FireRouter.js');
+const DNSTool = require('../net2/DNSTool.js');
+const dnsTool = new DNSTool();
+const delay = require('../util/util.js').delay;
+const platform = require('../platform/PlatformLoader.js').getPlatform();
+
+// both have to be on: aca turns findings into alarms, aca_box_egress turns this sensor on
+const ACA_FEATURE = 'aca';
+const FEATURE_NAME = 'aca_box_egress';
+const FINDING_TYPE = 'box_new_egress';
+
+// every destination outside the known services, with how often and when it was seen, to grow the known list from
+const SEEN_KEY = 'box_egress:seen';
+const SEEN_TTL = 30 * 86400;
+
+const DEFAULTS = {
+  // seconds between checks of the WAN addresses, the VPN ports and the upstream DNS
+  refreshInterval: 300,
+  // seconds to wait for the name of a destination that has none yet, as its DNS answer may still be on its way
+  nameWait: 10,
+  // services the box itself uses on every box: a destination matches by one of its domain names or its address, and the port
+  knownServices: [],
+};
+
+// Watches the connections the box itself starts towards the internet and reports any destination outside the services every box is known to use.
+// conntrack keeps a connection's original source from before NAT, so a filter on the WAN address keeps only what the box itself started:
+// a LAN device's connection still has the device's own address there even after NAT gives it the WAN address on the wire.
+class BoxEgressSensor extends Sensor {
+  constructor(config) {
+    super(config);
+    // watch key -> its running process: a conntrack per WAN address, a DNS capture per WAN interface
+    this.watchers = new Map();
+    this.upstreamDnses = [];
+    this.vpnPorts = [];
+  }
+
+  getSettings() {
+    return Object.assign({}, DEFAULTS, this.config);
+  }
+
+  async run() {
+    const settings = this.getSettings();
+    await this.refresh();
+    setInterval(() => {
+      this.refresh().catch((err) => {
+        log.error('Failed to refresh the box egress watchers', err.message);
+      });
+    }, settings.refreshInterval * 1000);
+  }
+
+  // keeps one conntrack process per WAN address and one DNS capture per WAN interface, or none when the feature is off
+  async refresh() {
+    // watch key -> what to run and where its lines go
+    const wanted = new Map();
+    if (fc.isFeatureOn(ACA_FEATURE) && fc.isFeatureOn(FEATURE_NAME)) {
+      this.upstreamDnses = this.getUpstreamDnses();
+      this.vpnPorts = await this.getVpnPorts();
+      for (const wan of this.getWans()) {
+        for (const address of wan.addresses) {
+          // conntrack -E refuses -f; the family follows from the address
+          wanted.set(`conntrack ${address}`, {
+            args: ['conntrack', '-E', '-e', 'NEW', '-o', 'extended', '-b', '8388608', '-s', address],
+            onLine: (line) => this.processLine(line),
+          });
+        }
+        // the answers to the box's own lookups, and to the ones dnsmasq forwards for the LAN, all come back to the WAN address;
+        // the box asks its upstream resolvers directly, not dnsmasq, so nothing else records what its own programs looked up
+        const hosts = wan.addresses.map((address) => `dst host ${address}`).join(' or ');
+        const filter = `udp and src port 53 and (${hosts})`;
+        wanted.set(`dns ${wan.name} ${filter}`, {
+          args: ['tcpdump', '-l', '-n', '-vv', '-i', wan.name, filter],
+          onLine: (line) => this.processDnsLine(line),
+        });
+      }
+    }
+
+    for (const key of Array.from(this.watchers.keys())) {
+      if (!wanted.has(key)) {
+        this.stopWatcher(key);
+      }
+    }
+    for (const [key, watch] of wanted) {
+      if (!this.watchers.has(key)) {
+        this.startWatcher(key, watch.args, watch.onLine);
+      }
+    }
+  }
+
+  // each WAN interface that is up, with its global addresses; a link-local IPv6 address never carries internet traffic
+  getWans() {
+    const wans = [];
+    for (const intf of sysManager.getWanInterfaces()) {
+      if (intf.ready === false) {
+        continue;
+      }
+      const addresses = [];
+      for (const address of (intf.ip4_addresses || []).concat(intf.ip6_addresses || [])) {
+        const plain = String(address).split('/')[0].toLowerCase();
+        if (!net.isIP(plain) || plain.startsWith('fe80:')) {
+          continue;
+        }
+        addresses.push(plain);
+      }
+      if (addresses.length) {
+        wans.push({ name: intf.name, addresses: _.uniq(addresses) });
+      }
+    }
+    return wans;
+  }
+
+  // the resolvers dnsmasq forwards the LAN devices' lookups to: those lookups leave from the WAN address but are the devices' own
+  getUpstreamDnses() {
+    const dnses = (sysManager.myDnses() || []).concat(sysManager.myDefaultDns6() || []);
+    return _.uniq(dnses.map((dns) => String(dns).toLowerCase()));
+  }
+
+  // a WireGuard or AmneziaWG interface sends from its listen port to its peers, wherever a roaming client happens to be
+  async getVpnPorts() {
+    const ports = [];
+    if (!platform.isFireRouterManaged()) {
+      return ports;
+    }
+    const networkConfig = await FireRouter.getConfig();
+    for (const type of ['wireguard', 'amneziawg']) {
+      const interfaces = _.get(networkConfig, ['interface', type], {});
+      for (const intf of Object.values(interfaces)) {
+        if (intf.enabled && intf.listenPort) {
+          ports.push(Number(intf.listenPort));
+        }
+      }
+    }
+    return _.uniq(ports);
+  }
+
+  startWatcher(key, args, onLine) {
+    log.info(`Start ${key}`);
+    const child = spawn('sudo', args);
+    const watcher = { child: child, stopped: false };
+    this.watchers.set(key, watcher);
+
+    const reader = readline.createInterface({ input: child.stdout });
+    reader.on('line', (line) => {
+      onLine(line).catch((err) => {
+        log.warn(`Failed to process a line of ${key}: ${line}`, err.message);
+      });
+    });
+    child.on('exit', (code) => {
+      if (watcher.stopped) {
+        return;
+      }
+      // still wanted: it died on its own, e.g. netlink trouble, so it comes back at the next refresh
+      log.warn(`${key} exited with ${code}, it restarts at the next refresh`);
+      this.watchers.delete(key);
+    });
+  }
+
+  stopWatcher(key) {
+    const watcher = this.watchers.get(key);
+    this.watchers.delete(key);
+    if (!watcher) {
+      return;
+    }
+    log.info(`Stop ${key}`);
+    watcher.stopped = true;
+    // the child is sudo, which passes the signal on
+    watcher.child.kill('SIGTERM');
+  }
+
+  // a tcpdump -vv DNS answer, e.g. "q: A? www.github.com. 2/0/0 www.github.com. CNAME github.com., github.com. A 20.172.24.160",
+  // as [{ ip, names }]: each answered address with the name that was asked and the name the record is for
+  parseDnsLine(line) {
+    const question = /\sq: \S+\? (\S+?)\.? /.exec(line);
+    if (!question) {
+      return [];
+    }
+    const asked = question[1].toLowerCase();
+    const answers = [];
+    const recordPattern = /(\S+?)\.? (A|AAAA) ([0-9a-fA-F:.]+?)(?=[,\s]|$)/g;
+    let record = recordPattern.exec(line);
+    while (record) {
+      const ip = record[3].toLowerCase();
+      if (net.isIP(ip)) {
+        answers.push({ ip: ip, names: _.uniq([asked, record[1].toLowerCase()]) });
+      }
+      record = recordPattern.exec(line);
+    }
+    return answers;
+  }
+
+  async processDnsLine(line) {
+    for (const answer of this.parseDnsLine(line)) {
+      for (const name of answer.names) {
+        await dnsTool.addDns(answer.ip, name);
+      }
+    }
+  }
+
+  // one conntrack event line as { proto, src, dst, sport, dport }, from its original direction, or null when it is not a new connection
+  parseLine(line) {
+    const header = /\[NEW\]\s+ipv[46]\s+\d+\s+(\S+)\s+\d+/.exec(line);
+    if (!header) {
+      return null;
+    }
+    const conn = { proto: header[1] };
+    // the first src, dst, sport and dport are the original direction, the second ones the reply
+    for (const field of ['src', 'dst', 'sport', 'dport']) {
+      const match = new RegExp(`\\s${field}=(\\S+)`).exec(line);
+      if (match) {
+        conn[field] = match[1];
+      }
+    }
+    if (!conn.src || !conn.dst) {
+      return null;
+    }
+    conn.dst = conn.dst.toLowerCase();
+    if (conn.sport) {
+      conn.sport = Number(conn.sport);
+    }
+    if (conn.dport) {
+      conn.dport = Number(conn.dport);
+    }
+    return conn;
+  }
+
+  // what an ordinary connection of the box is, by how it looks rather than where it goes; null when nothing says
+  getKnownKind(conn) {
+    // a ping carries no port; the box pings for its WAN checks and its VPN clients, left out for now
+    if (conn.proto === 'icmp' || conn.proto === 'icmpv6') {
+      return 'ping';
+    }
+    if ((conn.dport === 53 || conn.dport === 853) && this.upstreamDnses.includes(conn.dst)) {
+      return 'forwarded dns';
+    }
+    if (conn.proto === 'udp' && this.vpnPorts.includes(conn.sport)) {
+      return 'vpn peer';
+    }
+    // ntpd sends from port 123, which it holds, so no other program can; other NTP clients are known by the pool names they looked up
+    if (conn.proto === 'udp' && conn.dport === 123 && conn.sport === 123) {
+      return 'ntp';
+    }
+    return null;
+  }
+
+  // the known service the destination belongs to, by its names in the box's DNS cache or its address, or null
+  findKnownService(conn, domains) {
+    for (const service of this.getSettings().knownServices) {
+      if (Array.isArray(service.protocols) && !service.protocols.includes(conn.proto)) {
+        continue;
+      }
+      if (Array.isArray(service.ports) && !service.ports.includes(conn.dport)) {
+        continue;
+      }
+      if ((service.ips || []).includes(conn.dst)) {
+        return service;
+      }
+      for (const suffix of service.domains || []) {
+        for (const domain of domains) {
+          if (domain === suffix || domain.endsWith(`.${suffix}`)) {
+            return service;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  async getNames(ip) {
+    const names = await dnsTool.getAllDns(ip);
+    return names.map((name) => String(name).toLowerCase());
+  }
+
+  async processLine(line) {
+    const conn = this.parseLine(line);
+    if (!conn) {
+      return;
+    }
+    if (this.getKnownKind(conn)) {
+      return;
+    }
+
+    let domains = await this.getNames(conn.dst);
+    // the DNS answer comes before the connection, but the two are read apart, so the name may land a moment later
+    if (!domains.length && !this.findKnownService(conn, domains)) {
+      await delay(this.getSettings().nameWait * 1000);
+      domains = await this.getNames(conn.dst);
+    }
+    if (this.findKnownService(conn, domains)) {
+      return;
+    }
+
+    // a destination is its name when the box looked one up, else its address
+    const target = domains[0] || conn.dst;
+    const key = `${conn.proto}/${conn.dport || 0}/${target}`;
+    await this.recordSeen(key, conn, domains);
+    // every one goes out; the box_new_egress rule of AcaLogPlugin alarms once a day per destination
+    await this.publishFinding(conn, domains, key);
+  }
+
+  async recordSeen(key, conn, domains) {
+    const now = Date.now() / 1000;
+    let seen = null;
+    try {
+      seen = JSON.parse(await rclient.hgetAsync(SEEN_KEY, key));
+    } catch (err) {
+      // a broken record starts again
+    }
+    if (!seen) {
+      seen = { dst: conn.dst, domains: domains, count: 0, first: now };
+    }
+    seen.count++;
+    seen.last = now;
+    seen.lastDst = conn.dst;
+    await rclient.hsetAsync(SEEN_KEY, key, JSON.stringify(seen));
+    await rclient.expireAsync(SEEN_KEY, SEEN_TTL);
+  }
+
+  // the same shape as a line of aca.log, so AcaLogPlugin decides on it like on any other finding;
+  // its device is the box itself, named by its LAN address and MAC because the box keeps no host record for its WAN address
+  async publishFinding(conn, domains, key) {
+    // the first LAN the box serves; sysManager.myIp() can be the WAN on a router
+    const lan = sysManager.getMonitoringInterfaces().find((intf) => intf.ip_address && intf.mac_address);
+    if (!lan) {
+      log.warn(`No LAN address to report ${key} under`);
+      return;
+    }
+    const where = conn.dport ? `${conn.dst}:${conn.dport}` : conn.dst;
+    let name = '';
+    if (domains.length) {
+      name = ` (${domains[0]})`;
+    }
+    const finding = {
+      ts: Date.now() / 1000,
+      type: FINDING_TYPE,
+      src: lan.ip_address,
+      src_l2_addr: lan.mac_address.toLowerCase(),
+      dst: conn.dst,
+      dst_p: conn.dport,
+      proto: conn.proto,
+      domain: domains[0],
+      msg: `the box itself connected to ${where}${name} over ${conn.proto}, which is not a service Firewalla boxes are known to use`,
+      evidence: { key: key, domains: domains, wanAddress: conn.src, sport: conn.sport },
+    };
+    log.info(`Box egress outside the known services: ${key}`);
+    await pclient.publishAsync(Message.MSG_ACA_FINDING, JSON.stringify(finding));
+  }
+}
+
+module.exports = BoxEgressSensor;
