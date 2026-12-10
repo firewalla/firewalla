@@ -21,6 +21,8 @@ const proxyquire = require('proxyquire');
 const rclient = require('../util/redis_manager').getRedisClient();
 const Constants = require('../net2/Constants.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
+const { redactLog } = require('../util/util.js');
+const ActionPlugin = require('../sensor/ActionPlugin.js');
 
 // Trace() is captured through the module boundary, the RecordAction event through sem, so the
 // split recordTracelog makes between the two sinks can be asserted (#9465)
@@ -151,6 +153,10 @@ describe('Test ControllerBot.recordTracelog msp.data', function () {
     },
   ];
 
+  // fields named as secrets are masked where each sink writes: Trace.log formats through redactLog
+  // (util/audit.js argumentsToString), action:history through ActionPlugin.redactRecord
+  const historyRecord = (action) => ActionPlugin.prototype.redactRecord.call(null, action);
+
   for (const c of vpnCases) {
     it(`redacts the vpn profile in Trace.log and action:history: ${c.name}`, async () => {
       const original = JSON.parse(JSON.stringify(c.value));
@@ -158,10 +164,10 @@ describe('Test ControllerBot.recordTracelog msp.data', function () {
       const { traced, events } = await record(msg);
 
       expect(traced).to.have.lengthOf(1);
-      expect(traced[0].tracelog.action.value).to.deep.equal(c.expected);
+      expect(redactLog(traced[0].tracelog).action.value).to.deep.equal(c.expected);
       const emitted = events.filter(e => e.type === 'RecordAction');
       expect(emitted).to.have.lengthOf(1);
-      expect(emitted[0].action.action.value).to.deep.equal(c.expected);
+      expect(historyRecord(emitted[0].action).action.value).to.deep.equal(c.expected);
       // the request the handler applies is left as sent
       expect(c.value).to.deep.equal(original);
     });
