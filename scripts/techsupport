@@ -21,7 +21,7 @@
 : ${FIREWALLA_TMP:='/home/pi/tmp'}
 
 # one list for every key-name rule below, matched case-insensitively
-SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer'
+SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer|mfaSeed'
 
 # a new file or dir takes its intended name only if nothing (file, dir or link) holds it yet
 takeName() {
