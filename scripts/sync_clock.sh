@@ -85,8 +85,8 @@ ntp_upstream_synced() {
   else
     out=$(ntpq -c "rv 0 leap,stratum,offset" 2>/dev/null) || return 1
     NTP_STRATUM=$(echo "$out" | sed -n 's/.*stratum=\([0-9][0-9]*\).*/\1/p')
-    # ntpq reports the offset in milliseconds, everything below is seconds
-    NTP_OFFSET=$(echo "$out" | sed -n 's/.*offset=\([-0-9.]*\).*/\1/p')
+    # ntpq reports the offset in milliseconds, signed with + when positive; everything below is seconds
+    NTP_OFFSET=$(echo "$out" | sed -n 's/.*offset=\([-+0-9.]*\).*/\1/p')
     [ -n "$NTP_OFFSET" ] && NTP_OFFSET=$(awk -v v="$NTP_OFFSET" 'BEGIN{printf "%.6f", v/1000}')
     leap=$(echo "$out" | sed -n 's/.*leap=\([0-9][0-9]*\).*/\1/p')
     [ "$leap" = "00" ] || return 1
