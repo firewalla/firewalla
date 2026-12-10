@@ -124,8 +124,11 @@ function delay(t) {
 const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken", "token", "bearer",
   // hostapd params and wpa_supplicant networks carry these by name, same list as firerouter's logger
   "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
-  "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd"]);
+  "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
+  // OpenConnect VPN client OTP seed
+  "mfaSeed"]);
 const REDACTED = "*** redacted ***";
+const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;
 const TOO_LARGE = new Error("redact budget exceeded");
@@ -195,6 +198,72 @@ function redactLog(obj) {
   } catch (err) {
     if (err === TOO_LARGE)
       return "*** too large to redact, not logged ***";
+    throw err;
+  }
+}
+
+// masks a before and after value together: a secret that changed is masked apart from one that did not,
+// so a reader comparing the two (MSP activity) still sees which changed
+const isContainer = (v) => _.isPlainObject(v) || Array.isArray(v);
+const emptyLike = (v) => Array.isArray(v) ? [] : {};
+
+function redactPairWalk(a, b, state) {
+  if (!isContainer(a) && !isContainer(b))
+    return [a, b];
+  // an added or removed entry: paired with an empty one, so a secret in it shows as changed
+  if (a === undefined)
+    return [a, redactPairWalk(emptyLike(b), b, state)[1]];
+  if (b === undefined)
+    return [redactPairWalk(a, emptyLike(a), state)[0], b];
+  // shapes differ: nothing to pair, each side masked on its own
+  if (!(Array.isArray(a) && Array.isArray(b)) && !(_.isPlainObject(a) && _.isPlainObject(b)))
+    return [redactWalk(a, state), redactWalk(b, state)];
+  if (state.inProgress.has(a) || state.inProgress.has(b))
+    return ["[Circular]", "[Circular]"];
+  redactCount(state);
+  state.inProgress.add(a);
+  state.inProgress.add(b);
+  const result = Array.isArray(a) ? redactPairArray(a, b, state) : redactPairObject(a, b, state);
+  state.inProgress.delete(a);
+  state.inProgress.delete(b);
+  return result;
+}
+
+function redactPairArray(a, b, state) {
+  const out = [[], []];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const [x, y] = redactPairWalk(a[i], b[i], state);
+    if (i < a.length) out[0].push(x);
+    if (i < b.length) out[1].push(y);
+  }
+  return out;
+}
+
+function redactPairObject(a, b, state) {
+  const ra = {}, rb = {};
+  for (const key of _.union(Object.keys(a), Object.keys(b))) {
+    let [x, y] = [a[key], b[key]];
+    if (keysToRedact.has(key)) {
+      const same = _.isEqual(x, y);
+      [x, y] = [redactAll(x, state), same ? redactAll(y, state) : REDACTED_CHANGED];
+    } else
+      [x, y] = redactPairWalk(x, y, state);
+    if (_.has(a, key)) ra[key] = x;
+    if (_.has(b, key)) rb[key] = y;
+  }
+  return [ra, rb];
+}
+
+function redactPair(before, after) {
+  const state = { done: new Map(), inProgress: new Set(), nodes: 0 };
+  try {
+    // nothing recorded before: no change to tell, the after value is masked as a log line is
+    if (_.isNil(before))
+      return [before, redactWalk(after, state)];
+    return redactPairWalk(before, after, state);
+  } catch (err) {
+    if (err === TOO_LARGE)
+      return ["*** too large to redact, not recorded ***", "*** too large to redact, not recorded ***"];
     throw err;
   }
 }
@@ -533,6 +602,7 @@ module.exports = {
   versionCompare,
   argumentsToString,
   redactLog,
+  redactPair,
   omitSecrets,
   isSimilarHost,
   isSameOrSubDomain,
