@@ -186,6 +186,48 @@ describe('IPv6DiscoverySensor', () => {
       ])
     })
 
+    it('should report a MAC on the interface of an entry new since the previous scan and not confirmed yet', async () => {
+      const { sensor, events } = loadSensor([
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 2/2/2probes 1 REACHABLE\n',
+        // 600 s later: confirmed on br0 400 s ago; just arrived on br1, where the kernel created the entry
+        // 4 s ago with confirmed set 1200 s in the past
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 400/400/400probes 0 STALE\n' +
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 4/1204/4probes 0 DELAY\n',
+      ])
+      let clock = 0
+      sensor.now = () => clock
+
+      await sensor.neighborDiscoveryV6()
+      clock += 600 * 1000
+      await sensor.neighborDiscoveryV6()
+
+      expect(events).to.deep.equal([
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br0),
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br1),
+      ])
+    })
+
+    it('should not count updated of an entry that existed at the previous scan', async () => {
+      const { sensor, events } = loadSensor([
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 2/2/2probes 1 REACHABLE\n' +
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 300/300/300probes 0 STALE\n',
+        // 600 s later: confirmed on br0 400 s ago and on br1 500 s ago; the br1 entry only aged to STALE 4 s ago
+        'fe80::10 dev br0 lladdr 00:00:5e:00:53:10  used 400/400/400probes 0 STALE\n' +
+        'fe80::10 dev br1 lladdr 00:00:5e:00:53:10  used 500/500/4probes 0 STALE\n',
+      ])
+      let clock = 0
+      sensor.now = () => clock
+
+      await sensor.neighborDiscoveryV6()
+      clock += 600 * 1000
+      await sensor.neighborDiscoveryV6()
+
+      expect(events).to.deep.equal([
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br0),
+        deviceUpdate(['fe80::10'], '00:00:5E:00:53:10', br0),
+      ])
+    })
+
     it('should follow the latest confirmation when the MAC has an older entry on both interfaces', async () => {
       const { sensor, events } = loadSensor([
         '2001:db8::10 dev br0 lladdr 00:00:5e:00:53:10  used 2/2/2probes 1 REACHABLE\n' +

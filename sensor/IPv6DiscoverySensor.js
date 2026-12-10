@@ -101,11 +101,15 @@ class IPv6DiscoverySensor extends Sensor {
   }
 
   // seconds since the entry was last confirmed, which only an exchange with the device on this interface
-  // does; `updated` is no sign of the device, the kernel's own timer resets it when the entry ages to STALE
-  static seenAge(entry) {
+  // does; `updated` of an existing entry is no sign of the device, the kernel's own timer resets it when
+  // the entry ages to STALE. The kernel creates an entry with `confirmed` 1200 s in the past until its
+  // first confirmation, so for an entry new since the previous scan `updated` counts, as in isRecent()
+  static seenAge(entry, previousKeys) {
     if (entry.state === 'PERMANENT')
       return 0;
-    return entry.confirmed === undefined ? Infinity : entry.confirmed;
+    const confirmed = entry.confirmed === undefined ? Infinity : entry.confirmed;
+    const isNew = previousKeys && !previousKeys.has(IPv6DiscoverySensor.neighborKey(entry));
+    return isNew && entry.updated !== undefined ? Math.min(confirmed, entry.updated) : confirmed;
   }
 
   // monotonic, in ms
@@ -163,7 +167,7 @@ class IPv6DiscoverySensor extends Sensor {
     for (const entry of entries) {
       if (!names.has(entry.intf) || !IPv6DiscoverySensor.isRecent(entry, previousKeys, maxAge))
         continue;
-      const age = IPv6DiscoverySensor.seenAge(entry);
+      const age = IPv6DiscoverySensor.seenAge(entry, previousKeys);
       if (!lastSeen[entry.mac] || age < lastSeen[entry.mac].age)
         lastSeen[entry.mac] = { intf: entry.intf, age };
       else if (age === lastSeen[entry.mac].age && entry.intf !== lastSeen[entry.mac].intf)
