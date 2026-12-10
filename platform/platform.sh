@@ -406,8 +406,9 @@ case "$UNAME" in
 esac
 
 # ntpd platforms switch to chrony once scripts/chrony_nts.sh installs its unit, and back when it
-# removes it; Platform.getNtpServiceName() resolves the same way
-if [[ $NTP_SVC == ntp && -e /etc/systemd/system/chrony.service ]]; then
+# removes it; Platform.getNtpServiceName() resolves the same way. -f, not -e: a masked unit is a
+# symlink to /dev/null
+if [[ $NTP_SVC == ntp && -f /etc/systemd/system/chrony.service ]]; then
   NTP_SVC=chrony
 fi
 

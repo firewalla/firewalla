@@ -177,6 +177,8 @@ to_ntpd() {
   systemctl reset-failed chrony 2>/dev/null
   rm -f "$UNIT" $LINKS
   systemctl daemon-reload
+  # removing our unit also removed the image's mask, which hid a packaged chrony unit
+  systemctl list-unit-files chrony.service 2>/dev/null | grep -q '^chrony.service' && systemctl mask chrony
   systemctl start ntp
 }
 
@@ -193,6 +195,8 @@ ensure_bundled() {
     2) rm -f "$PENDING"; return 1 ;;
   esac
   if ! cmp -s "$UNIT_SRC" "$UNIT"; then
+    # unmask first: on some images the unit is a symlink to /dev/null, and cp would write into it
+    rm -f "$UNIT"
     cp "$UNIT_SRC" "$UNIT"
     systemctl daemon-reload
     restart=1
