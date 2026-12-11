@@ -462,6 +462,13 @@ function preload6(callback) {
             filePath = dataFiles.country6
         }
 
+        // the old table is collected before the new one is allocated, so a reload never holds two copies of the
+        // largest table; no lookup can see the gap, as nothing between here and the reassignment yields.
+        // One collection also frees an IPv4 table replaced just before, as reloadDataSync() does.
+        // A plain one is enough on Node 12 and 24: the table is a Buffer, outside the V8 heap pages
+        // that only util.gc()'s costlier last-resort collection hands back on Node 24
+        cache6.mainBuffer = null;
+        if (global.gc) global.gc();
         cache6.mainBuffer = Buffer.alloc(datSize);
         fs.readSync(datFile, cache6.mainBuffer, 0, datSize, 0);
 

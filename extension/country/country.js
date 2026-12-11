@@ -31,8 +31,16 @@ class Country {
             instance = this;
             this.geoip = geoip;
             if (!geoip) return instance;
-            sem.on('GEO_DAT_CHANGE', (event) => {
+            sem.on('GEO_DAT_CHANGE', async (event) => {
+                // CountryIntelPlugin rewrites no table already on disk, so a process not yet on this folder
+                // (the feature was off when it started) loads the tables here
+                if (!event.dir || event.dir === this.geodatadir) return
                 this.updateGeodatadir(event.dir)
+                try {
+                    await this.loadDBFiles()
+                } catch (err) {
+                    log.error('Error loading geoip data', err)
+                }
             });
             sem.on('GEO_REFRESH', (event) => {
                 this.reloadDataSync(event.dataType)
@@ -43,9 +51,15 @@ class Country {
         return instance;
     }
 
-    async checkDBFiles() {
-      return await fileExist(`${this.countryDataFolder}/geoip-country.dat`)
-          && await fileExist(`${this.countryDataFolder}/geoip-country6.dat`)
+    // each table is loaded once its file exists: one can be on disk long before the other, and
+    // CountryIntelPlugin sends no GEO_REFRESH for a table it finds unchanged
+    async loadDBFiles() {
+      // switched before the checks below yield: a GEO_REFRESH arriving meanwhile reads this folder too
+      this.updateGeodatadir(this.countryDataFolder)
+      const types = []
+      if (await fileExist(`${this.countryDataFolder}/geoip-country.dat`)) types.push('ipv4')
+      if (await fileExist(`${this.countryDataFolder}/geoip-country6.dat`)) types.push('ipv6')
+      for (const type of types) this.reloadDataSync(type)
     }
 
     async init() {
@@ -53,10 +67,7 @@ class Country {
         // make sure features are loaded
         await fc.getConfig(true)
 
-        if (fc.isFeatureOn('country') && await this.checkDBFiles()) {
-          this.updateGeodatadir(this.countryDataFolder)
-          this.reloadDataSync()
-        }
+        if (fc.isFeatureOn('country')) await this.loadDBFiles()
       } catch(err) {
         log.error('Error init geoip data', err)
       }
@@ -80,6 +91,7 @@ class Country {
     }
     updateGeodatadir(dir) {
         if (!dir) return
+        this.geodatadir = dir
         this.geoip.updateGeodatadir(dir)
     }
 }
