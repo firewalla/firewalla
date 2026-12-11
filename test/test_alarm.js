@@ -73,6 +73,24 @@ describe('Test dedup keys', () => {
     expect(alarm1.isDup(alarm3)).to.be.false;
   })
 
+  it('test intel alarm dedup on url', async() => {
+    const urlA = new Alarm.IntelAlarm(Date.now()/1000, 'MacBook Air', 'major', Object.assign({}, data, {
+      'p.dest.url': 'http://www.nintendo.co.jp/a',
+    }));
+    const urlB = new Alarm.IntelAlarm(Date.now()/1000, 'MacBook Air', 'major', Object.assign({}, data, {
+      'p.dest.url': 'http://www.nintendo.co.jp/b',
+    }));
+    expect(urlA.keysToCompareForDedup()).to.be.eql(["p.device.mac", "p.dest.name", "p.dest.port", "p.intf.id", "p.utag.ids", "p.dest.url"]);
+    // same device, host and port, different url
+    expect(urlA.isDup(urlB)).to.be.false;
+    expect(urlB.isDup(urlA)).to.be.false;
+
+    const urlAAgain = new Alarm.IntelAlarm(Date.now()/1000, 'MacBook Air', 'major', Object.assign({}, data, {
+      'p.dest.url': 'http://www.nintendo.co.jp/a',
+    }));
+    expect(urlAAgain.isDup(urlA)).to.be.true;
+  })
+
   it('test per-wan data plan dedup', async() => {
     const planData = {'p.monthly.endts': 1790784000, 'p.alarm.level': 8};
     const wan1 = new Alarm.OverDataPlanUsageAlarm(Date.now()/1000, null, Object.assign({}, planData, {
@@ -95,6 +113,25 @@ describe('Test dedup keys', () => {
     // both directions: dedup runs as new.isDup(existing), so either side may be the one without a wan
     expect(sys1.isDup(wan1)).to.be.false;
     expect(wan1.isDup(sys1)).to.be.false;
+  })
+
+  it('test new device alarm dedup on quarantine', async() => {
+    const device = { 'p.device.mac': '00:00:5E:00:53:0A' };
+    const found = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 0 }, device));
+    const quarantined = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 1 }, device));
+    // the quarantine alarm of a device first seen on a quarantine-off network follows its discovery alarm
+    expect(quarantined.isDup(found)).to.be.false;
+    expect(found.isDup(quarantined)).to.be.false;
+    // the same alarm again, and as it comes back out of redis, where the number became a string
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 0 }, device)))).to.be.true;
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '0' }, device)))).to.be.true;
+    expect(quarantined.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '1' }, device)))).to.be.true;
+    // a device put back into quarantine after a move is reported every time
+    const moved = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 1, 'p.quarantine.move': '1' }, device));
+    expect(moved.isDup(quarantined)).to.be.false;
+    expect(moved.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '1', 'p.quarantine.move': '1' }, device)))).to.be.false;
+    // another device is never a repeat
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', { 'p.device.mac': '00:00:5E:00:53:0B', 'p.quarantine': 0 }))).to.be.false;
   })
 });
 

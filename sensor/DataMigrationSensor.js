@@ -17,6 +17,7 @@
 const log = require('../net2/logger.js')(__filename);
 
 const Sensor = require('./Sensor.js').Sensor;
+const sem = require('./SensorEventManager.js').getInstance();
 
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const pclient = require('../util/redis_manager.js').getPublishClient();
@@ -26,6 +27,8 @@ const hostTool = new HostTool();
 
 const FlowAggrTool = require('../net2/FlowAggrTool.js');
 const flowAggrTool = new FlowAggrTool();
+const DNSTool = require('../net2/DNSTool.js');
+const dnsTool = new DNSTool();
 const IntelTool = require('../net2/IntelTool.js');
 const intelTool = new IntelTool();
 const HostManager = require('../net2/HostManager.js');
@@ -223,13 +226,49 @@ class DataMigrationSensor extends Sensor {
         // data loss during the transition, see backfillSumFlowCategory.
         await this.backfillSumFlowCategory();
         break;
+      case "subdomains_zset": // legacy subdomains:<suffix> set is replaced by subdomains2:<suffix> zset
+        await dnsTool.migrateLegacySubDomains();
+        break;
+      case "flow_inline_intel_cc":
+        // same as flow_inline_intel for the security category (cc) of 'intel' records.
+        // LogQuery waits on this one, as it is the later of the two
+        await this.backfillSumFlowCategory();
+        break;
+      case "new_device_tag_undecided":
+        await this.followQuarantinedDevices();
+        break;
       default:
         log.warn("Unrecognized code name: " + codeName);
     }
   }
 
+  // A device already in a quarantine group gets an entry in new_device_tag:undecided, so a move to
+  // a quarantine-off network takes it out like a device quarantined from now on. The box kept no
+  // record of who put it there, so a device quarantined by hand is included
+  async followQuarantinedDevices() {
+    const groups = new Set();
+    for (const key of ['policy:system'].concat(await rclient.scanResults('policy:network:*'))) {
+      const policy = JSON.parse(await rclient.hgetAsync(key, 'newDeviceTag'));
+      if (policy && policy.tag)
+        groups.add(String(policy.tag));
+    }
+    const entries = {};
+    for (const host of await hostTool.getAllMACEntries()) {
+      const [tags, userTags] = (await rclient.hmgetAsync(`policy:mac:${host.mac}`, 'tags', 'userTags')).map(v => JSON.parse(v) || []);
+      if (!host.intf || tags.length !== 1 || !groups.has(String(tags[0])) || userTags.length)
+        continue;
+      const entry = `${host.intf},${tags[0]}`;
+      if (await rclient.hsetnxAsync(Constants.REDIS_KEY_NEW_DEVICE_TAG_UNDECIDED, host.mac, entry))
+        entries[host.mac] = entry;
+    }
+    log.info(`Following ${Object.keys(entries).length} quarantined devices`);
+    // NewDeviceTagSensor may have read the hash already
+    sem.emitLocalEvent({ type: 'NewDeviceTag:UndecidedAdded', entries, suppressEventLogging: true });
+  }
+
   // Members written before the flow_inline_intel upgrade don't carry the coded category
-  // (c) while newly written ones do. zunionstore aggregates members by exact string, so
+  // (c) while newly written ones do, and the same goes for cc of 'intel' members after
+  // flow_inline_intel_cc. zunionstore aggregates members by exact string, so
   // the same destination would split into two entries, each ranking lower and possibly
   // trimmed off by the sumflow cap (data loss). Backfill c into existing hourly buckets
   // so old and new members of one destination merge again.
@@ -289,15 +328,24 @@ class DataMigrationSensor extends Sensor {
       } catch (err) {
         continue;
       }
-      if (!entry || entry.c || !entry.destIP && !entry.domain)
+      if (!entry || !entry.destIP && !entry.domain)
+        continue;
+      // complete once it has c, and cc too when c is 'intel'
+      if (entry.c && (entry.cc || intelTool.numberToCategory(entry.c) != 'intel'))
         continue;
       const intel = await intelTool.getIntel(entry.destIP, entry.domain ? [entry.domain] : []);
       if (!intel || !intel.category)
         continue; // no intel known for this destination, leave the member as is
-      entry.c = await intelTool.categoryToNumber(intel.category);
+      if (!entry.c)
+        entry.c = await intelTool.categoryToNumber(intel.category);
+      const cc = intelTool.getIntelCategory(intel);
+      if (cc)
+        entry.cc = cc;
       // getFlowStr keeps the member format canonical so it merges (zincrby) with newly
       // written members of the same destination
       const newMember = flowAggrTool.getFlowStr(entry.device, entry);
+      if (newMember === member)
+        continue; // nothing to add, and zrem would drop the member
       transactions.push(['zincrby', key, score, newMember]);
       transactions.push(['zrem', key, member]);
     }
