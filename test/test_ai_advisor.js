@@ -30,7 +30,7 @@ const sysManager = require('../net2/SysManager.js');
 const MAC = 'AA:BB:CC:00:00:01';
 const COOLDOWN_MS = 200;
 
-function alarmMeta() {
+function alarmInput() {
   return {
     alarm: {
       type: 'ALARM_BRO_NOTICE',
@@ -61,8 +61,8 @@ describe('AiAdvisor', function () {
     originals.fingerReason = bone.fingerReason;
     originals.getSettings = aiAdvisor.getSettings;
     aiAdvisor.getSettings = () => ({ timeoutSeconds: 55, cooldownMs: COOLDOWN_MS, verdictTtl: 600 });
-    bone.fingerReason = async (type, meta) => {
-      const call = { type: type, meta: meta, start: Date.now() };
+    bone.fingerReason = async (questionType, cloudMeta) => {
+      const call = { questionType: questionType, cloudMeta: cloudMeta, start: Date.now() };
       calls.push(call);
       await new Promise((resolve) => setTimeout(resolve, 20));
       call.end = Date.now();
@@ -85,7 +85,7 @@ describe('AiAdvisor', function () {
   describe('cloud cooldown', () => {
     it('asks again after a cooldown busy and returns the answer', async () => {
       answers = [busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
+      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
       expect(answer.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       expect(calls[1].start - calls[0].end).to.be.at.least(COOLDOWN_MS - 5);
@@ -93,25 +93,25 @@ describe('AiAdvisor', function () {
 
     it('gives up at once on a busy answer without a cooldown, the quota is used up', async () => {
       answers = [busy(false), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
+      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(1);
     });
 
     it('gives up after three cooldown answers in a row', async () => {
       answers = [busy(true), busy(true), busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
+      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(3);
     });
 
     it('sends questions of any type one at a time, a cooldown apart', async () => {
       await Promise.all([
-        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC),
-        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC),
-        aiAdvisor.ask('device_review', { summary: { device: { mac: MAC }, existingRules: [] } }, MAC),
+        aiAdvisor.ask('alarm_judge', MAC, alarmInput()),
+        aiAdvisor.ask('alarm_judge', MAC, alarmInput()),
+        aiAdvisor.ask('device_review', MAC, { summary: { device: { mac: MAC }, existingRules: [] } }),
       ]);
-      expect(calls.map((call) => call.type)).to.have.members(['alarm_judge', 'alarm_judge', 'device_review']);
+      expect(calls.map((call) => call.questionType)).to.have.members(['alarm_judge', 'alarm_judge', 'device_review']);
       for (let i = 1; i < calls.length; i++) {
         expect(calls[i].start - calls[i - 1].end).to.be.at.least(COOLDOWN_MS - 5);
       }
@@ -119,15 +119,15 @@ describe('AiAdvisor', function () {
 
     it('returns null for an answer the cloud reports as an error', async () => {
       answers = [{ error: 'the model gave no readable answer' }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
+      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
     });
   });
 
   describe('what goes to the cloud', () => {
     it('leaves out who and where the device is, and hashes its MAC', async () => {
-      await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
-      const sent = calls[0].meta;
+      await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      const sent = calls[0].cloudMeta;
       const hashedMac = aiAdvisor.hashMac(MAC);
       expect(sent.mac).to.equal(hashedMac);
       expect(sent.alarm['p.device.mac']).to.equal(hashedMac);
@@ -145,15 +145,15 @@ describe('AiAdvisor', function () {
         verdict: 'noise',
         rules: [{ layer: 'alarm', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': hashedMac, 'p.dest.name': 'example.com' } }],
       }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
+      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
       expect(answer.rules[0].match['p.device.mac']).to.equal(MAC);
     });
 
-    it('does not change the meta the caller passed in', async () => {
-      const meta = alarmMeta();
-      await aiAdvisor.ask('alarm_judge', meta, MAC);
-      expect(meta.alarm['p.device.name']).to.equal("Wei's iPhone");
-      expect(meta.alarm['p.device.mac']).to.equal(MAC);
+    it('does not change the input the caller passed in', async () => {
+      const input = alarmInput();
+      await aiAdvisor.ask('alarm_judge', MAC, input);
+      expect(input.alarm['p.device.name']).to.equal("Wei's iPhone");
+      expect(input.alarm['p.device.mac']).to.equal(MAC);
     });
   });
 
@@ -178,13 +178,13 @@ describe('AiAdvisor', function () {
     before(() => {
       originals.isReady = aiAdvisor.isReady;
       originals.recordSuppressed = aiAdvisor.recordSuppressed;
-      originals.getVerdict = aiAdvisor.getVerdict;
-      originals.saveVerdict = aiAdvisor.saveVerdict;
+      originals.getSavedJudgement = aiAdvisor.getSavedJudgement;
+      originals.saveJudgement = aiAdvisor.saveJudgement;
       aiAdvisor.isReady = () => true;
-      aiAdvisor.recordSuppressed = async (about, pattern, reason) => {
-        suppressedEntries.push({ about, pattern, reason });
+      aiAdvisor.recordSuppressed = async (pattern, mac, reason) => {
+        suppressedEntries.push({ pattern, mac, reason });
       };
-      aiAdvisor.getVerdict = async (pattern) => {
+      aiAdvisor.getSavedJudgement = async (pattern) => {
         const saved = savedVerdicts.get(pattern);
         if (!saved) {
           return null;
@@ -192,7 +192,7 @@ describe('AiAdvisor', function () {
         saved.hits++;
         return saved;
       };
-      aiAdvisor.saveVerdict = async (pattern, judgement) => {
+      aiAdvisor.saveJudgement = async (questionType, pattern, judgement) => {
         savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
       };
     });
@@ -200,8 +200,8 @@ describe('AiAdvisor', function () {
     after(() => {
       aiAdvisor.isReady = originals.isReady;
       aiAdvisor.recordSuppressed = originals.recordSuppressed;
-      aiAdvisor.getVerdict = originals.getVerdict;
-      aiAdvisor.saveVerdict = originals.saveVerdict;
+      aiAdvisor.getSavedJudgement = originals.getSavedJudgement;
+      aiAdvisor.saveJudgement = originals.saveJudgement;
     });
 
     beforeEach(() => {
@@ -221,7 +221,7 @@ describe('AiAdvisor', function () {
       const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
       expect(judgement.verdict).to.equal('noise');
       expect(suppressedEntries).to.have.lengthOf(1);
-      expect(suppressedEntries[0].about).to.eql({ type: 'ALARM_BRO_NOTICE', mac: MAC, dest: dest });
+      expect(suppressedEntries[0].mac).to.equal(MAC);
       expect(suppressedEntries[0].reason).to.equal('a printer on the LAN with its own certificate');
     });
 
@@ -263,15 +263,15 @@ describe('AiAdvisor', function () {
     });
 
     it('answers unanswered instead of throwing when the verdict store fails', async () => {
-      const getVerdict = aiAdvisor.getVerdict;
-      aiAdvisor.getVerdict = async () => {
+      const getSavedJudgement = aiAdvisor.getSavedJudgement;
+      aiAdvisor.getSavedJudgement = async () => {
         throw new Error('redis down');
       };
       try {
         const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
         expect(judgement.verdict).to.equal('unanswered');
       } finally {
-        aiAdvisor.getVerdict = getVerdict;
+        aiAdvisor.getSavedJudgement = getSavedJudgement;
       }
     });
 
@@ -302,21 +302,21 @@ describe('AiAdvisor', function () {
     }
 
     before(() => {
-      originals.getVerdict = aiAdvisor.getVerdict;
-      originals.saveVerdict = aiAdvisor.saveVerdict;
+      originals.getSavedJudgement = aiAdvisor.getSavedJudgement;
+      originals.saveJudgement = aiAdvisor.saveJudgement;
       originals.recordSuppressed2 = aiAdvisor.recordSuppressed;
-      aiAdvisor.getVerdict = async (pattern) => savedVerdicts.get(pattern) || null;
-      aiAdvisor.saveVerdict = async (pattern, judgement) => {
+      aiAdvisor.getSavedJudgement = async (pattern) => savedVerdicts.get(pattern) || null;
+      aiAdvisor.saveJudgement = async (questionType, pattern, judgement) => {
         savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
       };
-      aiAdvisor.recordSuppressed = async (about, pattern, reason) => {
-        suppressed.push({ about, pattern, reason });
+      aiAdvisor.recordSuppressed = async (pattern, mac, reason) => {
+        suppressed.push({ pattern, mac, reason });
       };
     });
 
     after(() => {
-      aiAdvisor.getVerdict = originals.getVerdict;
-      aiAdvisor.saveVerdict = originals.saveVerdict;
+      aiAdvisor.getSavedJudgement = originals.getSavedJudgement;
+      aiAdvisor.saveJudgement = originals.saveJudgement;
       aiAdvisor.recordSuppressed = originals.recordSuppressed2;
     });
 
@@ -332,7 +332,7 @@ describe('AiAdvisor', function () {
       expect(first.verdict).to.equal('real');
       expect(second.verdict).to.equal('real');
       expect(calls).to.have.lengthOf(1);
-      expect(calls[0].type).to.equal('aca_judge');
+      expect(calls[0].questionType).to.equal('aca_judge');
     });
 
     it('asks again for a device of another type', async () => {

@@ -208,7 +208,7 @@ async function listSuppressed() {
   console.log(`=== Alarms kept from the user, newest first (${entries.length}) ===`);
   for (const raw of entries) {
     const entry = JSON.parse(raw);
-    console.log(`${formatTime(entry.ts)}  ${entry.type}  ${await describeDevice(entry.device)}  ->  ${entry.dest}`);
+    console.log(`${formatTime(entry.ts)}  ${await describeDevice(entry.device)}  ${entry.pattern}`);
     console.log(`    why: ${entry.reason}`);
   }
   console.log('');
