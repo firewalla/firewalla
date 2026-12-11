@@ -4,7 +4,7 @@
 TAG="FIREWALLA:PATCH_OPENSSH"
 
 # only patches ubuntu 22
-if [[ $(lsb_release -rs| cut -d'.' -f1) != 22 ]]; then
+if [[ $( { . /etc/os-release || . /usr/lib/os-release; } 2>/dev/null; echo "${VERSION_ID%%.*}") != 22 ]]; then
   exit 0
 fi
 

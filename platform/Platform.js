@@ -146,6 +146,32 @@ class Platform {
     return this.signatureMac;
   }
 
+  getLSBCodeName() {
+    try {
+      // same value as "lsb_release -cs", without starting a process. /etc/os-release is the
+      // local override of the vendor file /usr/lib/os-release
+      const file = fs.existsSync("/etc/os-release") ? "/etc/os-release" : "/usr/lib/os-release";
+      const match = fs.readFileSync(file, "utf8").match(/^VERSION_CODENAME=(.*)$/m);
+      if (!match) throw new Error(`no VERSION_CODENAME in ${file}`);
+      return match[1].replace(/["']/g, "").trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
+  }
+
+  isUbuntu18() {
+    return this.getLSBCodeName() === 'bionic';
+  }
+
+  isUbuntu20() {
+    return this.getLSBCodeName() === 'focal';
+  }
+
+  isUbuntu22() {
+    return this.getLSBCodeName() === 'jammy';
+  }
+
   async getNetworkSpeed() {
     try {
       const output = await fsp.readFile(`/sys/class/net/${this.getAllNicNames()[0]}/speed`, {encoding: 'utf8'});
@@ -487,10 +513,7 @@ class Platform {
     }
     const installed = await this.isTLSModuleInstalled(module_name);
     if (installed) return;
-    const codename = await execFile("lsb_release", ["-cs"]).then((result) => result.stdout.trim()).catch((err) => {
-      log.error("Failed to get codename of OS distribution", err.message);
-      return null;
-    });
+    const codename = this.getLSBCodeName();
     if (!codename)
       return;
     const koPath = `${await this.getTlsKoPath(module_name)}`
@@ -594,7 +617,7 @@ class Platform {
   }
 
   async getSharedObjectsPath() {
-    const codename = await execFile("lsb_release", ["-cs"]).then((result) => result.stdout.trim());
+    const codename = this.getLSBCodeName();
     return `${this.__dirname}/files/shared_objects/${codename}`;
   }
 
