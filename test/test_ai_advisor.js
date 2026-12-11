@@ -25,6 +25,7 @@ const aiRuleManager = require('../alarm/AiRuleManager.js');
 const HostManager = require('../net2/HostManager.js');
 const AM2 = require('../alarm/AlarmManager2.js');
 const DeviceReviewPlugin = require('../sensor/DeviceReviewPlugin.js');
+const sysManager = require('../net2/SysManager.js');
 
 const MAC = 'AA:BB:CC:00:00:01';
 const COOLDOWN_MS = 200;
@@ -269,6 +270,7 @@ describe('DeviceReviewPlugin picking devices', function () {
   const hostManager = new HostManager();
   const am2 = new AM2();
   const originals = {};
+  const BOX_MAC = '20:6D:31:B0:00:3D';
 
   before(() => {
     originals.getActiveHosts = hostManager.getActiveHosts;
@@ -276,6 +278,8 @@ describe('DeviceReviewPlugin picking devices', function () {
     originals.getAsync = rclient.getAsync;
     originals.llenAsync = rclient.llenAsync;
     originals.lrangeAsync = rclient.lrangeAsync;
+    originals.isMyMac = sysManager.isMyMac;
+    sysManager.isMyMac = (mac) => mac === BOX_MAC;
     am2.loadRecentAlarmsAsync = async () => [];
     rclient.getAsync = async () => null;
     rclient.llenAsync = async () => 0;
@@ -288,6 +292,18 @@ describe('DeviceReviewPlugin picking devices', function () {
     rclient.getAsync = originals.getAsync;
     rclient.llenAsync = originals.llenAsync;
     rclient.lrangeAsync = originals.lrangeAsync;
+    sysManager.isMyMac = originals.isMyMac;
+  });
+
+  it('skips the box itself, whose own traffic a review never sees', async () => {
+    const now = Date.now() / 1000;
+    hostManager.getActiveHosts = () => [
+      { o: { mac: 'AA:BB:CC:00:00:01', lastActiveTimestamp: String(now - 600) } },
+      { o: { mac: BOX_MAC, lastActiveTimestamp: String(now - 60) } },
+    ];
+    const plugin = new DeviceReviewPlugin({ windowHours: 6 });
+    const macs = await plugin.pickDevices();
+    expect(macs).to.have.members(['AA:BB:CC:00:00:01']);
   });
 
   it('skips devices quiet for longer than the review window', async () => {

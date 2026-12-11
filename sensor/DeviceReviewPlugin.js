@@ -136,7 +136,17 @@ class DeviceReviewPlugin extends Sensor {
     const now = Date.now() / 1000;
     // getActiveHosts covers 7 days, but a review only reads the last windowHours, so a device quiet since then would only take a slot
     const windowStart = now - settings.windowHours * 3600;
-    const activeHosts = hostManager.getActiveHosts().filter((host) => Number(host.o.lastActiveTimestamp) >= windowStart);
+    const activeHosts = [];
+    for (const host of hostManager.getActiveHosts()) {
+      if (Number(host.o.lastActiveTimestamp) < windowStart) {
+        continue;
+      }
+      // the box itself is in the host table too, but a review reads the traffic the box forwards for a device, never the box's own
+      if (sysManager.isMyMac(host.o.mac)) {
+        continue;
+      }
+      activeHosts.push(host);
+    }
     const newestAlarmTimes = await this.getNewestSecurityAlarmTimes(settings.reviewCooldown);
     const candidates = [];
     let recheckCount = 0;
