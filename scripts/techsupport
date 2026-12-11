@@ -237,4 +237,5 @@ scrubLogs
 sudo chmod a+r *
 cd ..
 tar -zcvf support.tar.gz techsupport
-rm -r -f techsupport
+# some files are owned by root, need to use sudo to remove
+sudo rm -r -f techsupport
