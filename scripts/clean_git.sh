@@ -92,6 +92,12 @@ examples:
 EOU
 }
 
+# remove leftovers of interrupted/failed git operations, including
+# objects/pack/tmp_pack_* which a failed repack leaves behind
+clean_tmp_objects() {
+  rm -f .git/objects/*/tmp_* .git/objects/*/.tmp-*
+}
+
 clean_git() {
   ( cd $1
     branch_current=$(git rev-parse --abbrev-ref HEAD)
@@ -103,7 +109,7 @@ clean_git() {
     }
     loginfo "Cleaning .git in $1 ..."
     du -sh $1/.git
-    rm -f .git/objects/*/tmp_* && rm -f .git/objects/*/.tmp-*
+    clean_tmp_objects
     loginfo "git repack $GIT_REPACK_OPTS --depth=$GIT_REPACK_DEPTH --window=$GIT_REPACK_WINDOW"
     if git repack $GIT_REPACK_OPTS --depth=$GIT_REPACK_DEPTH --window=$GIT_REPACK_WINDOW
     then
@@ -112,6 +118,7 @@ clean_git() {
       exit 0
     else
       logerror "git repack failed"
+      clean_tmp_objects
       exit 1
     fi
   )
