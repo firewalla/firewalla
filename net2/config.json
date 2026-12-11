@@ -1524,7 +1524,7 @@
     "dns_proxy": false,
     "fast_intel": true,
     "country": true,
-    "asn": false,
+    "asn": true,
     "dnsmasq_log_allow": true,
     "dnsmasq_log_allow_redis": false,
     "dns_flow": true,
