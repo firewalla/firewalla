@@ -48,7 +48,8 @@ const envCreatedMap = {};
 // they are reset to the value in Monitorable.defaultPolicy(). Keys deliberately left out:
 // - tags/userTags/deviceTags: destroyEnv() still needs them to detach this tag from the ipsets
 //   of its parent tags, and Tag.tags() would write the policy back to redis
-// - monitor/acl/dnsmasq: no-op on a tag, acl of a group is handled by fwapc
+// - monitor: kept on the Tag object, a removed tag no longer affects anything
+// - acl/dnsmasq: no-op on a tag, acl of a group is handled by fwapc
 // - weak_password_scan: system level only
 // - extraTimeLimit: plain data read on demand, nothing is enforced
 const RESET_POLICY_KEYS = [
@@ -141,6 +142,24 @@ class Tag extends Monitorable {
     return `c_tag_${uid}_dev_set`;
   }
 
+  // what a sub-group adds to its parent groups
+  static getDeviceMemberSets(uid) {
+    return [Tag.getTagDeviceMacSetName(uid), Tag.getTagDeviceIPSetName(uid, 4), Tag.getTagDeviceIPSetName(uid, 6)];
+  }
+
+  // a device-like member (device, identity or sub-group) belongs to both the tag set and the tag device set
+  static async addDeviceMember(uid, memberSets) {
+    for (const setName of [Tag.getTagDeviceSetName(uid), Tag.getTagSetName(uid)])
+      for (const memberSet of memberSets)
+        await Ipset.add(setName, memberSet);
+  }
+
+  static async removeDeviceMember(uid, memberSets) {
+    for (const setName of [Tag.getTagDeviceSetName(uid), Tag.getTagSetName(uid)])
+      for (const memberSet of memberSets)
+        await Ipset.del(setName, memberSet);
+  }
+
   static async ensureCreateEnforcementEnv(uid) {
     if (envCreatedMap[uid])
       return;
@@ -168,7 +187,8 @@ class Tag extends Monitorable {
     for (const key of Object.keys(this.policy)) {
       if (key === "freeradius_server") {
         // radius server is not enforced in PolicyManager, reset its config directly
-        await freeradius.reconfigServer(this.o.uid, {});
+        const frs = require('../sensor/SensorLoader.js').getSensor('FreeRadiusSensor');
+        await freeradius.reconfigServer(this.o.uid, frs ? await frs.loadOptionsAsync() : {});
         continue;
       }
       // policies not in the list are cleaned up along with the ipsets and config files in destroyEnv()
@@ -200,11 +220,7 @@ class Tag extends Monitorable {
       const policyKey = Constants.TAG_TYPE_MAP[type].policyKey;
       const parentUids = (this.policy && this.policy[policyKey]) || [];
       for (const parentUid of parentUids) {
-        for (const setName of [Tag.getTagDeviceSetName(parentUid), Tag.getTagSetName(parentUid)]) {
-          await Ipset.del(setName, Tag.getTagDeviceMacSetName(this.o.uid));
-          await Ipset.del(setName, Tag.getTagDeviceIPSetName(this.o.uid, 4));
-          await Ipset.del(setName, Tag.getTagDeviceIPSetName(this.o.uid, 6));
-        }
+        await Tag.removeDeviceMember(parentUid, Tag.getDeviceMemberSets(this.o.uid));
       }
     }
 
@@ -236,7 +252,12 @@ class Tag extends Monitorable {
   }
 
   async spoof(state) {
-    // do nothing for spoof on tag
+    this.monitoring = state;
+  }
+
+  // a tag whose policy is not applied yet counts as monitored
+  isMonitoring() {
+    return this.monitoring !== false;
   }
 
   async shield(policy) {
@@ -293,11 +314,7 @@ class Tag extends Monitorable {
       const tagExists = await TagManager.tagUidExists(removedTag, type);
       if (tagExists) {
         await Tag.ensureCreateEnforcementEnv(removedTag);
-        for (const setName of [Tag.getTagDeviceSetName(removedTag), Tag.getTagSetName(removedTag)]) {
-          await Ipset.del(setName, Tag.getTagDeviceMacSetName(this.o.uid));
-          await Ipset.del(setName, Tag.getTagDeviceIPSetName(this.o.uid, 4));
-          await Ipset.del(setName, Tag.getTagDeviceIPSetName(this.o.uid, 6));
-        }
+        await Tag.removeDeviceMember(removedTag, Tag.getDeviceMemberSets(this.o.uid));
       }
     }
     await fs.unlinkAsync(`${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}.conf`).catch((err) => {});
@@ -307,11 +324,7 @@ class Tag extends Monitorable {
       const tagExists = await TagManager.tagUidExists(uid, type);
       if (tagExists) {
         await Tag.ensureCreateEnforcementEnv(uid);
-        for (const setName of [Tag.getTagDeviceSetName(uid), Tag.getTagSetName(uid)]) {
-          await Ipset.add(setName, Tag.getTagDeviceMacSetName(this.o.uid));
-          await Ipset.add(setName, Tag.getTagDeviceIPSetName(this.o.uid, 4));
-          await Ipset.add(setName, Tag.getTagDeviceIPSetName(this.o.uid, 6));
-        }
+        await Tag.addDeviceMember(uid, Tag.getDeviceMemberSets(this.o.uid));
         updatedTags.push(uid);
       }
     }
