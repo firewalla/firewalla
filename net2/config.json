@@ -789,7 +789,8 @@
         "per_wan_data_usage",
         "flow_inline_intel",
         "subdomains_zset",
-        "flow_inline_intel_cc"
+        "flow_inline_intel_cc",
+        "new_device_tag_undecided"
       ]
     },
     "FlowCompressionSensor": {
