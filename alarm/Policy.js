@@ -125,6 +125,10 @@ class Policy {
       delete this.cronTime;
     }
 
+    if (raw.expireTs === "") {
+      delete this.expireTs;
+    }
+
     if (raw.resolver === "") {
       delete this.resolver;
     }
@@ -165,12 +169,14 @@ class Policy {
   }
 
   isSchedulingPolicy() {
-    return this.expire || this.cronTime;
+    return this.expire || this.expireTs || this.cronTime;
   }
 
   static fieldEqual(val1, val2, name) {
     if (name == 'seq')
       return (val1 || Constants.RULE_SEQ_REG) == (val2 || Constants.RULE_SEQ_REG)
+    if (name == 'domainExactMatch')
+      return ["1", "true"].includes(String(val1)) == ["1", "true"].includes(String(val2))
     if (val1 === val2) return true;
     // undefined and "" should be consider as equal for compatible purpose
     // "" will be undefined when get it from redis
@@ -188,16 +194,26 @@ class Policy {
     if (!(policy instanceof Policy))
       policy = new Policy(policy) // leverage the constructor for compatibilities conversion
 
-    const compareFields = ["type", "target", "expire", "cronTime", "remotePort",
+    const compareFields = ["type", "target", "expire", "expireTs", "cronTime", "remotePort",
       "localPort", "protocol", "direction", "action", "upnp", "dnsmasq_only", "trust", "trafficDirection",
       "transferredBytes", "transferredPackets", "avgPacketBytes", "parentRgId", "targetRgId",
       "ipttl", "wanUUID", "owanUUID", "seq", "routeType", "resolver", "ipOnly", "origDst", "origDport",
-      "snatIP", "flowIsolation", "dscpClass", "appTimeUsage", "useBf", "affectedPids"];
+      "snatIP", "flowIsolation", "dscpClass", "appTimeUsage", "useBf", "affectedPids", "domainExactMatch",
+      // the rule saved for an IDS engine block is never the same as one the user made
+      "zssidsBlock"];
 
     for (const field of compareFields) {
       if (!Policy.fieldEqual(this[field], policy[field], field)) {
         return false;
       }
+    }
+
+    // a rule with expireTs starts at idleTs, so windows with different starts are different rules.
+    // without expireTs idleTs is only a pause and is not compared
+    if (this.expireTs || policy.expireTs) {
+      const start = (ts) => ts === undefined || ts === null || ts === '' ? 0 : Number(ts);
+      if (start(this.idleTs) !== start(policy.idleTs))
+        return false;
     }
 
     if (
@@ -276,22 +292,23 @@ class Policy {
     }
   }
 
-  isExpired() {
-    const expire = this.expire || NaN
-    const activatedTime = this.activatedTime || this.timestamp
-    return parseFloat(activatedTime) + parseFloat(expire) < new Date() / 1000
-  }
-
-  willExpireSoon() {
-    const expire = this.expire || NaN
-    const activatedTime = this.activatedTime || this.timestamp
-    return parseFloat(activatedTime) + parseFloat(expire) < new Date() / 1000 + POLICY_MIN_EXPIRE_TIME
-  }
-
+  // absolute epoch (in seconds) at which the rule stops taking effect, NaN if it never expires.
+  // expireTs is absolute and is not re-based when the rule is activated, which is what a rule with a
+  // future start time needs. expire stays relative to activatedTime for backward compatibility
   getWhenExpired() {
+    if (this.expireTs)
+      return parseFloat(this.expireTs)
     const expire = this.expire || NaN
     const activatedTime = this.activatedTime || this.timestamp
     return parseFloat(activatedTime) + parseFloat(expire)
+  }
+
+  isExpired() {
+    return this.getWhenExpired() < new Date() / 1000
+  }
+
+  willExpireSoon() {
+    return this.getWhenExpired() < new Date() / 1000 + POLICY_MIN_EXPIRE_TIME
   }
 
   getExpireDiffFromNow() {
@@ -300,6 +317,11 @@ class Policy {
 
   isAutoBlockPolicy() {
     return this.method == 'auto' && this.category == 'intel';
+  }
+
+  // saved for a connection zssids blocked on its own; enforced like any rule, and removing it also lifts the entry zssids added
+  isZssidsBlock() {
+    return this.zssidsBlock == "1";
   }
 
   isSecurityBlockPolicy() {
@@ -401,6 +423,14 @@ class Policy {
     }
   }
 
+  // an inbound rule only covers alarms raised for inbound flows. strict: an outbound rule only covers outbound ones
+  matchesDirection(alarm, strict = false) {
+    // default to outbound alarm
+    const outbound = (alarm["p.local_is_client"] || "1") === "1";
+    if (this.direction === "inbound") return !outbound;
+    return !strict || this.direction !== "outbound" || outbound;
+  }
+
   match(alarm) {
     log.debug(`Comparing policy:${this.pid} and alarm:${alarm.aid} ...`)
 
@@ -428,12 +458,9 @@ class Policy {
       return false;
     }
 
-    if (this.direction === "inbound") {
-      // default to outbound alarm
-      if ((alarm["p.local_is_client"] || "1") === "1") {
-        log.debug(`direction mismatch`)
-        return false;
-      }
+    if (!this.matchesDirection(alarm)) {
+      log.debug(`direction mismatch`)
+      return false;
     }
 
     if (
@@ -613,6 +640,16 @@ class Policy {
   }
 
   matchDomain(domain) {
+    if (!domain || !this.target) return false
+    // a *. target covers subdomains only, exact match or not, the same as every enforcement path
+    // treats it: DomainBlock keeps the pattern lookup and drops the suffix itself, the tls host and
+    // the dnsmasq entry are used as they are
+    if (this.target.startsWith("*."))
+      return minimatch(domain, this.target)
+    // read the flag exactly as enforcement does, so a rule can never be enforced one way and
+    // matched the other. that would mute alarms for traffic it does not block
+    if (this.domainExactMatch)
+      return domain === this.target
     return minimatch(domain, `*.${this.target}`) || domain === this.target
   }
 
@@ -694,6 +731,10 @@ class Policy {
       delete p.cronTime;
     }
 
+    if (p.expireTs === "") {
+      delete p.expireTs;
+    }
+
 
     return flat.flatten(p);
   }
@@ -755,12 +796,27 @@ class Policy {
     return target;
   }
 
+  // Splits a rule tag string into its type and uid. type is "intf" or a Constants.TAG_TYPE_MAP key.
+  // Returns null for an unknown prefix.
+  static parseTagStr(tagStr) {
+    if (tagStr.startsWith(Policy.INTF_PREFIX))
+      return { type: "intf", uid: tagStr.substring(Policy.INTF_PREFIX.length) };
+
+    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
+      const prefix = Constants.TAG_TYPE_MAP[type].ruleTagPrefix;
+      if (tagStr.startsWith(prefix))
+        return { type, uid: tagStr.substring(prefix.length) };
+    }
+    return null;
+  }
+
 }
 
 Policy.ARRAR_VALUE_KEYS = ["scope", "tag", "guids", "applyRules", "targets", "affectedPids"];
 Policy.OBJ_VALUE_KEYS = ["appTimeUsage", "disturbMethod", "lastHitFlow"];
 Policy.NUM_VALUE_KEYS = [
-  'seq', 'appTimeUsed', 'priority', 'transferredBytes', 'transferredPackets', 'avgPacketBytes', "disturbTimeUsed"
+  'seq', 'appTimeUsed', 'priority', 'transferredBytes', 'transferredPackets', 'avgPacketBytes', "disturbTimeUsed",
+  'expireTs'
 ]
 Policy.INTF_PREFIX = "intf:";
 Policy.TAG_PREFIX = "tag:";

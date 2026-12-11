@@ -36,6 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
+const { omitSecrets } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -52,7 +53,7 @@ const frp = fm.getSupportFRP()
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const sensorLoader = require('../sensor/SensorLoader.js');
-const { countUniqueDests, countUniqueDestFields } = require('../sensor/BlockStatsFilter.js');
+const { countUniqueDests, countUniqueDestFields, effectiveBlockStatsSettings } = require('../sensor/BlockStatsFilter.js');
 
 const AlarmManager2 = require('../alarm/AlarmManager2.js');
 const alarmManager2 = new AlarmManager2();
@@ -131,6 +132,7 @@ moment.tz.load(require('../vendor_lib/moment-tz-data.json'));
 const eventApi = require('../event/EventApi.js');
 const Metrics = require('../extension/metrics/metrics.js');
 const Constants = require('./Constants.js');
+const ethCounters = require('./EthCounters.js');
 const TAG_RULE_PREFIXES = Object.values(Constants.TAG_TYPE_MAP).map(t => t.ruleTagPrefix);
 const { Rule } = require('./Iptables.js');
 const iptc = require('../control/IptablesControl.js');
@@ -141,6 +143,8 @@ const TimeUsageTool = require('../flow/TimeUsageTool.js');
 const NetworkProfile = require('./NetworkProfile.js');
 const KernelCrashMonitor = require('./KernelCrashMonitor.js');
 const lock = new AsyncLock();
+// one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
+const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
 
 module.exports = class HostManager extends Monitorable {
@@ -159,29 +163,11 @@ module.exports = class HostManager extends Monitorable {
         })
       })
       messageBus.subscribe("DiscoveryEvent", "Device:Delete", null, async (channel, type, mac, obj) => {
-        let host = this.getHostFastByMAC(mac)
-        log.info('Removing host cache', mac)
-        if (!host)
-          host = await this.getHostAsync(mac, true); // do not create env for host as it will be destroyed soon
-        if (!host) {
-          log.warn(`Cannot find host with MAC address: ${mac}`);
-          return;
-        }
-
-        delete this.hostsdb[`host:ip4:${host.o.ipv4Addr}`]
-        log.info('Removing host cache', host.o.ipv4Addr)
-        if (Array.isArray(host.ipv6Addr)) {
-          host.ipv6Addr.forEach(ip6 => {
-            log.info('Removing host cache', ip6)
-            delete this.hostsdb[`host:ip6:${ip6}`]
-          })
-        }
-        delete this.hostsdb[`host:mac:${mac}`]
-
-        this.hosts.all = this.hosts.all.filter(host => host.o.mac != mac)
-        await host.destroy().catch((err) => {
-          log.error(`Failed to destroy device ${mac}`, err.message);
-        });
+        // an expiry run announces its devices at once, tear those down one at a time
+        if (obj && obj.mac)
+          await expiryLock.acquire('DEVICE_EXPIRY', () => this.removeHost(mac, obj))
+        else
+          await this.removeHost(mac)
       })
 
       // updates hostsdb when host is updated
@@ -195,9 +181,7 @@ module.exports = class HostManager extends Monitorable {
           if (!host) return
         }
 
-        if (host.ipv4Addr) {
-          this.hostsdb[`host:ip4:${obj.ipv4Addr}`] = host
-        }
+        this.syncV4DB(host, obj && obj.ipv4Addr)
         this.syncV6DB(host)
       })
 
@@ -487,30 +471,52 @@ module.exports = class HostManager extends Monitorable {
     return _hosts
   }
 
-  async enrichSTAInfo(hosts) {
+  // if staStatus is unavailable, no changes to avoid flapping on transient failures
+  async _getAllSTAStatus() {
     const staStatus = await fwapc.getAllSTAStatus().catch((err) => {
       log.error(`Failed to get STA status from fwapc`, err.message);
       return null;
     });
+    return _.isObject(staStatus) ? staStatus : null;
+  }
 
-    // if staStatus is unavailable, no changes to avoid flapping on transient failures
-    if (_.isObject(staStatus)) {
-      for (const host of hosts) {
-        const mac = host.mac;
-        if (mac && staStatus[mac])
-          host.staInfo = staStatus[mac];
-        if (host.autoGroup) {
-          const hostObj = this.getHostFastByMAC(mac);
-          const autoGroup = hostObj && await hostObj.getHostAutoGroup(staStatus[mac]);
-          if (autoGroup) {
-            host.autoGroup = autoGroup;
-            if (staStatus[mac]) // refresh autoGroup ts if still connected
-              await hostObj.touchAutoGroup(autoGroup);
-          } else {
-            delete host.autoGroup;
-          }
-        }
-      }
+  async enrichSTAInfo(hosts) {
+    const staStatus = await this._getAllSTAStatus();
+    for (const host of hosts) {
+      const mac = host.mac;
+      if (staStatus && mac && staStatus[mac])
+        host.staInfo = staStatus[mac];
+      await this._validateAutoGroup(host, staStatus);
+    }
+  }
+
+  // host json of a single device, drops a stale autoGroup like enrichSTAInfo does
+  async validateAutoGroup(host) {
+    if (!host.autoGroup)
+      return;
+    await this._validateAutoGroup(host, await this._getAllSTAStatus());
+  }
+
+  async _validateAutoGroup(host, staStatus) {
+    if (!host.autoGroup)
+      return;
+    const mac = host.mac;
+    const hostObj = this.getHostFastByMAC(mac);
+    // without staStatus the connection is unknown, only a deleted group is dropped
+    if (!staStatus) {
+      if (hostObj && await hostObj.resetAutoGroupIfTagGone())
+        delete host.autoGroup;
+      else if (hostObj && hostObj.o.autoGroup)
+        host.autoGroup = hostObj.o.autoGroup;
+      return;
+    }
+    const autoGroup = hostObj && await hostObj.getHostAutoGroup(staStatus[mac]);
+    if (autoGroup) {
+      host.autoGroup = autoGroup;
+      if (staStatus[mac]) // refresh autoGroup ts if still connected
+        await hostObj.touchAutoGroup(autoGroup);
+    } else {
+      delete host.autoGroup;
     }
   }
 
@@ -623,7 +629,7 @@ module.exports = class HostManager extends Monitorable {
     }
     await Promise.all(metrics.map(async metric => {
       const s = await getHitsAsync(metric + subKey, granularities, hits)
-      if (granularities == '1minute') {
+      if (granularities == Constants.TS_GRAN_1MINUTE) {
         if (s[s.length - 1] && s[s.length - 1][1] == 0)
           s.pop()
         else if (s.length > 60)
@@ -640,14 +646,14 @@ module.exports = class HostManager extends Monitorable {
   }
 
   async newLast24StatsForInit(json, target, metrics, options) {
-    json.newLast24 = await this.getStats({granularities: '1hour', hits: 24}, target, metrics);
+    json.newLast24 = await this.getStats({granularities: Constants.TS_GRAN_1HOUR, hits: 24}, target, metrics);
     if (options.legacyLocalBlock) {
       this.mergeStats(json.newLast24);
     }
   }
 
   async last12MonthsStatsForInit(json, target, metrics, options) {
-    json.last12Months = await this.getStats({granularities: '1month', hits: 12}, target, metrics);
+    json.last12Months = await this.getStats({granularities: Constants.TS_GRAN_1MONTH, hits: 12}, target, metrics);
     if (options.legacyLocalBlock) {
       this.mergeStats(json.last12Months);
     }
@@ -703,8 +709,8 @@ module.exports = class HostManager extends Monitorable {
 
     const downloadKey = `download${mac ? ':' + mac : ''}`;
     const uploadKey = `upload${mac ? ':' + mac : ''}`;
-    const download = await getHitsAsync(downloadKey, '1day', days) || [];
-    const upload = await getHitsAsync(uploadKey, '1day', days) || [];
+    const download = await getHitsAsync(downloadKey, Constants.TS_GRAN_1DAY, days) || [];
+    const upload = await getHitsAsync(uploadKey, Constants.TS_GRAN_1DAY, days) || [];
     return Object.assign({
       monthlyBeginTs,
       monthlyEndTs
@@ -733,14 +739,14 @@ module.exports = class HostManager extends Monitorable {
   }
 
   async last60MinStatsForInit(json, target, metrics, options) {
-    json.last60 = await this.getStats({granularities: '1minute', hits: 61}, target, metrics);
+    json.last60 = await this.getStats({granularities: Constants.TS_GRAN_1MINUTE, hits: 61}, target, metrics);
     if (options.legacyLocalBlock) {
       this.mergeStats(json.last60);
     }
   }
 
   async last30daysStatsForInit(json, target, metrics, options) {
-    json.last30 = await this.getStats({granularities: '1day', hits: 30}, target, metrics);
+    json.last30 = await this.getStats({granularities: Constants.TS_GRAN_1DAY, hits: 30}, target, metrics);
     if (options.legacyLocalBlock) {
       this.mergeStats(json.last30);
     }
@@ -788,8 +794,7 @@ module.exports = class HostManager extends Monitorable {
     const selectedServers = await dc.getServers();
     const customizedServers = await dc.getCustomizedServers();
     const allServers = await dc.getAllServerNames();
-    const settings = await dc.getSettings();
-    json.dohConfig = {selectedServers, allServers, customizedServers, killSwitch: settings.killSwitch};
+    json.dohConfig = Object.assign(await dc.getSettings(), {selectedServers, allServers, customizedServers});
   }
 
   async unboundConfigDataForInit(json) {
@@ -803,14 +808,18 @@ module.exports = class HostManager extends Monitorable {
     json.safeSearchConfig = config;
   }
 
-  async getPortforwardConfig() {
+  // strict: throw on a read or parse error instead of returning null
+  async getPortforwardConfig(strict = false) {
     return rclient.getAsync("extension.portforward.config").then((data) => {
       if (data) {
         const config = JSON.parse(data);
           return config;
       } else
         return null;
-    }).catch((err) => null);
+    }).catch((err) => {
+      if (strict) throw err
+      return null
+    });
   }
 
   async newAlarmDataForInit(json) {
@@ -818,6 +827,9 @@ module.exports = class HostManager extends Monitorable {
     const beginTs = alarmManager2.getAlarmWindowBeginTs();
     json.activeAlarmCount = await alarmManager2.getActiveAlarmCount(beginTs);
     json.newAlarms = await alarmManager2.loadActiveAlarmsAsync({ ts2: beginTs });
+    const eventBeginTs = alarmManager2.getEventAlarmWindowBeginTs();
+    json.eventAlarmCount = await alarmManager2.getEventAlarmCount(eventBeginTs);
+    json.eventAlarms = await alarmManager2.loadActiveAlarmsAsync({ type: 'event', ts2: eventBeginTs });
   }
 
   async pendingAlarmNumberForInit(json) {
@@ -933,7 +945,7 @@ module.exports = class HostManager extends Monitorable {
     // keeps total download/upload only for sorting on app
     await Promise.all([
       asyncNative.eachLimit(hosts, 30, async host => {
-        const stats = await this.getStats({granularities: '1hour', hits: 24}, host.o.mac, ['upload', 'download']);
+        const stats = await this.getStats({granularities: Constants.TS_GRAN_1HOUR, hits: 24}, host.o.mac, ['upload', 'download']);
         host.flowsummary = {
           inbytes: stats.totalDownload,
           outbytes: stats.totalUpload
@@ -1226,11 +1238,6 @@ module.exports = class HostManager extends Monitorable {
     json.boxMetrics = result;
   }
 
-  async getSysInfo(json) {
-    const result = await sysManager.getSysInfoAsync();
-    json.sysInfo = result;
-  }
-
   /*
    * data here may be used to recover Firewalla configuration
    */
@@ -1257,7 +1264,6 @@ module.exports = class HostManager extends Monitorable {
       this.internetSpeedtestResultsForInit(json, 5),
       this.systemdRestartMetrics(json),
       this.boxMetrics(json),
-      this.getSysInfo(json),
       this.assetsInfoForInit(json),
       this.pairingAssetsForInit(json),
       this.addMsp2CheckIn(json),
@@ -1284,13 +1290,10 @@ module.exports = class HostManager extends Monitorable {
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
-    if (json.policy && json.policy.freeradius_server && json.policy.freeradius_server.radius && json.policy.freeradius_server.radius.clients) {
-      for (const client of json.policy.freeradius_server.radius.clients) {
-        if (client.secret) {
-          delete client.secret;
-        }
-      }
-    }
+    // freeradius server, client and user secrets; the mspd token saved at onboarding
+    for (const section of ['freeradius_server', 'mspd'])
+      if (json.policy && json.policy[section])
+        json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
     return json;
   }
 
@@ -1325,12 +1328,93 @@ module.exports = class HostManager extends Monitorable {
         if (channel) nicStates[intf].channel = channel
       }
       json.stpStatus = await FireRouter.getBridgeStpStatus().catch(() => ({}));
+      // sshd listens on a limited number of addresses, `dropped` are the networks SSH does not work on
+      const sshdListenState = await FireRouter.getSshdListenState().catch(() => null);
+      if (sshdListenState)
+        json.sshdListenState = sshdListenState;
     }
     json.nicSpeed = speed;
     json.nicStates = nicStates;
+    // after the assignment on purpose: asyncBasicDataForInit runs under Promise.allSettled, so a
+    // throw here would otherwise drop nicStates from init data entirely. It fills the same object
+    await this.nicCountersForInit(nicStates);
     if (versionUpdate)
       json.versionUpdate = versionUpdate;
     json.customizedCategories = customizedCategories;
+  }
+
+  // the counters NicStateSensor collects every minute, taken from redis instead of the NIC so
+  // that building init data costs no ethtool call. A counter reads -1 on a NIC that cannot
+  // count it, e.g. atlantic counts neither PAUSE frames nor CRC errors, which is not the same
+  // as a 0 from a port that has seen none. It is absent only before the first round has run.
+  // What the app gets is the total since that port's last Reset Stats, see resetNicCounters
+  async nicCountersForInit(nicStates) {
+    const [ethInfo, resetAt] = await Promise.all([
+      rclient.hgetallAsync(Constants.REDIS_KEY_ETH_INFO).catch(() => null),
+      rclient.hgetallAsync(Constants.REDIS_KEY_ETH_INFO_BASE).catch(() => null),
+    ]);
+    if (!ethInfo) return;
+    // hgetall of a key that is not there answers null, and a null read as a number is a 0 -
+    // which would date every port's counters to 1970 instead of leaving the field out
+    const baseline = resetAt || {};
+    for (const intf in nicStates) {
+      for (const metric in ethCounters.ETH_COUNTERS) {
+        const spec = ethCounters.ETH_COUNTERS[metric];
+        if (!spec.nicStates)
+          continue;
+        const value = ethInfo[`${intf}_${spec.key}`];
+        if (value !== undefined && !isNaN(value))
+          nicStates[intf][metric] = ethCounters.sinceReset(Number(value), baseline[`${intf}_${spec.key}`]);
+      }
+      // when this port started counting, in seconds. Absent until it has been reset at least
+      // once, where the app shows the Reset Stats button without a "counting since" line
+      const since = baseline[`${intf}_${ethCounters.STATS_SINCE}`];
+      if (since !== undefined && !isNaN(since))
+        nicStates[intf].statsSinceTs = Number(since);
+    }
+  }
+
+  // Zero an ethernet port's counters as far as the app is concerned, the box side of Reset
+  // Stats. The lifetime totals keep running - the checkin and SysInfo still carry what the port
+  // has counted over its life - and what this stores is where the app's numbers start from, so
+  // a reset cannot lose a count or be undone by a collection round landing on top of it. A
+  // counter stored as -1 is left out: that port cannot count it, and a 0 would claim it has
+  // seen none. firecommit#11022
+  async resetNicCounters(nics) {
+    const statsSince = Math.floor(Date.now() / 1000);
+    // not caught on purpose: a reset that cannot read the lifetime totals cannot put them aside,
+    // and baselining what the NIC reports now instead would hand the app the whole lifetime
+    // count of a port whose hardware counter has been through a reboot since. Fail the command
+    // and let the app ask again, rather than acknowledge a reset that did not take
+    const totals = await rclient.hgetallAsync(Constants.REDIS_KEY_ETH_INFO) || {};
+    for (const nic of nics) {
+      const baseline = {};
+      let context = null;
+      for (const metric in ethCounters.ETH_COUNTERS) {
+        const spec = ethCounters.ETH_COUNTERS[metric];
+        // what the app sees, which is what it asked to reset. The lifetime counters the cloud
+        // reads out of the checkin are not part of a port's stats in the app and keep running
+        if (!spec.nicStates)
+          continue;
+        const key = `${nic}_${spec.key}`;
+        const stored = totals[key];
+        if (stored !== undefined) {
+          if (!isNaN(stored) && Number(stored) >= 0)
+            baseline[key] = Number(stored);
+          continue;
+        }
+        // nothing stored yet, i.e. the first collection round has not run on this box. Read the
+        // NIC now, so that the port starts at 0 rather than at what the hardware has counted
+        // over its life, which is what that first round will seed the total with
+        context = context || ethCounters.nicContext(nic);
+        const value = await ethCounters.read(metric, context).catch(() => null);
+        if (typeof value === 'number' && !isNaN(value))
+          baseline[key] = value;
+      }
+      baseline[`${nic}_${ethCounters.STATS_SINCE}`] = statsSince;
+      await rclient.hmsetAsync(Constants.REDIS_KEY_ETH_INFO_BASE, baseline);
+    }
+    return { statsSinceTs: statsSince };
   }
 
   async getGuessedRouters(json) {
@@ -1488,24 +1572,20 @@ module.exports = class HostManager extends Monitorable {
   async networkConfig(json, filterSensitive = false) {
     if (!platform.isFireRouterManaged())
       return;
-    const config = await FireRouter.getConfig(true);
+    let config = await FireRouter.getConfig(true);
     if (filterSensitive) {
+      // keys and passwords sit in many sections (VPN peers, AP profiles, mesh), strip them at every depth
+      config = omitSecrets(config);
       if (config && config.interface && config.interface.pppoe) {
         for (const key in config.interface.pppoe) {
-          const temp = _.omit(config.interface.pppoe[key], ['password', 'username']);
+          const temp = _.omit(config.interface.pppoe[key], ['username']);
           config.interface.pppoe[key] = temp;
-        }
-      }
-      if (config && config.interface && config.interface.wireguard) {
-        for (const key in config.interface.wireguard) {
-          const temp = _.omit(config.interface.wireguard[key], ['privateKey']);
-          config.interface.wireguard[key] = temp;
         }
       }
       if (config && config.hostapd) {
         for (const key of Object.keys(config.hostapd)) {
           if (config.hostapd[key].params) {
-            const temp = _.omit(config.hostapd[key].params, ['ssid', 'wpa_passphrase']);
+            const temp = _.omit(config.hostapd[key].params, ['ssid']);
             config.hostapd[key].params = temp;
           }
         }
@@ -1736,6 +1816,7 @@ module.exports = class HostManager extends Monitorable {
       this.resourcesForInit(json),
       this.extraTimeRequestsForInit(json),
       this.recentBlockStatsForInit(json, options.blockStatsAggrFilter),
+      this.categoryAggrCounterForInit(json),
       this.eventSummaryForInit(json),
       execFile("sudo", ["systemctl", "is-active", "firekick"]).then(() => json.isBindingOpen = 1).catch(() => json.isBindingOpen = 0),
     ];
@@ -1905,6 +1986,57 @@ module.exports = class HostManager extends Monitorable {
     const cutoff = Math.floor(Date.now() / 1000) - retentionSecs;
     const buckets = await this._getBlockStatsBuckets(cutoff, '+inf');
     json.recentBlockStatsAggr = this._resolveBlockStatsBuckets(buckets, this._getBlockStatsInitFilter(blockStatsAggrFilter));
+  }
+
+  async _getAggrCounterSettings() {
+    const cloudConfig = await rclient.getAsync(Constants.REDIS_KEY_BLOCK_STATS_AGGR_CLOUD_CONFIG).then(r => r && JSON.parse(r)).catch(() => null);
+    const localConfig = _.get(fc.getConfig(), ['sensors', 'BlockStatsSensor']);
+    return effectiveBlockStatsSettings(cloudConfig, localConfig).filter(s => s.aggrCounter);
+  }
+
+  // { [counterKey]: { total24h, total7d, daily7d } }, read in one MULTI
+  async _getAggrCounterSummaries(counterKeys) {
+    if (_.isEmpty(counterKeys)) return {};
+    const multi = timeSeries.redis.multi();
+    const queued = counterKeys.map(k => [k, timeSeries.queueRecentSummary(multi, `${Constants.TS_KEY_BLOCK_STATS_AGGR_COUNTER_PREFIX}${k}`)]);
+    const results = await multi.execAsync();
+    const counters = {};
+    let offset = 0;
+    for (const [k, q] of queued)
+      counters[k] = timeSeries.parseRecentSummary(q, results.slice(offset, offset += q.resultSlots), `block stats counter ${k}`);
+    return counters;
+  }
+
+  // { [settingKey]: { total24h, total7d, daily7d } } of every aggrCounter in the current block stats
+  // config, zeros before its first hit. Dimension values are left to getCategoryAggrCounterDimensions
+  async categoryAggrCounterForInit(json) {
+    try {
+      const settings = await this._getAggrCounterSettings();
+      json.categoryAggrCounter = await this._getAggrCounterSummaries(settings.map(s => s.key));
+    } catch (err) {
+      log.error(`Failed to load block stats counters: ${err.message}`);
+      json.categoryAggrCounter = {};
+    }
+  }
+
+  // { [dimension]: { [value]: { total24h, total7d, daily7d } } } of a configured aggrCounter key,
+  // for the values hit in the last 7 days. Only the dimensions in the current config are listed
+  async getCategoryAggrCounterDimensions(key) {
+    const setting = (await this._getAggrCounterSettings()).find(s => s.key === key);
+    if (!setting || _.isEmpty(setting.aggrCounter.dimensions)) return {};
+    const since = Math.floor(Date.now() / 1000) - 86400 * 7;
+    const members = await rclient.zrangebyscoreAsync(Constants.REDIS_KEY_BLOCK_STATS_AGGR_COUNTER_INDEX, `(${since}`, '+inf');
+    const values = {}; // counter key => [dimension, value]
+    for (const dimension of setting.aggrCounter.dimensions) {
+      const prefix = `${key}::${dimension}::`;
+      for (const member of members)
+        if (member.startsWith(prefix)) values[member] = [dimension, member.slice(prefix.length)];
+    }
+    const summaries = await this._getAggrCounterSummaries(Object.keys(values));
+    const dimensions = _.fromPairs(setting.aggrCounter.dimensions.map(d => [d, {}]));
+    for (const [counterKey, [dimension, value]] of Object.entries(values))
+      dimensions[dimension][value] = summaries[counterKey];
+    return dimensions;
   }
 
   // inbound blocks of today and the previous local days, newest first; the counts cover every
@@ -2117,6 +2249,58 @@ module.exports = class HostManager extends Monitorable {
     return host
   }
 
+  // an instance's activity since the expiry reaches host:mac through its save, so redis alone is read
+  async isBackSinceExpiry(mac, expired) {
+    const [firstFound, lastActive] = await rclient.hmgetAsync(`host:mac:${mac}`, 'firstFoundTimestamp', 'lastActiveTimestamp')
+    if (firstFound && Number(firstFound) !== Number(expired.firstFoundTimestamp || 0))
+      return true
+    return Boolean(lastActive) && Number(lastActive) > Number(expired.lastActiveTimestamp || expired.firstFoundTimestamp || 0)
+  }
+
+  // expired: the host:mac of a device removed by expiry, read before its removal
+  async removeHost(mac, expired) {
+    // the teardown is queued, the device may have come back since its expiry. Only activity counts,
+    // as FireMain's own teardown briefly rewrites host:mac with spoofing fields only
+    if (expired && await this.isBackSinceExpiry(mac, expired)) {
+      log.info(`Device ${mac} is back since its expiry, skipping its teardown`)
+      return
+    }
+    // a host dropped from hostsdb keeps its instance, and loading it from redis would map its
+    // possibly stale address in hostsdb again
+    let host = this.getHostFastByMAC(mac) || Host.getInstance(mac)
+    log.info('Removing host cache', mac)
+    if (!host)
+      host = await this.getHostAsync(mac, true); // do not create env for host as it will be destroyed soon
+    // FireMain may never have loaded an expired device, whose policy, hosts file and address
+    // mappings still need the teardown
+    if (!host && expired && f.isMain())
+      host = new Host(Host.parse(expired), true)
+    if (!host) {
+      // other processes hold nothing for an expired device they never loaded
+      log.verbose(`Cannot find host with MAC address: ${mac}`);
+      return;
+    }
+
+    // a stale address may already map to the device that took it over
+    if (this.hostsdb[`host:ip4:${host.o.ipv4Addr}`] === host) {
+      delete this.hostsdb[`host:ip4:${host.o.ipv4Addr}`]
+      log.info('Removing host cache', host.o.ipv4Addr)
+    }
+    if (Array.isArray(host.ipv6Addr)) {
+      host.ipv6Addr.forEach(ip6 => {
+        if (this.hostsdb[`host:ip6:${ip6}`] !== host) return
+        log.info('Removing host cache', ip6)
+        delete this.hostsdb[`host:ip6:${ip6}`]
+      })
+    }
+    delete this.hostsdb[`host:mac:${mac}`]
+
+    this.hosts.all = this.hosts.all.filter(host => host.o.mac != mac)
+    await host.destroy().catch((err) => {
+      log.error(`Failed to destroy device ${mac}`, err.message);
+    });
+  }
+
   async createHost(o, noWrite = false) {
     let host = await this.getHostAsync(o.mac)
     if (host) {
@@ -2125,14 +2309,38 @@ module.exports = class HostManager extends Monitorable {
       return host
     }
 
-    host = new Host(o)
-    !noWrite && await host.save()
+    // a removed device whose queued teardown has not run yet keeps its instance, which the
+    // constructor would return as is, old timestamps included
+    host = Host.getInstance(o.mac)
+    if (host) {
+      log.info('createHost: instance still held', o.mac)
+      await host.update(o, false, !noWrite)
+    } else {
+      host = new Host(o)
+      !noWrite && await host.save()
+    }
 
     this.hostsdb[`host:mac:${o.mac}`] = host
-    this.hosts.all.push(host);
+    const index = this.hosts.all.findIndex(h => h.o.mac === o.mac)
+    if (index == -1)
+      this.hosts.all.push(host);
+    else
+      this.hosts.all[index] = host;
 
     this.syncV6DB(host)
     return host
+  }
+
+  // maps ipv4 to host in hostsdb. host.o may already hold the new address when this runs
+  // (Host.onUpdate), so the previous one is found in hostsdb instead of on the host
+  syncV4DB(host, ipv4) {
+    if (!host || !ipv4) return
+    const key = `host:ip4:${ipv4}`
+    for (const k of Object.keys(this.hostsdb)) {
+      if (k !== key && k.startsWith('host:ip4:') && this.hostsdb[k] === host)
+        delete this.hostsdb[k]
+    }
+    this.hostsdb[key] = host
   }
 
   syncV6DB(host) {
@@ -2200,6 +2408,39 @@ module.exports = class HostManager extends Monitorable {
     return false;
   }
 
+  // devices kept visible however long they have been inactive: port forward targets, DHCP
+  // reservations, APC assets, and pinned devices when includePinned is set
+  // strict: throw when the APC assets cannot be read instead of leaving them out
+  async getAlwaysVisibleMACs(portforwardConfig, includePinned, strict = false) {
+    const macs = new Set()
+    if (portforwardConfig && Array.isArray(portforwardConfig.maps))
+      portforwardConfig.maps.forEach(p => macs.add(p.toMac))
+
+    for (const mac of await rclient.smembersAsync(Constants.REDIS_KEY_HOST_DHCPCONF))
+      macs.add(mac)
+
+    if (includePinned)
+      for (const mac of await rclient.smembersAsync(Constants.REDIS_KEY_HOST_PINNED))
+        macs.add(mac)
+
+    if (platform.isFireRouterManaged()) {
+      try {
+        const networkConfig = await FireRouter.getConfig();
+        const assets = _.get(networkConfig, ["apc", "assets"]);
+        if (_.isObject(assets)) {
+          for (const assetMac of Object.keys(assets)) {
+            if (hostTool.isMacAddress(assetMac))
+              macs.add(assetMac.toUpperCase());
+          }
+        }
+      } catch (err) {
+        log.error("Failed to get APC assets from FireRouter config", err.message);
+        if (strict) throw err
+      }
+    }
+    return macs
+  }
+
   // super resource-heavy function, be careful when calling this
   async getHostsAsync(options = {}) {
     log.verbose("getHosts: started");
@@ -2233,33 +2474,10 @@ module.exports = class HostManager extends Monitorable {
       const visibleMACs = new Set()
       for (const mac of await hostTool.getMACsByTime(inactiveTS))
         visibleMACs.add(mac)
-      if (portforwardConfig && Array.isArray(portforwardConfig.maps))
-        portforwardConfig.maps.forEach(p => visibleMACs.add(p.toMac))
-
-      for (const mac of await rclient.smembersAsync(Constants.REDIS_KEY_HOST_DHCPCONF))
+      for (const mac of await this.getAlwaysVisibleMACs(portforwardConfig, includePinnedHosts))
         visibleMACs.add(mac)
 
-      if (includePinnedHosts)
-        for (const mac of await rclient.smembersAsync(Constants.REDIS_KEY_HOST_PINNED))
-          visibleMACs.add(mac)
-
-      if (platform.isFireRouterManaged()) {
-        try {
-          const networkConfig = await FireRouter.getConfig();
-          const assets = _.get(networkConfig, ["apc", "assets"]);
-          if (_.isObject(assets)) {
-            for (const assetMac of Object.keys(assets)) {
-              if (hostTool.isMacAddress(assetMac))
-                visibleMACs.add(assetMac.toUpperCase());
-            }
-          }
-        } catch (err) {
-          log.error("Failed to get APC assets from FireRouter config", err.message);
-        }
-      }
-
-      // TODO: replace getAllMACs with getMACsByTime(0) after a year of 1.981
-      const MACs = includeInactiveHosts ? new Set(await hostTool.getAllMACs()) : visibleMACs
+      const MACs = includeInactiveHosts ? new Set(await hostTool.getMACsByTime(0)) : visibleMACs
       this._totalHosts = MACs.size;
       let multiarray = [];
       for (const mac of MACs) {
@@ -2497,36 +2715,44 @@ module.exports = class HostManager extends Monitorable {
         default:
           return;
       }
-      await iptc.addRule(new Rule('mangle').chn('FW_QOS_GLOBAL_FALLBACK').opr('-F'));
-      await iptc.addRule(new Rule('mangle').fam(6).chn('FW_QOS_GLOBAL_FALLBACK').opr('-F'));
-      const wanConfs = _.isObject(policy) && policy.wanConfs || {};
-      const wanType = sysManager.getWanType();
-      const primaryWanIntf = sysManager.getPrimaryWanInterface();
-      const primaryWanUUID = primaryWanIntf && primaryWanIntf.uuid;
-      if (platform.isFireRouterManaged()) {
-        for (const wanIntf of sysManager.getWanInterfaces()) {
-          const uuid = wanIntf.uuid;
-          if (_.has(wanConfs, uuid))
-            await this.qos(wanConfs[uuid], uuid);
-          else {
-            // use global config as a fallback for primary WAN or all wans in load balance mode
-            if (uuid === primaryWanUUID || wanType === Constants.WAN_TYPE_LB)
-              await this.qos(policy, uuid)
+      // FW_QOS_GLOBAL_FALLBACK is rebuilt as flush-then-append with awaits in between, so two
+      // concurrent runs interleave into flush/flush/append/append and duplicate every rule. The
+      // callers are not serialized with each other (one firerouter reload emits
+      // MSG_SYS_NETWORK_INFO_RELOADED twice, and PolicyManager applies policies in parallel), so
+      // this has to be guarded here rather than at any single call site. Only the global branch
+      // takes the lock, the per-wan branch above is re-entered below while it's still held.
+      await lock.acquire("LOCK_QOS_GLOBAL", async () => {
+        await iptc.addRule(new Rule('mangle').chn('FW_QOS_GLOBAL_FALLBACK').opr('-F'));
+        await iptc.addRule(new Rule('mangle').fam(6).chn('FW_QOS_GLOBAL_FALLBACK').opr('-F'));
+        const wanConfs = _.isObject(policy) && policy.wanConfs || {};
+        const wanType = sysManager.getWanType();
+        const primaryWanIntf = sysManager.getPrimaryWanInterface();
+        const primaryWanUUID = primaryWanIntf && primaryWanIntf.uuid;
+        if (platform.isFireRouterManaged()) {
+          for (const wanIntf of sysManager.getWanInterfaces()) {
+            const uuid = wanIntf.uuid;
+            if (_.has(wanConfs, uuid))
+              await this.qos(wanConfs[uuid], uuid);
+            else {
+              // use global config as a fallback for primary WAN or all wans in load balance mode
+              if (uuid === primaryWanUUID || wanType === Constants.WAN_TYPE_LB)
+                await this.qos(policy, uuid)
+            }
           }
         }
-      }
-      
-      if (!state) {
-        await platform.setQoSBandwidth(Constants.QOS_MAX_BANDWIDTH_MBPS, Constants.QOS_MAX_BANDWIDTH_MBPS);
-      } else {
-        const appConfs = await this.getAppConfs();
-        this.app(appConfs).catch((err) => {
-          log.error(`Failed to set app qos bandwidth`, err.message);
-        });
-      }
-      await this.setupDefaultQosAutoRules();
-      await this.setupDscpOverride();
-      await platform.switchQoS(state, qdisc);
+
+        if (!state) {
+          await platform.setQoSBandwidth(Constants.QOS_MAX_BANDWIDTH_MBPS, Constants.QOS_MAX_BANDWIDTH_MBPS);
+        } else {
+          const appConfs = await this.getAppConfs();
+          this.app(appConfs).catch((err) => {
+            log.error(`Failed to set app qos bandwidth`, err.message);
+          });
+        }
+        await this.setupDefaultQosAutoRules();
+        await this.setupDscpOverride();
+        await platform.switchQoS(state, qdisc);
+      });
     } 
   }
 
@@ -2619,56 +2845,57 @@ module.exports = class HostManager extends Monitorable {
     if (!policy) {
       return;
     }
-    //following part should be executed when app conf changes or WAN changes
-    //only set the speed limit base on config when qos is adaptive mode otherwise set to max speed
+    // serialize with concurrent callers: app() is reached from the policy apply path, from the
+    // MSG_SYS_NETWORK_INFO_RELOADED handler and from qos() itself, and overlapping runs race on
+    // setQoSBandwidth, leaving whichever happens to finish last in effect.
+    await lock.acquire("LOCK_QOS_APP", async () => {
+      //following part should be executed when app conf changes or WAN changes
+      //only set the speed limit base on config when qos is adaptive mode otherwise set to max speed
 
-    // get current qos mode
-    const qosConfs = await this.getQosConfs();
-    if (!qosConfs || !qosConfs.state || qosConfs.mode !== Constants.QOS_MODE_ADAPTIVE) {
-      log.info("Set app Qos to max speed since qos is not in adaptive mode");
-      await platform.setQoSBandwidth(Constants.QOS_MAX_BANDWIDTH_MBPS, Constants.QOS_MAX_BANDWIDTH_MBPS);
-      return;
-    }
+      // get current qos mode
+      const qosConfs = await this.getQosConfs();
+      if (!qosConfs || !qosConfs.state || qosConfs.mode !== Constants.QOS_MODE_ADAPTIVE) {
+        log.info("Set app Qos to max speed since qos is not in adaptive mode");
+        await platform.setQoSBandwidth(Constants.QOS_MAX_BANDWIDTH_MBPS, Constants.QOS_MAX_BANDWIDTH_MBPS);
+        return;
+      }
 
-    // for load balance mode, set the speed rate limit to sum of all WANs
-    // for failover mode, set the speed to primary WAN only
-    // const appConfs = await this.getAppConfs();
-    const wanType = sysManager.getWanType();
-    const bandwidth = policy && policy.bandwidth || {};
-    let uploadSpeed = parseInt(bandwidth.upload) || 0;
-    let downloadSpeed = parseInt(bandwidth.download) || 0;
-    if (bandwidth.wanConfs) {
-      let totalUpload = 0;
-      let totalDownload = 0;
-      const activeWanIntf = sysManager.getDefaultWanInterface();
-      const activeWanUUID = activeWanIntf && activeWanIntf.uuid;
-      for (const [wanId, wanConf] of Object.entries(bandwidth.wanConfs)) {
-        if (wanType === Constants.WAN_TYPE_FAILOVER) {
-          if (wanId === activeWanUUID) {
+      // for load balance mode, set the speed rate limit to sum of all WANs
+      // for failover mode, set the speed to primary WAN only
+      // const appConfs = await this.getAppConfs();
+      const wanType = sysManager.getWanType();
+      const bandwidth = policy && policy.bandwidth || {};
+      let uploadSpeed = parseInt(bandwidth.upload) || 0;
+      let downloadSpeed = parseInt(bandwidth.download) || 0;
+      if (bandwidth.wanConfs) {
+        let totalUpload = 0;
+        let totalDownload = 0;
+        const activeWanIntf = sysManager.getDefaultWanInterface();
+        const activeWanUUID = activeWanIntf && activeWanIntf.uuid;
+        // a load_balance backup is the default WAN only while it carries all traffic alone, like the active primary_standby WAN
+        const backupInUse = wanType === Constants.WAN_TYPE_LB && activeWanIntf && activeWanIntf.backup === true;
+        if (wanType === Constants.WAN_TYPE_FAILOVER || wanType === Constants.WAN_TYPE_SINGLE || backupInUse) {
+          if (_.has(bandwidth.wanConfs, activeWanUUID)) {
+            const wanConf = bandwidth.wanConfs[activeWanUUID];
             totalUpload = parseInt(wanConf.upload) || 0;
             totalDownload = parseInt(wanConf.download) || 0;
-            break;
-          }
-        } else if (wanType === Constants.WAN_TYPE_SINGLE) {
-          if (wanId === activeWanUUID) {
-            totalUpload = parseInt(wanConf.upload) || 0;
-            totalDownload = parseInt(wanConf.download) || 0;
-            break;
           }
         } else if (wanType === Constants.WAN_TYPE_LB) {
-          const intf = sysManager.getInterfaceViaUUID(wanId);
-          if (!intf || intf.type !== "wan" || !intf.ready)
-            continue;
-          totalUpload += parseInt(wanConf.upload) || 0;
-          totalDownload += parseInt(wanConf.download) || 0;
+          for (const [wanId, wanConf] of Object.entries(bandwidth.wanConfs)) {
+            const intf = sysManager.getInterfaceViaUUID(wanId);
+            if (!intf || intf.type !== "wan" || !intf.ready || intf.backup === true)
+              continue;
+            totalUpload += parseInt(wanConf.upload) || 0;
+            totalDownload += parseInt(wanConf.download) || 0;
+          }
         }
+        uploadSpeed = totalUpload;
+        downloadSpeed = totalDownload;
       }
-      uploadSpeed = totalUpload;
-      downloadSpeed = totalDownload;
-    }
-    log.info(`Set app QoS bandwidth to upload: ${uploadSpeed} mbps, download: ${downloadSpeed} mbps`);
+      log.info(`Set app QoS bandwidth to upload: ${uploadSpeed} mbps, download: ${downloadSpeed} mbps`);
 
-    await platform.setQoSBandwidth(uploadSpeed, downloadSpeed);
+      await platform.setQoSBandwidth(uploadSpeed, downloadSpeed);
+    });
   }
 
   async aclTimer(policy = {}) {
@@ -2823,6 +3050,25 @@ module.exports = class HostManager extends Monitorable {
     }
   }
 
+  /// return a list of profile id of every enabled VPN client, kill switch or not. Route rules with
+  /// routeType=hard block on disconnect regardless of strictVPN, so OSI matches them against this.
+  getAllActiveVPNClients(policy) {
+    const list = [];
+    const multiClients = policy.multiClients;
+    if (_.isArray(multiClients)) {
+      for (const client of multiClients) {
+        if (!client.state)
+          continue;
+        const type = client.type;
+        const profileId = client[type] && client[type].profileId;
+        if (profileId)
+          list.push(profileId);
+      }
+    }
+
+    return list;
+  }
+
   /// return a list of profile id
   async getAllActiveStrictVPNClients(policy) {
     const list = [];
@@ -2935,6 +3181,31 @@ module.exports = class HostManager extends Monitorable {
 
   getPolicyFast() {
     return this.policy;
+  }
+
+  // where new-device quarantine applies: the quarantine groups, and for each quarantine-on network
+  // its group (the network switch wins over the system switch). Empty while the feature is off.
+  // Only networks whose devices the box discovers are covered (o.monitoring, which is not the
+  // Monitoring switch): elsewhere no decision ever runs, so a device would stay blocked. VPN networks
+  // are left out because their clients have no MAC. The Monitoring switch is not read: as for a
+  // group's own rules, acl_off_set stops enforcement where it is off
+  getNewDeviceTagConfig() {
+    const tagUids = new Set();
+    const networks = {};
+    if (!fc.isFeatureOn('new_device_tag'))
+      return { tagUids, networks };
+    const systemPolicy = this.policy && this.policy.newDeviceTag || {};
+    for (const network of Object.values(NetworkProfileManager.networkProfiles)) {
+      if (network.o.monitoring !== true || network.isVPNInterface())
+        continue;
+      const networkPolicy = network.policy && network.policy.newDeviceTag || {};
+      const policy = networkPolicy.state && networkPolicy || systemPolicy.state && systemPolicy || null;
+      if (!policy || !policy.tag)
+        continue;
+      tagUids.add(String(policy.tag));
+      networks[network.getUniqueId()] = String(policy.tag);
+    }
+    return { tagUids, networks };
   }
 
   getActiveHosts() {

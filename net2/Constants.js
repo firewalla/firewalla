@@ -58,6 +58,10 @@ module.exports = {
   REDIS_KEY_LOCAL_DOMAIN_SUFFIX: "local:domain:suffix",
   REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD: "local:domain:no_forward",
   REDIS_KEY_ETH_INFO: "sys:ethInfo",
+  // where each ethernet port's counters start from for the app, i.e. what the last Reset Stats
+  // set aside, plus when it happened. A key of its own because SysInfo ships sys:ethInfo as it
+  // stands and the cloud keeps reading the lifetime totals there
+  REDIS_KEY_ETH_INFO_BASE: "sys:ethInfo:base",
   REDIS_KEY_APP_TIME_USAGE_APPS: "app_time_usage_apps",
   REDIS_KEY_APP_TIME_USAGE_CATEGORY: "app_time_usage_category",
   REDIS_KEY_RUN_REBOOT: "run:reboot",
@@ -80,6 +84,7 @@ module.exports = {
   REDIS_KEY_HOST_DHCPCONF: 'host:dhcpconf:mac',
   REDIS_KEY_WIRELESS_TAG_CANDIDATE: "wireless_tag_candidate:", // wireless_tag_candidate:${mac}
   REDIS_KEY_WIRELESS_AUTO_GROUP: "wireless_auto_group:", // wireless_auto_group:${mac}
+  REDIS_KEY_RADIUS_EVENTS: "event:radius", // zset of radius event json, score is ts in seconds
   REDIS_KEY_POLICY_DISTURB_CLOUD_CONFIG: "policy_disturb_cloud_config",
   REDIS_KEY_POLICY_DISTURB_CONFIG: "policy_disturb_config",
   // local redis cache of whatever the cloud hashset below returned
@@ -92,6 +97,14 @@ module.exports = {
   REDIS_KEY_BLOCK_STATS_AGGR_INDEX: "blockStatsAggr:index",
   // index of the older per-device blockStats::<ts> buckets, no longer written, only trimmed
   REDIS_KEY_BLOCK_STATS_INDEX: "blockStats:index",
+  // time series key prefix of a block stats aggrCounter, followed by its counter key, e.g. block::country::RU
+  TS_KEY_BLOCK_STATS_AGGR_COUNTER_PREFIX: "blockStatsAggrCounter:",
+  // zset of the aggrCounter keys hit in the last 7 days, score = the last hit ts
+  REDIS_KEY_BLOCK_STATS_AGGR_COUNTER_INDEX: "blockStatsAggrCounter:index",
+  // local redis cache of whatever the cloud hashset below returned
+  REDIS_KEY_BLOCK_ALARM_CLOUD_CONFIG: "block_alarm_cloud_config",
+  // NOT a redis key - the name of the cloud hashset fetched via bone.hashsetAsync
+  KEY_BLOCK_ALARM_CONFIG: "block_alarm_config",
   // local redis cache of whatever the cloud hashset below returned
   REDIS_KEY_EVENT_SUMMARY_CLOUD_CONFIG: "event_summary_cloud_config",
   // NOT a redis key - the name of the cloud hashset fetched via bone.hashsetAsync
@@ -110,6 +123,14 @@ module.exports = {
   REDIS_KEY_EVENT_CLASSIFIER_CLOUD_CONFIG: "event_classifier_cloud_config",
   // NOT a redis key - the name of the cloud hashset fetched via bone.hashsetAsync
   KEY_EVENT_CLASSIFIER_CONFIG: "event_classifier_config",
+  // local redis cache of whatever the cloud hashset below returned
+  REDIS_KEY_INVALID_CERT_IGNORED_ISSUERS_CLOUD_CONFIG: "invalid_cert_ignored_issuers_cloud_config",
+  // NOT a redis key - the name of the cloud hashset fetched via bone.hashsetAsync, a JSON array of DN strings
+  KEY_INVALID_CERT_IGNORED_ISSUERS: "invalid_cert_ignored_issuers",
+  // local redis cache of whatever the cloud hashset below returned
+  REDIS_KEY_INVALID_CERT_ISSUER_BLACKLIST_CLOUD_CONFIG: "invalid_cert_issuer_blacklist_cloud_config",
+  // NOT a redis key - the name of the cloud hashset fetched via bone.hashsetAsync, a JSON array of DN strings
+  KEY_INVALID_CERT_ISSUER_BLACKLIST: "invalid_cert_issuer_blacklist",
   REDIS_KEY_NOISE_DOMAIN_CLOUD_CONFIG: "noise_domain_cloud_config",
   REDIS_KEY_NOISE_DOMAIN_CONFIG: "noise_domain",
   REDIS_KEY_FLOW_SIGNATURE_CLOUD_CONFIG: "flow_signature_cloud_config",
@@ -117,6 +138,7 @@ module.exports = {
   REDIS_KEY_MSP_DATA: "ext.guardian.data",
   REDIS_KEY_DATA_PLAN_SETTINGS: "sys:data:plan",
   REDIS_KEY_MSP_SYNC_OPS: "msp_sync_ops",
+  REDIS_KEY_EID_BLACKLIST: "sys:eid:blacklist",
 
   REDIS_CHANNEL_FLOW_BLOCK: "flow:block",
 
@@ -126,6 +148,8 @@ module.exports = {
   REDIS_HKEY_CONN_APID: "apid", // allow rule id
   REDIS_HKEY_CONN_RPID: "rpid", // route rule id
   REDIS_HKEY_CONN_DPID: "dpid", // disturb rule id
+  REDIS_HKEY_CONN_BPID: "bpid", // block rule id; presence flags the 5-tuple as blocked
+  REDIS_HKEY_CONN_BPID_TS: "bpidts", // epoch seconds bpid was last (re)written; ages the marker off its own write time
 
   NO_LIMIT_HIGH_PRIO_CLASS_ID: 0x1001,
   NO_LIMIT_REG_PRIO_CLASS_ID: 0x1002,
@@ -246,6 +270,13 @@ module.exports = {
   POLICY_EXTRA_TIME_LIMIT_MODE_MANUAL: "manual",
 
   GLOBAL_ALLOW_DOMAIN_RULE_HIT: -2,
+
+  // time series granularities, part of the timedTraffic:<key>:<granularity>:<ts> redis keys
+  TS_GRAN_1MINUTE: "1minute",
+  TS_GRAN_15MINUTES: "15minutes",
+  TS_GRAN_1HOUR: "1hour",
+  TS_GRAN_1DAY: "1day",
+  TS_GRAN_1MONTH: "1month",
 
   // a plain file name: no path separators, so a value matching this cannot leave the directory it
   // is resolved against. use it wherever an untrusted value becomes a path component
