@@ -38,6 +38,7 @@ const Samba = require('../extension/samba/samba.js');
 const samba = new Samba();
 
 const HostManager = require('../net2/HostManager.js');
+const Host = require('../net2/Host.js');
 
 const sysManager = require('../net2/SysManager.js');
 
@@ -321,7 +322,7 @@ class DeviceHook extends Hook {
           if (!enrichedHost.sambaName && host.ipv4Addr) {
             let sambaName = await samba.getSambaName(host.ipv4Addr);
             if (sambaName)
-              enrichedHost.sambaNname = sambaName;
+              enrichedHost.sambaName = sambaName;
             enrichedHost.bnameCheckTime = Math.floor(new Date() / 1000);
           }
 
@@ -514,6 +515,9 @@ class DeviceHook extends Hook {
           // Another issue in this scenario is that this could mess up flow-device mappings
           // which could only be fix once flow is associated with mac address
           await hostTool.removeDupIPv4FromMacEntry(event.oldMac, host.ipv4Addr, host.mac);
+          const oldHost = Host.getInstance(event.oldMac);
+          if (oldHost)
+            oldHost.releaseIPv4(host.ipv4Addr);
 
           const hostManager = new HostManager();
           const h = await hostManager.getHostAsync(host.mac)
