@@ -20,6 +20,139 @@
 : ${FIREWALLA_HOME:='/home/pi/firewalla'}
 : ${FIREWALLA_TMP:='/home/pi/tmp'}
 
+# one list for every key-name rule below, matched case-insensitively
+SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer|mfaSeed'
+
+# a new file or dir takes its intended name only if nothing (file, dir or link) holds it yet
+takeName() {
+  { [ -e "$2" ] || [ -L "$2" ]; } && return 1
+  mv "$1" "$2"
+}
+
+# a truncated file ends in part of a line, which may stop inside a value no rule can close
+dropPartialLine() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -n "$(tail -c 1 "$1")" ] && sed -i '$d' "$1"
+}
+
+# one file at a time, as gzip stops the whole batch at a truncated file; what a truncated
+# file yields is kept and scrubbed, and no .gz is shipped either way
+gunzipEach() {
+  local f o t d
+  sudo find . -type f -name "*.gz" -print0 | while IFS= read -r -d '' f; do
+    o="${f%.gz}"
+    # into a new file, never through a link or over a file already there
+    if t=$(mktemp "$o.XXXXXX"); then
+      # a .tar is cut short member by member when it is unpacked; anything else loses its partial last line
+      sudo gzip -dc "$f" > "$t" || case "$o" in *.tar) ;; *) dropPartialLine "$t" ;; esac
+      # a taken name: same name in a new dir, so a .tar is still unpacked and a .log still read as one
+      takeName "$t" "$o" || { d=$(mktemp -d "$o.XXXXXX") && mv "$t" "$d/${o##*/}"; }
+    fi
+    sudo rm -f "$f"
+  done
+}
+
+expandArchives() {
+  local t d m
+  gunzipEach
+  # a nested bundle (AP_<mac>.tar) is scrubbed as files; a truncated one keeps the members it holds
+  sudo find . -type f -name "*.tar" -print0 | while IFS= read -r -d '' t; do
+    # into a new dir, never through a link or into a dir already there
+    if d=$(mktemp -d "${t%.tar}.XXXXXX"); then
+      tar -xf "$t" -C "$d"; m=$?
+      # a device's bundle has no use for links, and they would point outside the staging dir
+      find "$d" -type l -delete 2>/dev/null
+      if [ $m -ne 0 ]; then
+        # the last member listed is the one cut short; a cut .gz member is handled when it is gunzipped
+        m=$(tar -tf "$t" 2>/dev/null | tail -n 1); m=${m#/}
+        case "/$m/" in */../*|*.gz/) ;; *) [ -n "$m" ] && dropPartialLine "$d/$m" ;; esac
+      fi
+      rmdir "$d" 2>/dev/null || takeName "$d" "${t%.tar}"
+    fi
+    sudo rm -f "$t"
+  done
+  gunzipEach
+}
+
+# one sudo for many files (a sudo call costs up to ~0.1 s on some boxes), still one sed per file:
+# a file sed fails or stalls on is left out of the bundle, never shipped unscrubbed;
+# the arguments are the sed commands, one per line of the script
+sedEach() {
+  local prog
+  # outside the bundle; without it nothing can be scrubbed, so the files are left out
+  if ! prog=$(mktemp -p "$FIREWALLA_TMP") || ! printf '%s\n' "$@" > "$prog"; then
+    echo "techsupport: no sed script, files to scrub left out"
+    xargs -0 -r sudo rm -f
+    return
+  fi
+  # bytes, not UTF-8: faster, and a line with invalid UTF-8 still matches
+  xargs -0 -r sudo env LC_ALL=C bash -c '
+    p=$1; shift
+    for f; do
+      timeout 120 sed -i -E -f "$p" "$f" && continue
+      echo "techsupport: could not scrub ${f#./}, left out"
+      rm -f "$f" "$(dirname "$f")"/sed??????
+    done' _ "$prog"
+  rm -f "$prog"
+}
+
+scrubLogs() {
+  # firereset logs each BLE segment, which can split a value across lines, so its payload goes;
+  # the assembled payload is logged again in one piece and left to the key-name rules
+  sudo find . -type f -name "firereset*.log*" -print0 | sedEach \
+    's/("payload"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)*("|$)/\1******\3/g' \
+    's/(Invalid token from app:[[:space:]]+)[^[:space:]]+/\1******/'
+
+  # PEM rules first, the key-name rule would remove the BEGIN marker; one key body per match, so text between two keys on a line stays
+  local rules=(
+    's/(-----BEGIN [A-Z ]*PRIVATE KEY-----)([^-]|-[^-])*(-----END [A-Z ]*PRIVATE KEY-----)/\1******\3/g'
+    '/-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*$/,/-----END [A-Z ]*PRIVATE KEY-----/ s/^([[:space:]]*(\x1b\[[0-9;]*m)?\x27)[A-Za-z0-9+\/=]+([[:blank:]]*(\\r)?\\n\x27(\x1b\[[0-9;]*m)? \+)$/\1******\3/'
+    # pretty JSON, one entry per line and a closing bracket on a line of its own:
+    # dynamicVlan.mapping keys are the wifi passwords (vlan kept), psks values are passwords
+    '/"mapping"[[:space:]]*:[[:space:]]*\{[[:space:]]*$/,/^[[:space:]]*\},?[[:space:]]*$/ s/^([[:space:]]*)"([^"\\]|\\.)*"([[:space:]]*:[[:space:]]*[0-9]+)/\1"******"\3/'
+    '/"psks"[[:space:]]*:[[:space:]]*[{[][[:space:]]*$/,/^[[:space:]]*[]}],?[[:space:]]*$/ { s/^([[:space:]]*"([^"\\]|\\.)*"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"******"/; s/^([[:space:]]*)"([^"\\]|\\.)*"([[:space:]]*,?[[:space:]]*)$/\1"******"\3/ }'
+    # 802.11r key holder lists end with the shared key; no key name on the line
+    's/^([[:space:]]*list[[:space:]]+r[01]kh[[:space:]]+\x27.*[[:space:]])[^[:space:]\x27]+\x27/\1******\x27/'
+    # every rule below needs a key name on the line, and most log lines have none
+    '/(KEYS|PRIVATE KEY)/I!b'
+  )
+  # util.inspect quotes with ', then " or ` by what the string holds (\ escapes inside); rust Debug Some("value")
+  local q r
+  for q in "'" '"' '`'; do
+    r='s/((^|[[:space:]])(KEYS):[[:space:]]*(Some\()?(\x1b\[[0-9;]*m)?@Q@)([^@Q@\\]|\\.)*(@Q@(\x1b\[[0-9;]*m)?)/\1******\7/gI'
+    rules+=("${r//@Q@/$q}")
+  done
+  rules+=(
+    # JSON, the value may hold escapes like \" or \/
+    's/("(KEYS)"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)*"/\1******"/gI'
+    's/("(KEYS)"[[:space:]]*:[[:space:]]*\x27)([^\x27\\]|\\.)*\x27/\1******\x27/gI'
+    's/("psks"[[:space:]]*:[[:space:]]*\[)([[:space:]]*"([^"\\]|\\.)*"[[:space:]]*,?)*[[:space:]]*\]/\1"******"]/gI'
+    # JSON escaped 5 or more times is not parsed: from a secret key or psks on, the rest of the line goes
+    '/\\"/ s/(^|[^\\])(\\{31}\\*"(KEYS|psks)\\+"[[:space:]]*:).*/\1\2******/I'
+    # AP bundle: uci options (a quote inside the value is spliced in, so the rest of the line goes),
+    # pskhash comments, KEY=value env lines (not public keys)
+    's/^([[:space:]]*option[[:space:]]+(KEYS)[[:space:]]+).*/\1\x27******\x27/I'
+    's/^([[:space:]]*#?[[:space:]]*pskhash:[[:space:]]*).*/\1******/I'
+    '/^[[:space:]]*[A-Za-z0-9_]*(Public|PUBLIC|Pub|PUB)(Key|KEY)=/! s/^([[:space:]]*[A-Za-z0-9_]*(Key|KEY|Psk|PSK|Password|PASSWORD))=.*/\1=******/'
+    's/(\x27(PrivateKey|PresharedKey)[[:space:]]*=[[:space:]]*)[^\x27]*(\x27)/\1******\3/gI'
+  )
+  # JSON escaped n times (1..4): before a quote, a run of 2^(n+1)k + 2^n-1 backslashes ends the value,
+  # 2^(n+1)k + 2^(n+1)-1 is a quote inside it; fixed counts keep sed off backreferences, which can blow up
+  local n
+  for n in 1 2 3 4; do
+    for r in \
+      '/\\"/ s/(^|[^\\])((\\{@Q@}")(KEYS)\\{@Q@}"[[:space:]]*:[[:space:]]*\\{@Q@}")([^\\"]|\\+[^\\"]|(\\{@P@})*\\{@P1@}")*(\\{@P@})*\\{@Q@}"/\1\2******\3/gI' \
+      '/\\"/ s/(^|[^\\])((\\{@Q@}")psks\\{@Q@}"[[:space:]]*:[[:space:]]*\[)([[:space:]]*\\{@Q@}"([^\\"]|\\+[^\\"]|(\\{@P@})*\\{@P1@}")*(\\{@P@})*\\{@Q@}"[[:space:]]*,?)*[[:space:]]*\]/\1\2\3******\3]/gI'; do
+      r=${r//@Q@/$(( (1 << n) - 1 ))}; r=${r//@P1@/$(( (1 << (n + 1)) - 1 ))}; rules+=("${r//@P@/$(( 1 << (n + 1) ))}")
+    done
+  done
+  rules+=('/secret.*[=:]/d')
+  # every file whatever its name, so syslog, *.txt and unpacked AP files are covered; logs with NUL bytes too
+  sudo find . -type f ! -name dump.rdb -print0 | sedEach "${rules[@]//KEYS/$SECRET_KEYS}"
+
+  sudo find . -type f -name "*.conf" -print0 | sedEach \
+    's/((PrivateKey|PresharedKey)[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI'
+}
+
 dumpEssentialLogs() {
   ls -td1 /home/pi/logs/FireMon*.log |head -2 | xargs -i cp -p {} .
   ls -td1 /home/pi/logs/FireApi*.log |head -2 | xargs -i cp -p {} .
@@ -56,16 +189,18 @@ if [[ $1 == 'reset' ]]; then
   dumpEssentialLogs
 else
   top -n 3 -d 1 -b > top-output.txt
-  rsync -rlpt /home/pi/.firewalla ./ --exclude run/
+  # radius certs hold private keys and their passphrases
+  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/
   rsync -rlpt /home/pi/.router ./ --exclude run/ --exclude tmp/ --exclude config/sshd/keys
   # remove unnecessary files
   rm -f ./.sshpasswd
   rm -f ./.firewalla/run/ovpn_profile/*.password
   rm -r ./.firewalla/run/ovpn_profile/*.userpass
 
-  sed -i -E 's/^(\s*(user|password)) .*$/\1 ****/' .router/config/pppoe/*
-  sed -i -E 's/^(\s*(ssid|.*identity|.*password|psk|wep_key.|phase.|.*_passwd))=.*$/\1=****/' .router/config/wpa_supplicant/*
-  sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase))=.*$/\1=****/' .router/config/hostapd/*
+  # find -type f: sed -i stops at a directory in its file list, and hostapd keeps per-band confs in subdirectories
+  find .router/config/pppoe -type f -exec sed -i -E 's/^(\s*(user|password)) .*$/\1 ****/' {} +
+  find .router/config/wpa_supplicant -type f -exec sed -i -E 's/^(\s*(ssid|.*identity|.*password|psk|wep_key.|phase.|.*_passwd))=.*$/\1=****/' {} +
+  find .router/config/hostapd -type f -exec sed -i -E 's/^(\s*(ssid.*|wpa_psk|wpa_passphrase|sae_password|wep_key[0-3]))=.*$/\1=****/' {} +
 
   if [ -z "$1" ]; then
     echo 'dumping redis ... '
@@ -84,37 +219,8 @@ else
   cp -rfp /home/pi/.forever/* .
   cp  /log/redis/redis-server.log .
   timeout 40 /home/pi/firewalla/scripts/sanity_check.sh > scc.log
-  (curl -s "http://localhost:8837/v1/config/active" | jq 'del(.interface.pppoe.pppoe0.password, .interface.pppoe.pppoe1.password, .interface.wlan.wlan0.wpaSupplicant, .interface.wlan.wlan1.wpaSupplicant, .hostapd.wlan0.params.ssid, .hostapd.wlan0.params.wpa_passphrase, .hostapd.wlan1.params.ssid, .hostapd.wlan1.params.wpa_passphrase, .apc.profile[]?.key, .apc.assets_template.ap_default.wifiNetworks[]?.aliasSSIDs[]?.password)' | cat) &> frcc.log
-
-  # unzip all gz tar.gz files
-  find . -type f -name "*.gz" -exec sudo gunzip {} +
-
-  # remove sensitive data from logs
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/([[:space:]](password|key|privateKey|privKey|secret|psk|wpa_passphrase|passwd|passhash|user_password|pass):[[:space:]]*(\x1b\[[0-9;]*m)?[\x27"])([^\x27"]*)([\x27"](\x1b\[[0-9;]*m)?)/\1******\5/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/(("password"|"key"|"privateKey"|"privKey"|"secret"|"psk"|"wpa_passphrase"|"passwd"|"passhash"|"user_password"|"pass"):\s*[\x27"])([^\x27"]*)([\x27"])/\1******\4/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i -E '
-  s/\\"(privateKey|privKey|key|password|secret|psk|passwd|passhash|user_password|pass)\\"\s*:\s*\\"([^\\"]+)\\"\s*/\\"\1\\":\\"******\\"/gI
-  ' {} +
-
-  find . -type f -name "*.conf" -exec sudo sed -i -E '
-  s/(PrivateKey[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" \) -exec sudo sed -i -E '
-  s/('\''PrivateKey[[:space:]]*=[[:space:]]*)[^'\'']*('\'')/\1******\2/gI
-  ' {} +
-
-  find . -type f -name "*.log" -exec sudo sed -i -E '
-  s/(password:[[:space:]]*Some\(")[^"]+("\))/\1*****\2/gI
-  ' {} +
-
-  find . -type f \( -name "*.log" -o -name "*.json" -o -name "*.conf" -o -path "./*/config/*" \) -exec sudo sed -i '/secret.*[=:]/d' {} +
+  # drop secret fields by name at any depth (same names as keysToRedact in util/util.js), any wlan or hostapd interface
+  (curl -s "http://localhost:8837/v1/config/active" | jq 'del(.hostapd[]?.params?.ssid, .interface.wlan[]?.wpaSupplicant) | del(.. | objects | (.password, .passwd, .passhash, .psk, .key, .psks, .secret, .private_key_pass, .privateKey, .presharedKey, .keypass, .serverKey, .serverCA, .pass, .ddnsToken, .jwtToken, .token, .bearer, .wpa_passphrase, .wpa_psk, .sae_password, .wep_key0, .wep_key1, .wep_key2, .wep_key3, .auth_server_shared_secret, .acct_server_shared_secret, .private_key_passwd))' | cat) &> frcc.log
 
   # save events
   redis-cli zrangebyscore event:log 0 inf > events_all.txt
@@ -125,6 +231,9 @@ else
   iwconfig > iwconfig.log
   iw dev wlan1 station dump > iw_station_dump.log
 fi
+# after everything is collected, so files written late in either branch are covered too
+expandArchives
+scrubLogs
 sudo chmod a+r *
 cd ..
 tar -zcvf support.tar.gz techsupport
