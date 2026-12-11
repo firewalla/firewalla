@@ -937,10 +937,35 @@
           "dedupBy": ["device.id", "finding.evidence.country"]
         },
         {
+          "name": "box_new_egress",
+          "match": { "finding.type": "box_new_egress" },
+          "action": "alarm",
+          "feature": "aca_box_egress",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.key"]
+        },
+        {
           "name": "drop_others",
           "match": {},
           "action": "drop"
         }
+      ]
+    },
+    "BoxEgressSensor": {
+      "refreshInterval": 300,
+      "knownServices": [
+        { "name": "firewalla cloud", "domains": ["firewalla.com", "firewalla.net", "firewalla.org", "encipher.io"], "protocols": ["tcp"], "ports": [80, 443] },
+        { "name": "firewalla upgrades on s3", "domains": ["fireupgrade.s3.amazonaws.com", "fireupgrade.s3.us-west-2.amazonaws.com", "firewalla-ap-update-xyz.s3.amazonaws.com", "firewalla-ap-update-xyz.s3.us-west-2.amazonaws.com"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "ubuntu updates", "domains": ["ubuntu.com", "canonical.com", "launchpad.net"], "protocols": ["tcp"], "ports": [80, 443] },
+        { "name": "docker", "domains": ["docker.com", "docker.io", "ecr.aws"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "npm", "domains": ["npmjs.org"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "ntp", "domains": ["pool.ntp.org", "ntp.ubuntu.com", "ntp-bootstrap.ubuntu.com"], "protocols": ["udp"], "ports": [123] },
+        { "name": "ntp key exchange (nts)", "domains": ["pool.ntp.org", "ntp.ubuntu.com", "ntp-bootstrap.ubuntu.com"], "protocols": ["tcp"], "ports": [4460] },
+        { "name": "github", "domains": ["github.com", "githubusercontent.com"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "public ip lookup", "domains": ["ipinfo.io", "ipify.org"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "public ip lookup over dns", "domains": ["opendns.com"], "protocols": ["udp"], "ports": [53] },
+        { "name": "wan check and dns over https", "domains": ["dns.google", "one.one.one.one", "cloudflare-dns.com"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "public resolvers, reached by address", "ips": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "208.67.222.222", "208.67.220.220", "223.5.5.5", "223.6.6.6", "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"], "ports": [53, 443, 853] }
       ]
     },
     "WireGuardPlugin": {},
@@ -1513,6 +1538,7 @@
     "aca_lan_new_contact": true,
     "aca_beacon": false,
     "aca_new_country": true,
+    "aca_box_egress": true,
     "new_device_tag": false,
     "dual_wan": true,
     "clash": false,
