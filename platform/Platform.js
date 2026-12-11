@@ -332,8 +332,15 @@ class Platform {
     }
   }
 
+  // ntpd platforms switch to chrony once scripts/chrony_nts.sh installs its unit, and back when it
+  // removes it; platform/platform.sh resolves NTP_SVC with the same test. A masked unit is a symlink
+  // to /dev/null, so it must be a regular file
   getNtpServiceName() {
-    return "ntp";
+    try {
+      return fs.statSync('/etc/systemd/system/chrony.service').isFile() ? "chrony" : "ntp";
+    } catch (err) {
+      return "ntp";
+    }
   }
 
   getDNSServiceName() {

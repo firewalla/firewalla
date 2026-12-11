@@ -10,3 +10,4 @@
 $NODE_VERSIONS_DIR/node-$NODE_UPGRADE_VERSION-linux-arm64.tar.xz /all/node/node-$NODE_UPGRADE_VERSION-linux-arm64.tar.xz 644 ':' '/home/pi/firewalla/scripts/install_node.sh $NODE_VERSIONS_DIR/node-$NODE_UPGRADE_VERSION-linux-arm64.tar.xz' '/home/pi/firewalla/scripts/install_node.sh --skip-check $NODE_VERSIONS_DIR/node-$NODE_UPGRADE_VERSION-linux-arm64.tar.xz'
 /home/pi/.firewalla/run/assets/vulcan /orange/vulcan 755 "sudo systemctl stop vulcan 2>/dev/null || true" "/home/pi/firewalla/scripts/install_vulcan.sh restart"
 /home/pi/.firewalla/run/assets/dnscrypt /all/dnscrypt/dnscrypt.aarch64 755 "/home/pi/firewalla/scripts/check_service_on_assets_update.sh stop dnscrypt" "/home/pi/firewalla/scripts/install_dnscrypt.sh"
+/home/pi/.firewalla/run/chrony.tar.gz /all/chrony/chrony.aarch64.tar.gz 644 ":" "/home/pi/firewalla/scripts/chrony_nts.sh install"
