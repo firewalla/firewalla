@@ -38,6 +38,7 @@ const LINES = {
   ntp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=5.161.94.12 sport=123 dport=123 [UNREPLIED] src=5.161.94.12 dst=${WAN} sport=123 dport=123`,
   quad9: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=9.9.9.9 sport=50003 dport=443 [UNREPLIED] src=9.9.9.9 dst=${WAN} sport=443 dport=50003`,
   ntpOtherPort: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=185.125.190.122 sport=48211 dport=123 [UNREPLIED] src=185.125.190.122 dst=${WAN} sport=123 dport=48211`,
+  dhcp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.203.1 sport=68 dport=67 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=67 dport=68`,
   whois: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.0.47.59 sport=50000 dport=43 [UNREPLIED] src=192.0.47.59 dst=${WAN} sport=43 dport=50000`,
   cloud: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=35.81.240.158 sport=50001 dport=443 [UNREPLIED] src=35.81.240.158 dst=${WAN} sport=443 dport=50001`,
   ipv6: `    [NEW] ipv6     10 tcp      6 120 SYN_SENT src=2409:871e:d00:40::1 dst=2620:2D:4000:1::1123 sport=50002 dport=443 [UNREPLIED] src=2620:2d:4000:1::1123 dst=2409:871e:d00:40::1 sport=443 dport=50002`,
@@ -116,6 +117,7 @@ describe('BoxEgressSensor', function () {
     expect(sensor.getKnownKind(sensor.parseLine(LINES.whois))).to.be.null;
     expect(sensor.getKnownKind(sensor.parseLine(LINES.ntpOtherPort))).to.be.null;
     expect(sensor.getKnownKind(sensor.parseLine(LINES.ping))).to.equal('ping');
+    expect(sensor.getKnownKind(sensor.parseLine(LINES.dhcp))).to.equal('dhcp');
     expect(sensor.getKnownKind(sensor.parseLine(LINES.ntp))).to.equal('ntp');
     expect(sensor.getKnownKind(sensor.parseLine(LINES.tcp))).to.be.null;
   });
@@ -206,7 +208,7 @@ describe('BoxEgressSensor', function () {
     domainsByIp['35.81.240.158'] = ['fwdev.encipher.io'];
     domainsByIp['192.0.47.59'] = ['whois.iana.org'];
     whoisServers = ['whois.iana.org'];
-    for (const name of ['cloud', 'dns', 'vpn', 'whois', 'ping', 'ntp']) {
+    for (const name of ['cloud', 'dns', 'vpn', 'whois', 'ping', 'ntp', 'dhcp']) {
       await sensor.processLine(LINES[name]);
     }
     expect(published).to.have.lengthOf(0);

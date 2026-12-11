@@ -270,6 +270,13 @@ class BoxEgressSensor extends Sensor {
     if (conn.proto === 'udp' && conn.dport === 123 && conn.sport === 123) {
       return 'ntp';
     }
+    // the box's DHCP client renewing a WAN lease with the upstream server; dhclient holds port 68, and 546 for DHCPv6
+    if (conn.proto === 'udp' && conn.sport === 68 && conn.dport === 67) {
+      return 'dhcp';
+    }
+    if (conn.proto === 'udp' && conn.sport === 546 && conn.dport === 547) {
+      return 'dhcp';
+    }
     return null;
   }
 
