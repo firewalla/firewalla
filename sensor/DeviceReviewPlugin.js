@@ -52,6 +52,7 @@ const ALARM_TYPE = 'ai_review';
 const UNDO_SENTENCE = 'Delete the rule in the app to undo it.';
 const LOCK_ROUND = 'device_review_round';
 const SAMPLE_IP_COUNT = 10;
+const HELD_BACK_MAX = 20;
 
 const COMMON_PORTS = [53, 80, 123, 443, 853, 993, 5223, 5228];
 const IOT_TYPES = ['camera', 'tv', 'printer', 'smart speaker', 'appliance', 'iot_default'];
@@ -169,7 +170,7 @@ class DeviceReviewPlugin extends Sensor {
       if (findingCount > 0) {
         score += 2;
       }
-      if (IOT_TYPES.includes(this.getDeviceType(host))) {
+      if (IOT_TYPES.includes(aiAdvisor.getDeviceType(host))) {
         score += 1;
       }
       candidates.push({ mac: mac, score: score });
@@ -224,10 +225,6 @@ class DeviceReviewPlugin extends Sensor {
       }
     }
     return 0;
-  }
-
-  getDeviceType(host) {
-    return _.get(host, ['o', 'detect', 'feedback', 'type']) || _.get(host, ['o', 'detect', 'type']) || null;
   }
 
   async reviewDevice(mac) {
@@ -535,6 +532,8 @@ class DeviceReviewPlugin extends Sensor {
 
     const findingPick = await this.pickFindings(mac, since, settings);
     const recentAlarms = await this.getRecentAlarms(mac, host.getReadableName(), settings.windowHours * 3600);
+    const heldBack = await this.getHeldBack(mac, since);
+    this.numberSignals(findingPick.findings, recentAlarms, heldBack);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -602,7 +601,7 @@ class DeviceReviewPlugin extends Sensor {
       box: await this.getBoxInfo(),
       device: {
         mac: mac,
-        type: this.getDeviceType(host),
+        type: aiAdvisor.getDeviceType(host),
         vendor: host.o.macVendor || null,
         firstSeen: firstSeen,
         dap: dapSummary,
@@ -617,6 +616,7 @@ class DeviceReviewPlugin extends Sensor {
         aca: findingPick.findings,
         acaCounts: findingPick.counts,
         alarms: recentAlarms,
+        heldBack: heldBack,
       },
       history: {
         issues: await this.getReportedIssues(mac),
@@ -626,7 +626,46 @@ class DeviceReviewPlugin extends Sensor {
     };
   }
 
-  // LLM rules the box already has for this device, and global ones about its destinations, so they are not written again
+  // what the LLM kept from the owner for this device in the window, one line per pattern, so the review can overrule it
+  async getHeldBack(mac, since) {
+    const entries = await aiAdvisor.getSuppressed(mac, since);
+    const rows = [];
+    const seenPatterns = new Set();
+    for (const entry of entries) {
+      if (seenPatterns.has(entry.pattern)) {
+        continue;
+      }
+      seenPatterns.add(entry.pattern);
+      rows.push({ pattern: entry.pattern, reason: entry.reason, ts: new Date(entry.ts * 1000).toISOString() });
+      if (rows.length >= HELD_BACK_MAX) {
+        break;
+      }
+    }
+    return rows;
+  }
+
+  // gives every signal an id the LLM answers by; the box alone turns an id back into a pattern
+  numberSignals(findings, alarms, heldBack) {
+    let count = 0;
+    for (const finding of findings) {
+      count++;
+      finding.id = `s${count}`;
+    }
+    for (const alarm of alarms) {
+      // an ACA alarm is one of the findings above, which already has an id
+      if (alarm.type === 'ALARM_ACA') {
+        continue;
+      }
+      count++;
+      alarm.id = `s${count}`;
+    }
+    for (const row of heldBack) {
+      count++;
+      row.id = `s${count}`;
+    }
+  }
+
+  // LLM rules the box already has about this device's destinations, so they are not written again
   async getExistingRules(mac, rows) {
     const destinations = [];
     for (const row of rows) {
@@ -640,6 +679,10 @@ class DeviceReviewPlugin extends Sensor {
     const existing = [];
     const records = await aiRuleManager.getRules();
     for (const record of records) {
+      // rules of the retired aca_judge layer and ignore_macs name one device, which the LLM no longer does
+      if (!['ids', 'aca_detect'].includes(record.layer) || record.rule.field === 'ignore_macs') {
+        continue;
+      }
       // written while looking at this device
       let related = record.device === mac;
 

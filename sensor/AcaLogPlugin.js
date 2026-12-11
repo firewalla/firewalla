@@ -40,9 +40,6 @@ const DEFAULT_LOG_FILE = '/blog/current/aca.log';
 const DEFAULT_COOLDOWN = 3600;
 const COOLDOWN_KEY_PREFIX = 'aca:cooldown:';
 const EVENT_TYPE = 'aca_finding';
-// written by AiRuleManager, the same shape as the rules in config
-const LEARNED_RULES_KEY = 'aca:learned:rules';
-
 // every finding of a device, newest first, read by DeviceReviewPlugin
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
 // enough that a burst of noisy findings does not push out a rare one before the device review sees it
@@ -105,19 +102,8 @@ class AcaLogPlugin extends Sensor {
     // 2. Update device summary
     await this.updateDeviceSummary(context);
 
-    // 3. Decide by rules: a learned rule first, the default rules in config after it
-    const defaultRule = this.findRule(context);
-    const learnedRule = this.findRule(context, await this.loadLearnedRules());
-    let rule = defaultRule;
-    if (learnedRule) {
-      // a learned rule changes the action; cooldown and dedup stay those of the default rule it refines
-      log.info(`Learned rule ${learnedRule.name} decides ${finding.type} of ${context.device.id}: ${learnedRule.action}`);
-      rule = Object.assign({}, defaultRule, {
-        name: learnedRule.name,
-        action: learnedRule.action,
-        baseRule: defaultRule && defaultRule.name,
-      });
-    }
+    // 3. Decide by rules
+    const rule = this.findRule(context);
     if (!rule || rule.action === 'drop') {
       return;
     }
@@ -125,8 +111,8 @@ class AcaLogPlugin extends Sensor {
       log.warn(`Rule ${rule.name} has an unknown action ${rule.action}`);
       return;
     }
-    // each kind of finding has its own switch under the aca feature; a learned rule is about one case, so the switch of its kind does not hold it back
-    if (!learnedRule && rule.feature && !fc.isFeatureOn(rule.feature)) {
+    // each kind of finding has its own switch under the aca feature
+    if (rule.feature && !fc.isFeatureOn(rule.feature)) {
       return;
     }
     // alarms follow the cyber security switch, checked before the cooldown so turning it on again is not held back
@@ -142,9 +128,9 @@ class AcaLogPlugin extends Sensor {
       return;
     }
 
-    // 5. The LLM decides first whether an alarm no learned rule covers reaches the owner; the cooldown has started, so it is asked once
-    if (rule.action === 'alarm' && !learnedRule && aiAdvisor.isReady()) {
-      context.aiJudgement = await aiAdvisor.judgeFinding(context, defaultRule);
+    // 5. The LLM decides first whether an alarm reaches the owner; the cooldown has started, so it is asked once
+    if (rule.action === 'alarm' && aiAdvisor.isReady()) {
+      context.aiJudgement = await aiAdvisor.judgeFinding(context, rule);
       if (context.aiJudgement.verdict === 'noise') {
         return;
       }
@@ -238,8 +224,7 @@ class AcaLogPlugin extends Sensor {
       sampleInOneSubnet: sampleInOneSubnet,
     });
 
-    // same precedence as DeviceIdentificationSensor: the user's own choice wins
-    const deviceType = _.get(monitorable, ['o', 'detect', 'feedback', 'type']) || _.get(monitorable, ['o', 'detect', 'type']) || null;
+    const deviceType = aiAdvisor.getDeviceType(monitorable);
     const vendor = (_.get(monitorable, ['o', 'macVendor']) || '').toLowerCase();
     const brand = (_.get(monitorable, ['o', 'detect', 'brand']) || '').toLowerCase();
 
@@ -302,27 +287,10 @@ class AcaLogPlugin extends Sensor {
     context.summary.recentCount = rawEntries.length;
   }
 
-  // rules an LLM wrote through AiRuleManager, each only for the finding it learned about
-  async loadLearnedRules() {
-    const rawRules = await rclient.hgetallAsync(LEARNED_RULES_KEY);
-    const rules = [];
-    if (!rawRules) {
-      return rules;
-    }
-    for (const name of Object.keys(rawRules)) {
-      try {
-        rules.push(JSON.parse(rawRules[name]));
-      } catch (err) {
-        log.warn(`Skip unreadable learned rule ${name}`);
-      }
-    }
-    return rules;
-  }
-
-  // the first rule whose conditions all hold: a list means one of its values, anything else an exact value; the config rules when no list is given
-  findRule(context, rules) {
-    const candidates = rules || this.config.rules || [];
-    for (const rule of candidates) {
+  // the first rule whose conditions all hold: a list means one of its values, anything else an exact value
+  findRule(context) {
+    const rules = this.config.rules || [];
+    for (const rule of rules) {
       const conditions = rule.match || {};
       let matched = true;
       for (const path of Object.keys(conditions)) {
@@ -350,9 +318,7 @@ class AcaLogPlugin extends Sensor {
     for (const path of dedupBy) {
       values.push(String(_.get(context, path)));
     }
-    // a learned rule shares the cooldown of the default rule it refines, so taking over does not raise the alarm again
-    const cooldownName = rule.baseRule || rule.name;
-    return `${COOLDOWN_KEY_PREFIX}${cooldownName}:${values.join('|')}`;
+    return `${COOLDOWN_KEY_PREFIX}${rule.name}:${values.join('|')}`;
   }
 
   // true when no cooldown was running and one has just started

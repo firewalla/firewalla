@@ -17,10 +17,12 @@
 
 const _ = require('lodash');
 const crypto = require('crypto');
+const net = require('net');
 
 const log = require('../net2/logger.js')(__filename);
 const AsyncLock = require('../vendor_lib/async-lock');
 const delay = require('../util/util.js').delay;
+const ipUtil = require('../util/IPUtil.js');
 const fc = require('../net2/config.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const bone = require('../lib/Bone.js');
@@ -68,6 +70,8 @@ const MAX_ATTEMPTS = 3;
 
 // state
 const cloudLock = new AsyncLock({ maxPending: MAX_WAITING });
+// one writer per pattern, so a verdict is compared with the saved one and written in one step
+const saveLock = new AsyncLock();
 // pattern -> the judgement still on its way for it
 const pendingJudgements = new Map();
 // ms
@@ -101,17 +105,25 @@ class AiAdvisor {
 
   // { verdict: 'real' | 'noise' | 'unanswered', reason }; never throws
   async judgeAlarm(alarm) {
-    const pattern = this.getAlarmPattern(alarm);
-    return this.judge(ALARM_TYPE, pattern, alarm['p.device.mac'], { alarm: alarm });
+    const mac = alarm['p.device.mac'];
+    let deviceType = null;
+    try {
+      deviceType = await this.getDeviceTypeByMac(mac);
+    } catch (err) {
+      log.warn(`Failed to find the device type of ${mac}, raising its ${alarm.type} as it is`, err.message);
+      return { verdict: 'unanswered' };
+    }
+    const pattern = this.getAlarmPattern(alarm, deviceType);
+    return this.judge(ALARM_TYPE, pattern, mac, { alarm: alarm, deviceType: deviceType });
   }
 
   // { verdict: 'real' | 'noise' | 'unanswered', reason }; never throws
   async judgeFinding(context, defaultRule) {
-    const pattern = this.getFindingPattern(context);
+    const pattern = this.getFindingPattern(context.finding, context.device.type);
     return this.judge(FINDING_TYPE, pattern, context.device.id, { context: context, matchedRule: defaultRule });
   }
 
-  // the cloud's answer with the rules applied and the actions taken in answer.takenActions, or null
+  // the cloud's answer with its rules applied, its verdicts on signals remembered and the actions taken in answer.takenActions, or null
   async adviseOnReview(summary) {
     const mac = summary.device.mac;
     log.info(`Ask the LLM to review ${mac}: ${summary.traffic.totals.destinations} destinations, ${summary.traffic.flaggedCount} flagged`);
@@ -127,23 +139,60 @@ class AiAdvisor {
 
     answer.takenActions = await aiActionManager.applyActions(answer, origin);
     log.info(`LLM review of ${mac}: took ${answer.takenActions.length} of ${(answer.actions || []).length} actions`);
+
+    try {
+      const savedCount = await this.saveSignalVerdicts(summary, answer.signals);
+      log.info(`LLM review of ${mac}: remembered ${savedCount} of ${(answer.signals || []).length} verdicts on signals`);
+    } catch (err) {
+      // the issues and actions of the answer still stand
+      log.warn(`Failed to remember the review's verdicts on signals of ${mac}`, err.message);
+    }
     return answer;
   }
 
-  // two alarms are the same question whichever device raised them: kind, signature or notice, destination
-  getAlarmPattern(alarm) {
-    const detail = alarm['p.noticeType'] || alarm['p.suricata.signatureId'] || '';
-    const dest = String(alarm['p.dest.name'] || alarm['p.dest.ip'] || '').toLowerCase();
-    return `${alarm.type}|${detail}|${dest}`;
+  // ---- patterns ----
+
+  // one shape for every source, with no device identity: source|signal|destination|port|device type, an absent part left empty
+  buildPattern(source, signal, dest, port, deviceType) {
+    const parts = [source, signal || '', String(dest || '').toLowerCase(), port || '', deviceType || 'unknown'];
+    return parts.join('|');
   }
 
-  // two findings are the same question for every device of a type: detector, destination and port, device type
-  getFindingPattern(context) {
-    const finding = context.finding;
-    const dest = String(finding.domain || finding.dst || '').toLowerCase();
-    const port = finding.dst_p || '';
-    const deviceType = context.device.type || 'unknown';
-    return `ALARM_ACA|${finding.type}|${dest}|${port}|${deviceType}`;
+  // source is the alarm type, signal the Zeek notice or the IDS signature
+  getAlarmPattern(alarm, deviceType) {
+    const signal = alarm['p.noticeType'] || alarm['p.suricata.signatureId'];
+    const dest = alarm['p.dest.name'] || alarm['p.dest.ip'];
+    return this.buildPattern(alarm.type, signal, dest, alarm['p.dest.port'], deviceType);
+  }
+
+  // signal is the detector that found it
+  getFindingPattern(finding, deviceType) {
+    return this.buildPattern('ALARM_ACA', finding.type, finding.domain || finding.dst, finding.dst_p, deviceType);
+  }
+
+  // noise is remembered only about one public destination: without one it would hide a whole kind of signal on every device of the type
+  canRememberNoise(pattern) {
+    const dest = pattern.split('|')[2];
+    if (!dest) {
+      return false;
+    }
+    if (net.isIP(dest) !== 0) {
+      return ipUtil.isPublic(dest);
+    }
+    return true;
+  }
+
+  // the user's own choice wins, as in DeviceIdentificationSensor; null when the box could not tell
+  getDeviceType(monitorable) {
+    return _.get(monitorable, ['o', 'detect', 'feedback', 'type']) || _.get(monitorable, ['o', 'detect', 'type']) || null;
+  }
+
+  async getDeviceTypeByMac(mac) {
+    // required here: HostManager loads AlarmManager2, which loads this file
+    const HostManager = require('../net2/HostManager.js');
+    const hostManager = new HostManager();
+    const monitorable = await hostManager.getIdentityOrHost(mac);
+    return this.getDeviceType(monitorable);
   }
 
   // ---- judgements ----
@@ -193,8 +242,7 @@ class AiAdvisor {
       return null;
     }
     const judgement = { verdict: answer.verdict, reason: String(answer.reason || '') };
-    await this.saveJudgement(questionType, pattern, judgement);
-    return judgement;
+    return this.saveJudgement(questionType, pattern, judgement);
   }
 
   // counted as used once more; null when there is none or it expired
@@ -208,10 +256,80 @@ class AiAdvisor {
     return { verdict: saved.verdict, reason: saved.reason, hits: hits };
   }
 
+  // returns the judgement that now stands for the pattern: a saved real is never replaced by noise
   async saveJudgement(questionType, pattern, judgement) {
+    if (judgement.verdict === 'noise' && !this.canRememberNoise(pattern)) {
+      log.info(`Not remembering noise on ${pattern}, it names no public destination`);
+      return judgement;
+    }
     const key = `${VERDICT_KEY_PREFIX}${pattern}`;
-    await rclient.hmsetAsync(key, 'verdict', judgement.verdict, 'reason', judgement.reason, 'by', questionType, 'ts', String(Date.now() / 1000), 'hits', '0');
-    await rclient.expireAsync(key, this.getSettings().verdictTtl);
+    return saveLock.acquire(pattern, async () => {
+      const saved = await rclient.hgetallAsync(key);
+      if (saved && saved.verdict === 'real' && judgement.verdict === 'noise') {
+        log.info(`Keep the saved real verdict on ${pattern} over noise from ${questionType}`);
+        return { verdict: saved.verdict, reason: saved.reason };
+      }
+      await rclient.hmsetAsync(key, 'verdict', judgement.verdict, 'reason', judgement.reason, 'by', questionType, 'ts', String(Date.now() / 1000), 'hits', '0');
+      await rclient.expireAsync(key, this.getSettings().verdictTtl);
+      return judgement;
+    });
+  }
+
+  // what the review concluded about the signals it was shown, saved under the patterns the two judges look up; returns how many were saved
+  async saveSignalVerdicts(summary, signalVerdicts) {
+    const deviceType = summary.device.type;
+    const patternById = new Map();
+    for (const finding of summary.signals.aca) {
+      patternById.set(finding.id, this.getFindingPattern(finding, deviceType));
+    }
+    for (const alarm of summary.signals.alarms) {
+      // an ACA alarm is the finding above it, which has its own id
+      if (alarm.id) {
+        patternById.set(alarm.id, this.getAlarmPattern(alarm, deviceType));
+      }
+    }
+    for (const heldBack of summary.signals.heldBack) {
+      patternById.set(heldBack.id, heldBack.pattern);
+    }
+
+    let savedCount = 0;
+    for (const signalVerdict of signalVerdicts || []) {
+      if (!_.isPlainObject(signalVerdict) || !['real', 'noise'].includes(signalVerdict.verdict)) {
+        continue;
+      }
+      const pattern = patternById.get(signalVerdict.id);
+      if (!pattern) {
+        log.info(`Skip a review verdict on ${signalVerdict.id}, no such signal in the summary`);
+        continue;
+      }
+      const judgement = { verdict: signalVerdict.verdict, reason: String(signalVerdict.reason || '') };
+      if (judgement.verdict === 'noise' && !this.canRememberNoise(pattern)) {
+        continue;
+      }
+      const standing = await this.saveJudgement(REVIEW_TYPE, pattern, judgement);
+      if (standing === judgement) {
+        savedCount++;
+      }
+    }
+    return savedCount;
+  }
+
+  // what the LLM kept back from the owner for this device since a time, newest first, for the review to check again
+  async getSuppressed(mac, since) {
+    const rawEntries = await rclient.lrangeAsync(SUPPRESSED_KEY, 0, -1);
+    const entries = [];
+    for (const raw of rawEntries) {
+      let entry = null;
+      try {
+        entry = JSON.parse(raw);
+      } catch (err) {
+        continue;
+      }
+      if (entry.device === mac && Number(entry.ts) >= since) {
+        entries.push(entry);
+      }
+    }
+    return entries;
   }
 
   // what the owner did not see because of the LLM, kept on the box for a person to check; the pattern names the kind and destination
@@ -238,9 +356,6 @@ class AiAdvisor {
       return null;
     }
     log.verbose(`Cloud reasoning answer for ${questionType} of ${mac}: ${JSON.stringify(answer)}`);
-    if (answer) {
-      swapMac(answer.rules, cloudMeta.mac, mac);
-    }
     return answer;
   }
 
@@ -302,6 +417,10 @@ class AiAdvisor {
         fields[key] = _.cloneDeep(value);
       }
       fields['p.device.mac'] = hashedMac;
+      // the verdict is reused for every device of this type, so the LLM has to know it
+      if (input.deviceType) {
+        fields['p.device.type'] = input.deviceType;
+      }
       // the detector's sentence names the device, e.g. "Wei's iPhone accessed site ..."
       const deviceName = alarm['p.device.name'];
       if (deviceName && typeof fields['p.message'] === 'string') {
@@ -330,8 +449,6 @@ class AiAdvisor {
     // device review: DeviceReviewPlugin already left out names and the router's own addresses
     const summary = _.cloneDeep(input.summary);
     summary.device.mac = hashedMac;
-    // rules the box already has name the device by its real MAC
-    swapMac(summary.existingRules, mac, hashedMac);
     return { summary: summary, mac: hashedMac };
   }
 
@@ -342,25 +459,6 @@ class AiAdvisor {
 
   getSettings() {
     return Object.assign({}, DEFAULTS, fc.getConfig().aiAdvisor || {});
-  }
-}
-
-// a rule names its device in match.device.id, match.p.device.mac, or the value of an ignore_macs rule
-function swapMac(rules, from, to) {
-  for (const rule of rules || []) {
-    if (!_.isPlainObject(rule)) {
-      continue;
-    }
-    if (_.isPlainObject(rule.match)) {
-      for (const key of ['device.id', 'p.device.mac']) {
-        if (rule.match[key] === from) {
-          rule.match[key] = to;
-        }
-      }
-    }
-    if (rule.field === 'ignore_macs' && rule.value === from) {
-      rule.value = to;
-    }
   }
 }
 

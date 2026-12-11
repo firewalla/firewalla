@@ -47,6 +47,56 @@ function alarmInput() {
   };
 }
 
+// the verdicts and the kept-back list live in memory while a test runs, never in the box's redis
+const memoryStore = { hashes: new Map(), suppressed: [], originals: {} };
+const memoryMethods = {
+  hgetallAsync: async (key) => memoryStore.hashes.get(key) || null,
+  hmsetAsync: async (key, ...pairs) => {
+    const hash = memoryStore.hashes.get(key) || {};
+    for (let i = 0; i < pairs.length; i += 2) {
+      hash[pairs[i]] = pairs[i + 1];
+    }
+    memoryStore.hashes.set(key, hash);
+  },
+  hincrbyAsync: async (key, field, amount) => {
+    const hash = memoryStore.hashes.get(key);
+    hash[field] = String(Number(hash[field] || 0) + amount);
+    return Number(hash[field]);
+  },
+  expireAsync: async () => 1,
+  lpushAsync: async (key, value) => {
+    memoryStore.suppressed.unshift(value);
+  },
+  ltrimAsync: async () => 'OK',
+  lrangeAsync: async () => memoryStore.suppressed.slice(),
+};
+
+function useMemoryStore() {
+  for (const name of Object.keys(memoryMethods)) {
+    memoryStore.originals[name] = rclient[name];
+    rclient[name] = memoryMethods[name];
+  }
+}
+
+function restoreRedis() {
+  for (const name of Object.keys(memoryMethods)) {
+    rclient[name] = memoryStore.originals[name];
+  }
+}
+
+function clearMemoryStore() {
+  memoryStore.hashes.clear();
+  memoryStore.suppressed.length = 0;
+}
+
+function savedVerdict(pattern) {
+  return memoryStore.hashes.get(`ai:verdict:${pattern}`);
+}
+
+function suppressedEntries() {
+  return memoryStore.suppressed.map((raw) => JSON.parse(raw));
+}
+
 function busy(cooldown) {
   return { busy: true, cooldown: cooldown };
 }
@@ -139,14 +189,9 @@ describe('AiAdvisor', function () {
       expect(JSON.stringify(sent)).to.not.include(MAC);
     });
 
-    it('puts the real MAC back into the rules of the answer', async () => {
-      const hashedMac = aiAdvisor.hashMac(MAC);
-      answers = [{
-        verdict: 'noise',
-        rules: [{ layer: 'alarm', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': hashedMac, 'p.dest.name': 'example.com' } }],
-      }];
-      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
-      expect(answer.rules[0].match['p.device.mac']).to.equal(MAC);
+    it('tells the LLM the device type its verdict will be reused for', async () => {
+      await aiAdvisor.ask('alarm_judge', MAC, Object.assign(alarmInput(), { deviceType: 'phone' }));
+      expect(calls[0].cloudMeta.alarm['p.device.type']).to.equal('phone');
     });
 
     it('does not change the input the caller passed in', async () => {
@@ -160,7 +205,6 @@ describe('AiAdvisor', function () {
   describe('judging an alarm before it is shown', () => {
     // a destination of its own per test, so verdicts saved by one test are not reused by the next
     let dest;
-    const suppressedEntries = [];
 
     function securityAlarm(mac, fields) {
       return Object.assign({
@@ -169,45 +213,27 @@ describe('AiAdvisor', function () {
         'p.device.mac': mac,
         'p.noticeType': 'SSL::Invalid_Server_Cert',
         'p.dest.name': dest,
+        'p.dest.port': 443,
       }, fields);
     }
 
-    // the verdicts live in memory here, never in the box's redis
-    let savedVerdicts;
-
     before(() => {
       originals.isReady = aiAdvisor.isReady;
-      originals.recordSuppressed = aiAdvisor.recordSuppressed;
-      originals.getSavedJudgement = aiAdvisor.getSavedJudgement;
-      originals.saveJudgement = aiAdvisor.saveJudgement;
+      originals.getDeviceTypeByMac = aiAdvisor.getDeviceTypeByMac;
       aiAdvisor.isReady = () => true;
-      aiAdvisor.recordSuppressed = async (pattern, mac, reason) => {
-        suppressedEntries.push({ pattern, mac, reason });
-      };
-      aiAdvisor.getSavedJudgement = async (pattern) => {
-        const saved = savedVerdicts.get(pattern);
-        if (!saved) {
-          return null;
-        }
-        saved.hits++;
-        return saved;
-      };
-      aiAdvisor.saveJudgement = async (questionType, pattern, judgement) => {
-        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
-      };
+      aiAdvisor.getDeviceTypeByMac = async () => 'phone';
+      useMemoryStore();
     });
 
     after(() => {
       aiAdvisor.isReady = originals.isReady;
-      aiAdvisor.recordSuppressed = originals.recordSuppressed;
-      aiAdvisor.getSavedJudgement = originals.getSavedJudgement;
-      aiAdvisor.saveJudgement = originals.saveJudgement;
+      aiAdvisor.getDeviceTypeByMac = originals.getDeviceTypeByMac;
+      restoreRedis();
     });
 
     beforeEach(() => {
       dest = `ai-advisor-test-${Date.now()}-${Math.floor(Math.random() * 1000)}.example.com`;
-      suppressedEntries.length = 0;
-      savedVerdicts = new Map();
+      clearMemoryStore();
     });
 
     it('gives a real verdict with its reason', async () => {
@@ -220,9 +246,10 @@ describe('AiAdvisor', function () {
       answers = [{ verdict: 'noise', reason: 'a printer on the LAN with its own certificate' }];
       const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
       expect(judgement.verdict).to.equal('noise');
-      expect(suppressedEntries).to.have.lengthOf(1);
-      expect(suppressedEntries[0].mac).to.equal(MAC);
-      expect(suppressedEntries[0].reason).to.equal('a printer on the LAN with its own certificate');
+      const entries = suppressedEntries();
+      expect(entries).to.have.lengthOf(1);
+      expect(entries[0].device).to.equal(MAC);
+      expect(entries[0].reason).to.equal('a printer on the LAN with its own certificate');
     });
 
     it('reuses the verdict for the same pattern on another device without asking again', async () => {
@@ -231,7 +258,36 @@ describe('AiAdvisor', function () {
       const judgement = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
       expect(judgement.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(1);
-      expect(savedVerdicts.get(aiAdvisor.getAlarmPattern(securityAlarm(MAC))).hits).to.equal(1);
+      expect(savedVerdict(aiAdvisor.getAlarmPattern(securityAlarm(MAC), 'phone')).hits).to.equal('1');
+    });
+
+    it('names the alarm pattern in the shape every source shares, without the device MAC', () => {
+      const pattern = aiAdvisor.getAlarmPattern(securityAlarm(MAC), 'phone');
+      expect(pattern).to.equal(`ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|${dest}|443|phone`);
+      expect(aiAdvisor.getAlarmPattern({ type: 'ALARM_INTEL', 'p.dest.name': 'Evil.Example.com' }, null)).to.equal('ALARM_INTEL||evil.example.com||unknown');
+    });
+
+    it('asks again for a device of another type', async () => {
+      answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'real', reason: 'a camera should not' }];
+      await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      aiAdvisor.getDeviceTypeByMac = async () => 'camera';
+      try {
+        const judgement = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
+        expect(judgement.verdict).to.equal('real');
+      } finally {
+        aiAdvisor.getDeviceTypeByMac = async () => 'phone';
+      }
+      expect(calls).to.have.lengthOf(2);
+    });
+
+    it('does not remember noise about an alarm that names no public destination', async () => {
+      answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'noise', reason: 'harmless' }];
+      const localAlarm = securityAlarm(MAC, { 'p.dest.name': undefined, 'p.dest.ip': '192.168.1.20' });
+      await aiAdvisor.judgeAlarm(localAlarm);
+      const judgement = await aiAdvisor.judgeAlarm(localAlarm);
+      expect(judgement.verdict).to.equal('noise');
+      expect(calls).to.have.lengthOf(2);
+      expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('asks again for another destination', async () => {
@@ -259,7 +315,7 @@ describe('AiAdvisor', function () {
       answers = [busy(false)];
       const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
       expect(judgement.verdict).to.equal('unanswered');
-      expect(savedVerdicts.size).to.equal(0);
+      expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('answers unanswered instead of throwing when the verdict store fails', async () => {
@@ -282,17 +338,16 @@ describe('AiAdvisor', function () {
       expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { isSecurityAlarm: () => false }))).to.be.false;
     });
 
-    it('no longer lets an LLM write an alarm exception', async () => {
+    it('no longer lets an LLM write a rule about one device', async () => {
       const mute = { layer: 'alarm', reason: 'x', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': MAC } };
-      const records = await aiRuleManager.applyRules([mute], { source: 'device_review', device: MAC });
+      const drop = { layer: 'aca_judge', reason: 'x', match: { 'finding.type': 'beacon', 'device.id': MAC }, action: 'drop' };
+      const ignoreMac = { layer: 'aca_detect', reason: 'x', detector: 'beacon', field: 'ignore_macs', value: MAC };
+      const records = await aiRuleManager.applyRules([mute, drop, ignoreMac], { source: 'device_review', device: MAC });
       expect(records).to.have.lengthOf(0);
     });
   });
 
   describe('judging a finding before it is alarmed on', () => {
-    // the verdicts and the kept-back findings live in memory here, never in the box's redis
-    let savedVerdicts, suppressed;
-
     function findingContext(mac, deviceType, fields) {
       return {
         finding: Object.assign({ type: 'exec_download', dst: '45.89.230.17', dst_p: 80, domain: 'files.example.net' }, fields),
@@ -302,27 +357,15 @@ describe('AiAdvisor', function () {
     }
 
     before(() => {
-      originals.getSavedJudgement = aiAdvisor.getSavedJudgement;
-      originals.saveJudgement = aiAdvisor.saveJudgement;
-      originals.recordSuppressed2 = aiAdvisor.recordSuppressed;
-      aiAdvisor.getSavedJudgement = async (pattern) => savedVerdicts.get(pattern) || null;
-      aiAdvisor.saveJudgement = async (questionType, pattern, judgement) => {
-        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
-      };
-      aiAdvisor.recordSuppressed = async (pattern, mac, reason) => {
-        suppressed.push({ pattern, mac, reason });
-      };
+      useMemoryStore();
     });
 
     after(() => {
-      aiAdvisor.getSavedJudgement = originals.getSavedJudgement;
-      aiAdvisor.saveJudgement = originals.saveJudgement;
-      aiAdvisor.recordSuppressed = originals.recordSuppressed2;
+      restoreRedis();
     });
 
     beforeEach(() => {
-      savedVerdicts = new Map();
-      suppressed = [];
+      clearMemoryStore();
     });
 
     it('asks once and reuses the verdict for another device of the same type', async () => {
@@ -341,21 +384,148 @@ describe('AiAdvisor', function () {
       const computer = await aiAdvisor.judgeFinding(findingContext('AA:BB:CC:00:00:09', 'laptop'), { name: 'exec_download' });
       expect(computer.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
-      expect(suppressed).to.have.lengthOf(1);
-      expect(suppressed[0].reason).to.equal('a computer updating itself');
+      const entries = suppressedEntries();
+      expect(entries).to.have.lengthOf(1);
+      expect(entries[0].reason).to.equal('a computer updating itself');
     });
 
     it('answers unanswered and saves nothing when the LLM gives no answer', async () => {
       answers = [busy(false)];
       const judgement = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
       expect(judgement.verdict).to.equal('unanswered');
-      expect(savedVerdicts.size).to.equal(0);
+      expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('names the finding pattern without the device MAC', () => {
-      const pattern = aiAdvisor.getFindingPattern(findingContext(MAC, 'camera'));
+      const context = findingContext(MAC, 'camera');
+      const pattern = aiAdvisor.getFindingPattern(context.finding, context.device.type);
       expect(pattern).to.equal('ALARM_ACA|exec_download|files.example.net|80|camera');
       expect(pattern).to.not.include(MAC);
+    });
+
+    it('remembers real but not noise for a finding with no destination, and asks again', async () => {
+      const sweep = { type: 'fan_out', dst: undefined, dst_p: undefined, domain: undefined };
+      answers = [{ verdict: 'noise', reason: 'a scanner app' }, { verdict: 'real', reason: 'a camera sweeping the LAN' }];
+      const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
+      const second = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
+      const third = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
+      expect(first.verdict).to.equal('noise');
+      expect(second.verdict).to.equal('real');
+      expect(third.verdict).to.equal('real');
+      expect(calls).to.have.lengthOf(2);
+    });
+
+    it('does not remember noise about a destination on the local network', async () => {
+      const local = { dst: '192.168.1.30', domain: undefined };
+      answers = [{ verdict: 'noise', reason: 'the NAS' }, { verdict: 'noise', reason: 'the NAS' }];
+      const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'laptop', local), { name: 'exec_download' });
+      const second = await aiAdvisor.judgeFinding(findingContext(MAC, 'laptop', local), { name: 'exec_download' });
+      expect(first.verdict).to.equal('noise');
+      expect(second.verdict).to.equal('noise');
+      expect(calls).to.have.lengthOf(2);
+      expect(memoryStore.hashes.size).to.equal(0);
+    });
+
+    it('never lets noise replace a saved real verdict', async () => {
+      const pattern = 'ALARM_ACA|exec_download|files.example.net|80|camera';
+      await aiAdvisor.saveJudgement('device_review', pattern, { verdict: 'real', reason: 'part of an infection' });
+      const standing = await aiAdvisor.saveJudgement('aca_judge', pattern, { verdict: 'noise', reason: 'looks like an update' });
+      expect(standing).to.eql({ verdict: 'real', reason: 'part of an infection' });
+      expect(savedVerdict(pattern).verdict).to.equal('real');
+      expect(savedVerdict(pattern).by).to.equal('device_review');
+
+      const overruled = await aiAdvisor.saveJudgement('device_review', 'ALARM_INTEL||cdn.example.org|443|nas', { verdict: 'noise', reason: 'x' });
+      expect(overruled.verdict).to.equal('noise');
+      await aiAdvisor.saveJudgement('device_review', 'ALARM_INTEL||cdn.example.org|443|nas', { verdict: 'real', reason: 'it serves malware' });
+      expect(savedVerdict('ALARM_INTEL||cdn.example.org|443|nas').verdict).to.equal('real');
+    });
+  });
+
+  describe('remembering what a device review concluded about its signals', () => {
+    function reviewSummary() {
+      return {
+        device: { mac: MAC, type: 'nas' },
+        signals: {
+          aca: [
+            { id: 's1', type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
+            { id: 's2', type: 'fan_out' },
+          ],
+          alarms: [
+            { id: 's3', type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.ip': '198.51.100.7', 'p.dest.port': 443 },
+            { type: 'ALARM_ACA', 'p.dest.name': 'relay.example.net' },
+          ],
+          heldBack: [
+            { id: 's4', pattern: 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas', reason: 'looked harmless' },
+          ],
+        },
+      };
+    }
+
+    before(() => {
+      originals.getDeviceTypeByMac2 = aiAdvisor.getDeviceTypeByMac;
+      aiAdvisor.getDeviceTypeByMac = async () => 'nas';
+      useMemoryStore();
+    });
+
+    after(() => {
+      aiAdvisor.getDeviceTypeByMac = originals.getDeviceTypeByMac2;
+      restoreRedis();
+    });
+
+    beforeEach(() => {
+      clearMemoryStore();
+    });
+
+    it('saves each verdict under the pattern the judges look up, and skips what it cannot place', async () => {
+      const savedCount = await aiAdvisor.saveSignalVerdicts(reviewSummary(), [
+        { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
+        { id: 's2', verdict: 'noise', reason: 'a backup job' },
+        { id: 's3', verdict: 'real', reason: 'it serves malware' },
+        { id: 's9', verdict: 'real', reason: 'no such signal' },
+        { id: 's1', verdict: 'harmless' },
+        'nonsense',
+      ]);
+      expect(savedCount).to.equal(2);
+      expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').verdict).to.equal('noise');
+      expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').by).to.equal('device_review');
+      expect(savedVerdict('ALARM_INTEL||cdn.example.org|443|nas').verdict).to.equal('real');
+      // noise on a sweep names no destination, so it is not remembered
+      expect(memoryStore.hashes.size).to.equal(2);
+    });
+
+    it('lets the ACA judge and the alarm judge reuse the review verdicts without asking', async () => {
+      await aiAdvisor.saveSignalVerdicts(reviewSummary(), [
+        { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
+        { id: 's3', verdict: 'real', reason: 'it serves malware' },
+      ]);
+      const otherNas = {
+        finding: { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.9', dst_p: 443 },
+        device: { id: 'AA:BB:CC:00:00:09', type: 'nas', alarmFields: {} },
+      };
+      const finding = await aiAdvisor.judgeFinding(otherNas, { name: 'c2_tunnel_or_mining' });
+      const alarm = await aiAdvisor.judgeAlarm({
+        type: 'ALARM_INTEL', 'p.device.mac': 'AA:BB:CC:00:00:09', 'p.dest.name': 'cdn.example.org', 'p.dest.port': 443,
+      });
+      expect(finding.verdict).to.equal('noise');
+      expect(alarm.verdict).to.equal('real');
+      expect(alarm.reason).to.equal('it serves malware');
+      expect(calls).to.have.lengthOf(0);
+    });
+
+    it('overrules what an earlier judge held back', async () => {
+      const heldBackPattern = 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas';
+      await aiAdvisor.saveJudgement('alarm_judge', heldBackPattern, { verdict: 'noise', reason: 'looked harmless' });
+      await aiAdvisor.saveSignalVerdicts(reviewSummary(), [{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }]);
+      expect(savedVerdict(heldBackPattern).verdict).to.equal('real');
+    });
+
+    it('lists what was held back for one device since a time', async () => {
+      await aiAdvisor.recordSuppressed('ALARM_INTEL||a.example.com|443|nas', MAC, 'x');
+      await aiAdvisor.recordSuppressed('ALARM_INTEL||b.example.com|443|nas', 'AA:BB:CC:00:00:09', 'y');
+      const entries = await aiAdvisor.getSuppressed(MAC, Date.now() / 1000 - 60);
+      expect(entries).to.have.lengthOf(1);
+      expect(entries[0].pattern).to.equal('ALARM_INTEL||a.example.com|443|nas');
+      expect(await aiAdvisor.getSuppressed(MAC, Date.now() / 1000 + 60)).to.have.lengthOf(0);
     });
   });
 });
@@ -412,5 +582,40 @@ describe('DeviceReviewPlugin picking devices', function () {
     const plugin = new DeviceReviewPlugin({ windowHours: 6 });
     const macs = await plugin.pickDevices();
     expect(macs).to.have.members(['AA:BB:CC:00:00:01', 'AA:BB:CC:00:00:03']);
+  });
+});
+
+describe('DeviceReviewPlugin signals of a summary', function () {
+  const originals = {};
+
+  before(() => {
+    originals.getSuppressed = aiAdvisor.getSuppressed;
+  });
+
+  after(() => {
+    aiAdvisor.getSuppressed = originals.getSuppressed;
+  });
+
+  it('gives every finding, alarm and held-back signal its own id, except an ACA alarm', () => {
+    const findings = [{ type: 'beacon' }, { type: 'exec_download' }];
+    const alarms = [{ type: 'ALARM_ACA' }, { type: 'ALARM_INTEL' }];
+    const heldBack = [{ pattern: 'ALARM_INTEL||a.example.com|443|nas' }];
+    new DeviceReviewPlugin({}).numberSignals(findings, alarms, heldBack);
+    expect(findings.map((finding) => finding.id)).to.eql(['s1', 's2']);
+    expect(alarms[0]).to.not.have.property('id');
+    expect(alarms[1].id).to.equal('s3');
+    expect(heldBack[0].id).to.equal('s4');
+  });
+
+  it('lists what was held back once per pattern, newest first', async () => {
+    const now = Date.now() / 1000;
+    aiAdvisor.getSuppressed = async () => [
+      { ts: now - 10, device: MAC, pattern: 'ALARM_INTEL||a.example.com|443|nas', reason: 'newest' },
+      { ts: now - 20, device: MAC, pattern: 'ALARM_INTEL||a.example.com|443|nas', reason: 'older' },
+      { ts: now - 30, device: MAC, pattern: 'ALARM_ACA|beacon|b.example.com|443|nas', reason: 'other' },
+    ];
+    const rows = await new DeviceReviewPlugin({}).getHeldBack(MAC, now - 3600);
+    expect(rows.map((row) => row.reason)).to.eql(['newest', 'other']);
+    expect(rows[0].pattern).to.equal('ALARM_INTEL||a.example.com|443|nas');
   });
 });

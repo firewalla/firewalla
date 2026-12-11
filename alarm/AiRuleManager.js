@@ -16,7 +16,6 @@
 'use strict';
 
 const fsp = require('fs').promises;
-const _ = require('lodash');
 
 const log = require('../net2/logger.js')(__filename);
 const f = require('../net2/Firewalla.js');
@@ -30,8 +29,8 @@ const suricataControl = require('../net2/SuricataControl.js');
 // every rule an LLM wrote, whatever layer it went to: id -> what it was, why, and how to take it back
 const RULES_KEY = 'ai:rules';
 const RULE_ID_KEY = 'ai:rule:id';
-// from the packets up; no alarm layer: an exception is the user's own mute, the LLM's verdicts on alarms live in AiAdvisor and expire
-const LAYERS = ['ids', 'aca_detect', 'aca_judge'];
+// only layers whose rules hold for every device; what the LLM concludes about one finding or alarm is a verdict in AiAdvisor, which expires
+const LAYERS = ['ids', 'aca_detect'];
 
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
 const IDS_SID_BASE = 9100000;
@@ -41,7 +40,7 @@ const IDS_QUOTED_PATTERN = /"(?:[^"\\]|\\.)*"/g;
 // options that change what the IDS does with traffic instead of only alerting on it
 const IDS_FORBIDDEN_OPTION_PATTERN = /(^|[(;])\s*(bypass|noalert|drop|reject|pass)\s*(;|$)|flowbits\s*:\s*noalert/i;
 
-// aca_detect: which ignore list each detector has, besides ignore_macs that all of them have
+// aca_detect: which ignore list each detector has
 const ACA_CONFIG_FILE = `${f.getUserConfigFolder()}/zssids-aca.json`;
 const LOCK_ACA_CONFIG = 'ai_rule_aca_config';
 const ACA_IGNORE_FIELDS = {
@@ -50,23 +49,21 @@ const ACA_IGNORE_FIELDS = {
   dns_dga: ['ignore_suffixes'],
   dns_tunnel: ['ignore_suffixes'],
 };
-const MAC_PATTERN = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 // an aca_detect name or suffix must be this specific, e.g. alive.github.com
 const MIN_NAME_LABELS = 3;
 
-// aca_judge: read by AcaLogPlugin before its default rules
+// where rules of the retired aca_judge layer were kept, so an old one can still be taken back
 const ACA_LEARNED_RULES_KEY = 'aca:learned:rules';
-const ACA_JUDGE_ACTIONS = ['alarm', 'event', 'drop'];
 
 // Validates a rule an LLM wrote and puts it into the layer it names, keeping a record that can take it back
 class AiRuleManager {
 
-  // origin says who asked: { source, device }; context is the finding's, given only when the ACA judge asks
-  async applyRules(rules, origin, context) {
+  // origin says who asked: { source, device }
+  async applyRules(rules, origin) {
     const records = [];
     for (const rule of rules || []) {
       try {
-        const record = await this.applyRule(rule, origin, context);
+        const record = await this.applyRule(rule, origin);
         records.push(record);
       } catch (err) {
         log.warn(`Rejected an LLM rule for layer ${rule && rule.layer}: ${err.message}`, rule);
@@ -75,7 +72,7 @@ class AiRuleManager {
     return records;
   }
 
-  async applyRule(rule, origin, context) {
+  async applyRule(rule, origin) {
     if (!rule || !LAYERS.includes(rule.layer)) {
       throw new Error(`unknown layer ${rule && rule.layer}`);
     }
@@ -92,10 +89,8 @@ class AiRuleManager {
     let applied = null;
     if (rule.layer === 'ids') {
       applied = await this.applyIdsRule(rule);
-    } else if (rule.layer === 'aca_detect') {
-      applied = await this.applyAcaDetectRule(rule);
     } else {
-      applied = await this.applyAcaJudgeRule(rule, id, context);
+      applied = await this.applyAcaDetectRule(rule);
     }
 
     const record = {
@@ -136,15 +131,9 @@ class AiRuleManager {
       const newHead = String(newRule.signature || '').split('(')[0].replace(/\s+/g, ' ').trim();
       return oldHead === newHead;
     }
-    if (newRule.layer === 'aca_detect') {
-      const oldValue = String(oldRule.value).trim().toLowerCase().replace(/^\*\./, '');
-      const newValue = String(newRule.value).trim().toLowerCase().replace(/^\*\./, '');
-      return oldRule.detector === newRule.detector && oldRule.field === newRule.field && oldValue === newValue;
-    }
-    if (newRule.layer === 'aca_judge') {
-      return _.isEqual(oldRule.match, newRule.match) && oldRule.action === newRule.action;
-    }
-    return _.isEqual(oldRule.match, newRule.match);
+    const oldValue = String(oldRule.value).trim().toLowerCase().replace(/^\*\./, '');
+    const newValue = String(newRule.value).trim().toLowerCase().replace(/^\*\./, '');
+    return oldRule.detector === newRule.detector && oldRule.field === newRule.field && oldValue === newValue;
   }
 
   async getRules() {
@@ -180,7 +169,7 @@ class AiRuleManager {
     } else if (record.layer === 'aca_judge') {
       await rclient.hdelAsync(ACA_LEARNED_RULES_KEY, applied.name);
     } else if (record.layer === 'alarm') {
-      // only rules written before the LLM lost the alarm layer, so they can still be taken back
+      // like aca_judge above, only rules written before the LLM lost this layer
       if (!applied.existed) {
         await exceptionManager.deleteException(applied.eid);
       }
@@ -230,7 +219,7 @@ class AiRuleManager {
   async applyAcaDetectRule(rule) {
     const detector = rule.detector;
     const field = rule.field;
-    const allowedFields = ['ignore_macs'].concat(ACA_IGNORE_FIELDS[detector] || []);
+    const allowedFields = ACA_IGNORE_FIELDS[detector] || [];
     if (!allowedFields.includes(field)) {
       throw new Error(`detector ${detector} has no ${field}`);
     }
@@ -240,11 +229,6 @@ class AiRuleManager {
       value = Number(value);
       if (!Number.isInteger(value) || value < 1 || value > 65535) {
         throw new Error(`bad port ${rule.value}`);
-      }
-    } else if (field === 'ignore_macs') {
-      value = String(value).toUpperCase();
-      if (!MAC_PATTERN.test(value)) {
-        throw new Error(`bad MAC ${rule.value}`);
       }
     } else {
       value = String(value).trim().toLowerCase();
@@ -291,46 +275,6 @@ class AiRuleManager {
       await fsp.rename(tmpFile, ACA_CONFIG_FILE);
       return existed;
     });
-  }
-
-  // ACA judge: a match over the finding and the device, read by AcaLogPlugin before its default rules
-  async applyAcaJudgeRule(rule, id, context) {
-    const match = rule.match || {};
-    if (!match['finding.type']) {
-      throw new Error('match must have finding.type');
-    }
-    for (const path of Object.keys(match)) {
-      if (!path.startsWith('finding.') && !path.startsWith('device.')) {
-        throw new Error(`path ${path} is not allowed`);
-      }
-    }
-    // a rule written for one finding has to match it, or the same finding would ask the LLM again next time
-    if (context) {
-      for (const path of Object.keys(match)) {
-        const expected = match[path];
-        const actual = _.get(context, path);
-        let holds = false;
-        if (Array.isArray(expected)) {
-          holds = expected.includes(actual);
-        } else {
-          holds = expected === actual;
-        }
-        if (!holds) {
-          throw new Error(`path ${path} does not match the finding it was written for`);
-        }
-      }
-    }
-    if (!ACA_JUDGE_ACTIONS.includes(rule.action)) {
-      throw new Error(`unknown action ${rule.action}`);
-    }
-    if (rule.action === 'drop' && !match['device.id']) {
-      throw new Error('a drop rule must match device.id');
-    }
-
-    const name = `ai_${id}`;
-    const learnedRule = { name: name, match: match, action: rule.action, reason: rule.reason };
-    await rclient.hsetAsync(ACA_LEARNED_RULES_KEY, name, JSON.stringify(learnedRule));
-    return { name: name };
   }
 }
 
