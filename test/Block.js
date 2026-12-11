@@ -16,8 +16,8 @@
 'use strict';
 
 // a quarantine group's rules are rendered a second time for devices on a quarantine-on network
-// the box has not decided about yet: the group's device set is replaced by the network set with
-// the decided devices excluded, by MAC on the source side and by address on the destination side
+// that are not exempt: the group's device set is replaced by the network set with
+// the exempt devices excluded, by MAC on the source side and by address on the destination side
 
 const { expect } = require('chai');
 const Ipset = require('../net2/Ipset.js');
@@ -27,7 +27,7 @@ const Block = require('../control/Block.js');
 
 const C = Ipset.CONSTANTS;
 
-describe('Block.setupTagsRules undecided-device copies', function () {
+describe('Block.setupTagsRules copies for devices that are not exempt', function () {
   this.timeout(5000);
 
   let rules;
