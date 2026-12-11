@@ -142,7 +142,23 @@ class AcaLogPlugin extends Sensor {
       return;
     }
 
-    // 5. Send alarm or event
+    // 5. A default rule wants an alarm no learned rule covers: the LLM decides first whether the owner sees it.
+    // The cooldown has started, so the same finding is neither asked about nor raised again while it waits or after noise.
+    if (rule.action === 'alarm' && !learnedRule && aiAdvisor.isReady()) {
+      let verdict = null;
+      try {
+        verdict = await aiAdvisor.judgeFinding(context, defaultRule);
+      } catch (err) {
+        log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}, raising it as it is`, err.message);
+      }
+      if (verdict && verdict.verdict === 'noise') {
+        return;
+      }
+      // with no answer the alarm goes out as before: a missed attack costs more than an extra alarm
+      context.aiVerdict = verdict || { verdict: 'unanswered' };
+    }
+
+    // 6. Send alarm or event
     try {
       if (rule.action === 'alarm') {
         await this.sendAlarm(rule, context, cooldownKey);
@@ -153,13 +169,6 @@ class AcaLogPlugin extends Sensor {
       // nothing went out, so the next finding of the same kind may try again
       await rclient.delAsync(cooldownKey).catch(() => {});
       throw err;
-    }
-
-    // 6. A default rule raised an alarm no learned rule covers: ask the LLM in the background, so next time a rule decides
-    if (!learnedRule && rule.action === 'alarm' && aiAdvisor.isReady()) {
-      aiAdvisor.adviseOnFinding(context, defaultRule).catch((err) => {
-        log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}`, err.message);
-      });
     }
   }
 
@@ -376,6 +385,11 @@ class AcaLogPlugin extends Sensor {
     });
     if (rule.skipPolicyMatch) {
       payload['p.aca.skipPolicyMatch'] = true;
+    }
+    // what the LLM said before the alarm went out, for the owner and the MSP to read
+    if (context.aiVerdict) {
+      payload['p.ai.verdict'] = context.aiVerdict.verdict;
+      payload['p.ai.reason'] = context.aiVerdict.reason;
     }
     const cleanPayload = _.omitBy(payload, _.isNil);
 

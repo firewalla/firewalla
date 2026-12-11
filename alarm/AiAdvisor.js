@@ -63,7 +63,7 @@ const SUPPRESSED_MAX = 200;
 const VERDICT_FIELD = 'p.ai.verdict';
 const REASON_FIELD = 'p.ai.reason';
 // pattern -> the question about it still waiting for an answer
-const pendingAlarmPatterns = new Map();
+const pendingQuestions = new Map();
 
 // fishbone answers "busy" to any question within about 10 seconds of the box's last one, whatever its type, so questions wait in one line
 const CLOUD_LOCK = 'cloud_reasoning';
@@ -91,19 +91,27 @@ class AiAdvisor {
     return crypto.createHash('sha256').update(String(mac).toUpperCase()).digest('base64');
   }
 
-  // ACA judge: a finding a default rule turned into an alarm
-  async adviseOnFinding(context, defaultRule) {
-    if (!this.isReady()) {
-      return;
-    }
-    const settings = this.getSettings();
+  // ACA judge: whether a finding a default rule wants to alarm on reaches the owner; the verdict, or null with no answer
+  async judgeFinding(context, defaultRule) {
     const finding = context.finding;
     const mac = context.device.id;
+    const pattern = this.getFindingPattern(context);
+    const verdict = await this.getOrAskVerdict(pattern, mac, () => this.askAboutFinding(context, defaultRule, pattern));
+    if (verdict && verdict.verdict === 'noise') {
+      const dest = finding.domain || finding.dst;
+      await this.recordSuppressed({ type: `ALARM_ACA ${finding.type}`, 'p.device.mac': mac, 'p.dest.name': dest }, pattern, verdict.reason);
+      log.info(`LLM kept back ${finding.type} of ${mac} to ${dest}: ${verdict.reason}`);
+    }
+    return verdict;
+  }
 
+  // the LLM's verdict on a new finding pattern, saved for later findings of the pattern; null without an answer
+  async askAboutFinding(context, defaultRule, pattern) {
+    const mac = context.device.id;
     // the LLM needs what the device is, not the alarm payload fields
     const meta = {
       context: {
-        finding: finding,
+        finding: context.finding,
         device: _.omit(context.device, ['alarmFields']),
         learned: context.learned,
         cloud: context.cloud,
@@ -111,13 +119,23 @@ class AiAdvisor {
       },
       matchedRule: defaultRule,
     };
-    log.info(`Ask the LLM about ${finding.type} of ${mac}`);
-    const answer = await this.ask(FINDING_TYPE, meta, mac, settings.timeout);
-    if (!answer) {
-      return;
+    log.info(`Ask the LLM about ${pattern} for ${mac}`);
+    const answer = await this.ask(FINDING_TYPE, meta, mac, this.getSettings().timeout);
+    if (!answer || !['real', 'noise'].includes(answer.verdict)) {
+      return null;
     }
-    const records = await aiRuleManager.applyRules(answer.rules, { source: 'aca_judge', device: mac }, context);
-    log.info(`LLM on ${finding.type} of ${mac}: ${answer.verdict}, applied ${records.length} of ${(answer.rules || []).length} rules`);
+    const verdict = { verdict: answer.verdict, reason: String(answer.reason || '') };
+    await this.saveVerdict(pattern, verdict, FINDING_TYPE);
+    return verdict;
+  }
+
+  // what makes two findings the same question, whichever device of a kind found it: detector, destination and port, device type
+  getFindingPattern(context) {
+    const finding = context.finding;
+    const dest = String(finding.domain || finding.dst || '').toLowerCase();
+    const port = finding.dst_p || '';
+    const deviceType = context.device.type || 'unknown';
+    return `ALARM_ACA|${finding.type}|${dest}|${port}|${deviceType}`;
   }
 
   // Alarm: true for a security alarm the LLM has not judged yet; ACA alarms are left to the ACA judge, which already asked
@@ -142,22 +160,7 @@ class AiAdvisor {
   async judgeAlarm(alarm) {
     const mac = alarm['p.device.mac'];
     const pattern = this.getAlarmPattern(alarm);
-
-    let verdict = await this.getVerdict(pattern);
-    if (verdict) {
-      log.info(`Reuse the LLM verdict ${verdict.verdict} on ${pattern} for ${mac}, used ${verdict.hits} times`);
-    } else if (pendingAlarmPatterns.has(pattern)) {
-      // the same alarm often comes many times in a row: they all wait for the one question already asked
-      verdict = await pendingAlarmPatterns.get(pattern);
-    } else {
-      const question = this.askAboutAlarm(alarm, pattern); // question is a promise
-      pendingAlarmPatterns.set(pattern, question);
-      try {
-        verdict = await question;
-      } finally {
-        pendingAlarmPatterns.delete(pattern);
-      }
-    }
+    const verdict = await this.getOrAskVerdict(pattern, mac, () => this.askAboutAlarm(alarm, pattern));
 
     // with no answer the alarm is raised as before: a missed attack costs more than an extra alarm
     if (!verdict) {
@@ -205,6 +208,26 @@ class AiAdvisor {
     const detail = alarm['p.noticeType'] || alarm['p.suricata.signatureId'] || '';
     const dest = String(alarm['p.dest.name'] || alarm['p.dest.ip'] || '').toLowerCase();
     return `${alarm.type}|${detail}|${dest}`;
+  }
+
+  // the verdict on a pattern: the saved one while it lasts, else asked once however many wait for it at the same time; null with no answer
+  async getOrAskVerdict(pattern, mac, askLlm) {
+    const saved = await this.getVerdict(pattern);
+    if (saved) {
+      log.info(`Reuse the LLM verdict ${saved.verdict} on ${pattern} for ${mac}, used ${saved.hits} times`);
+      return saved;
+    }
+    // the same alarm or finding often comes many times in a row: they all wait for the one question already asked
+    if (pendingQuestions.has(pattern)) {
+      return pendingQuestions.get(pattern);
+    }
+    const question = askLlm(); // question is a promise
+    pendingQuestions.set(pattern, question);
+    try {
+      return await question;
+    } finally {
+      pendingQuestions.delete(pattern);
+    }
   }
 
   // the saved verdict on a pattern, counted as used once more, or null when there is none or it expired

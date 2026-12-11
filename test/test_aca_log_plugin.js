@@ -28,6 +28,7 @@ const Policy = require('../alarm/Policy.js');
 const HostManager = require('../net2/HostManager.js');
 const HostTool = require('../net2/HostTool.js');
 const AcaLogPlugin = require('../sensor/AcaLogPlugin.js');
+const aiAdvisor = require('../alarm/AiAdvisor.js');
 const LogReader = require('../util/LogReader.js');
 
 const DEFAULT_CONFIG = require('../net2/config.json').sensors.AcaLogPlugin;
@@ -729,6 +730,74 @@ describe('AcaLogPlugin', function () {
       expect(byDetector['p.aca.type']).to.equal('fan_out');
       expect(byDetector['p.device.mac']).to.equal(PRINTER_MAC);
       expect(byDetector.type).to.equal('ALARM_ACA');
+    });
+  });
+
+  describe('asking the LLM before an alarm', () => {
+    const dotLine = () => findingLine(COMPUTER_MAC, {
+      type: 'dns_bypass', msg: 'DOT to 1.1.1.1 instead of the local resolver',
+      dst: '1.1.1.1', dst_p: 853, proto: 'tcp', evidence: { method: 'dot', resolvers: ['1.1.1.1'] },
+    });
+    let verdicts, asked;
+
+    beforeEach(() => {
+      originals.isReady = aiAdvisor.isReady;
+      originals.judgeFinding = aiAdvisor.judgeFinding;
+      verdicts = [];
+      asked = [];
+      aiAdvisor.isReady = () => true;
+      aiAdvisor.judgeFinding = async (context, defaultRule) => {
+        asked.push({ type: context.finding.type, rule: defaultRule && defaultRule.name });
+        const next = verdicts.shift();
+        if (next instanceof Error) {
+          throw next;
+        }
+        return next === undefined ? null : next;
+      };
+    });
+
+    afterEach(() => {
+      aiAdvisor.isReady = originals.isReady;
+      aiAdvisor.judgeFinding = originals.judgeFinding;
+    });
+
+    it('raises a real finding with the verdict and reason on the alarm', async () => {
+      verdicts = [{ verdict: 'real', reason: 'a computer hiding its lookups' }];
+      await plugin.processLine(dotLine());
+
+      expect(asked).to.eql([{ type: 'dns_bypass', rule: 'dns_bypass_encrypted' }]);
+      expect(alarms).to.have.length(1);
+      expect(alarms[0]['p.ai.verdict']).to.equal('real');
+      expect(alarms[0]['p.ai.reason']).to.equal('a computer hiding its lookups');
+    });
+
+    it('keeps a noise finding from the owner and does not ask again while it cools down', async () => {
+      verdicts = [{ verdict: 'noise', reason: 'a browser with DNS over HTTPS' }];
+      await plugin.processLine(dotLine());
+      await plugin.processLine(dotLine());
+
+      expect(alarms).to.have.length(0);
+      expect(asked).to.have.length(1);
+    });
+
+    it('raises the alarm as before when the LLM gives no answer or fails', async () => {
+      verdicts = [undefined, new Error('cloud down')];
+      await plugin.processLine(dotLine());
+      cooldowns.clear();
+      await plugin.processLine(dotLine());
+
+      expect(alarms).to.have.length(2);
+      expect(alarms[0]['p.ai.verdict']).to.equal('unanswered');
+      expect(alarms[1]['p.ai.verdict']).to.equal('unanswered');
+    });
+
+    it('never asks about a finding a rule only logs as an event', async () => {
+      await plugin.processLine(findingLine(COMPUTER_MAC, {
+        type: 'lan_new_contact', msg: 'first contact', dst: '192.168.1.11', dst_p: 445, proto: 'tcp',
+      }));
+
+      expect(asked).to.have.length(0);
+      expect(events).to.have.length(1);
     });
   });
 

@@ -262,6 +262,76 @@ describe('AiAdvisor', function () {
       expect(records).to.have.lengthOf(0);
     });
   });
+
+  describe('judging a finding before it is alarmed on', () => {
+    // the verdicts and the kept-back findings live in memory here, never in the box's redis
+    let savedVerdicts, suppressed;
+
+    function findingContext(mac, deviceType, fields) {
+      return {
+        finding: Object.assign({ type: 'exec_download', dst: '45.89.230.17', dst_p: 80, domain: 'files.example.net' }, fields),
+        device: { id: mac, type: deviceType, name: 'camera', alarmFields: { 'p.device.ip': '192.168.1.12' } },
+        learned: {}, cloud: {}, summary: {},
+      };
+    }
+
+    before(() => {
+      originals.getVerdict = aiAdvisor.getVerdict;
+      originals.saveVerdict = aiAdvisor.saveVerdict;
+      originals.recordSuppressed2 = aiAdvisor.recordSuppressed;
+      aiAdvisor.getVerdict = async (pattern) => savedVerdicts.get(pattern) || null;
+      aiAdvisor.saveVerdict = async (pattern, verdict) => {
+        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, verdict));
+      };
+      aiAdvisor.recordSuppressed = async (alarm, pattern, reason) => {
+        suppressed.push({ alarm, pattern, reason });
+      };
+    });
+
+    after(() => {
+      aiAdvisor.getVerdict = originals.getVerdict;
+      aiAdvisor.saveVerdict = originals.saveVerdict;
+      aiAdvisor.recordSuppressed = originals.recordSuppressed2;
+    });
+
+    beforeEach(() => {
+      savedVerdicts = new Map();
+      suppressed = [];
+    });
+
+    it('asks once and reuses the verdict for another device of the same type', async () => {
+      answers = [{ verdict: 'real', reason: 'a camera fetching a program' }];
+      const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
+      const second = await aiAdvisor.judgeFinding(findingContext('AA:BB:CC:00:00:09', 'camera'), { name: 'exec_download' });
+      expect(first.verdict).to.equal('real');
+      expect(second.verdict).to.equal('real');
+      expect(calls).to.have.lengthOf(1);
+      expect(calls[0].type).to.equal('aca_judge');
+    });
+
+    it('asks again for a device of another type', async () => {
+      answers = [{ verdict: 'real', reason: 'x' }, { verdict: 'noise', reason: 'a computer updating itself' }];
+      await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
+      const computer = await aiAdvisor.judgeFinding(findingContext('AA:BB:CC:00:00:09', 'laptop'), { name: 'exec_download' });
+      expect(computer.verdict).to.equal('noise');
+      expect(calls).to.have.lengthOf(2);
+      expect(suppressed).to.have.lengthOf(1);
+      expect(suppressed[0].reason).to.equal('a computer updating itself');
+    });
+
+    it('gives no verdict and saves nothing when the LLM gives no answer', async () => {
+      answers = [busy(false)];
+      const verdict = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
+      expect(verdict).to.be.null;
+      expect(savedVerdicts.size).to.equal(0);
+    });
+
+    it('names the finding pattern without the device MAC', () => {
+      const pattern = aiAdvisor.getFindingPattern(findingContext(MAC, 'camera'));
+      expect(pattern).to.equal('ALARM_ACA|exec_download|files.example.net|80|camera');
+      expect(pattern).to.not.include(MAC);
+    });
+  });
 });
 
 describe('DeviceReviewPlugin picking devices', function () {
