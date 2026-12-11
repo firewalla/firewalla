@@ -54,6 +54,8 @@ const SYSTEM_CHRONYD = '/usr/sbin/chronyd'
 // flock's exit code when chrony_nts.sh holds the lock
 const LOCK_BUSY = 75
 const UNSYNCED_LOG_DELAY = 10 * 60 * 1000
+// how often job() asks chrony_nts.sh whether a hold has expired, so it costs one process per hour at most
+const HOLD_CHECK_INTERVAL = 60 * 60 * 1000
 
 
 class NTPRedirectPlugin extends MonitorablePolicyPlugin {
@@ -92,6 +94,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     this.localServerStatus = true
     this.runDone = false
     this.ensuring = false
+    this.holdCheckedAt = 0
     this.chronySince = 0
     this.unsyncedChecked = false
   }
@@ -134,6 +137,23 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
       log.info('NTP server list updated', content);
     }
     this.serverListWritten = content
+  }
+
+  // ensure drops pending while a hold exists, so nothing else would look at the hold again before the next boot or
+  // list change; the expiry rule lives in chrony_nts.sh only, and ensure itself clears the expired hold
+  async expireHold() {
+    if (!this.runDone || !fs.existsSync(CHRONY_HOLD)) return
+    if (Date.now() - this.holdCheckedAt < HOLD_CHECK_INTERVAL) return
+    this.holdCheckedAt = Date.now()
+    try {
+      await execAsync(`sudo ${CHRONY_NTS_SH} hold-expired`, { timeout: 10000 });
+    } catch (err) {
+      // exit code 1: not expired yet
+      if (err.code !== 1) log.warn('chrony_nts.sh hold-expired failed', err.message);
+      return
+    }
+    log.info('chrony hold expired, migration pending');
+    await fsp.writeFile(CHRONY_PENDING, '').catch((err) => log.error('Failed to set', CHRONY_PENDING, err.message));
   }
 
   // asset installs and server list changes set pending; ensure is serialised with the daemon restarts here by the lock
@@ -308,6 +328,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
   async job(retry = 5) {
     super.job()
 
+    await this.expireHold();
     await this.ensureIfPending();
     const service = platform.getNtpServiceName();
     await this.logIfUnsynced(service);
