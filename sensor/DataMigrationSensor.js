@@ -17,6 +17,7 @@
 const log = require('../net2/logger.js')(__filename);
 
 const Sensor = require('./Sensor.js').Sensor;
+const sem = require('./SensorEventManager.js').getInstance();
 
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const pclient = require('../util/redis_manager.js').getPublishClient();
@@ -233,9 +234,36 @@ class DataMigrationSensor extends Sensor {
         // LogQuery waits on this one, as it is the later of the two
         await this.backfillSumFlowCategory();
         break;
+      case "new_device_tag_undecided":
+        await this.followQuarantinedDevices();
+        break;
       default:
         log.warn("Unrecognized code name: " + codeName);
     }
+  }
+
+  // A device already in a quarantine group gets an entry in new_device_tag:undecided, so a move to
+  // a quarantine-off network takes it out like a device quarantined from now on. The box kept no
+  // record of who put it there, so a device quarantined by hand is included
+  async followQuarantinedDevices() {
+    const groups = new Set();
+    for (const key of ['policy:system'].concat(await rclient.scanResults('policy:network:*'))) {
+      const policy = JSON.parse(await rclient.hgetAsync(key, 'newDeviceTag'));
+      if (policy && policy.tag)
+        groups.add(String(policy.tag));
+    }
+    const entries = {};
+    for (const host of await hostTool.getAllMACEntries()) {
+      const [tags, userTags] = (await rclient.hmgetAsync(`policy:mac:${host.mac}`, 'tags', 'userTags')).map(v => JSON.parse(v) || []);
+      if (!host.intf || tags.length !== 1 || !groups.has(String(tags[0])) || userTags.length)
+        continue;
+      const entry = `${host.intf},${tags[0]}`;
+      if (await rclient.hsetnxAsync(Constants.REDIS_KEY_NEW_DEVICE_TAG_UNDECIDED, host.mac, entry))
+        entries[host.mac] = entry;
+    }
+    log.info(`Following ${Object.keys(entries).length} quarantined devices`);
+    // NewDeviceTagSensor may have read the hash already
+    sem.emitLocalEvent({ type: 'NewDeviceTag:UndecidedAdded', entries, suppressEventLogging: true });
   }
 
   // Members written before the flow_inline_intel upgrade don't carry the coded category
