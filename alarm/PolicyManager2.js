@@ -1788,9 +1788,31 @@ class PolicyManager2 {
   async _enforce(policy) {
     log.info(`Enforce policy ${policy.pid}:`, policy.action || "block", policy.type, policy.target, policy.scope, policy.tag);
 
-    const type = policy["i.type"] || policy["type"]; //backward compatibility
-
+    const previousActivatedTime = policy.activatedTime;
     await this._refreshActivatedTime(policy);
+
+    try {
+      return await this._enforceRules(policy);
+    } catch (err) {
+      if (!previousActivatedTime) {
+        await this._rollbackActivatedTime(policy).catch((rollbackErr) => {
+          log.error(`Failed to roll back activatedTime of policy ${policy.pid}`, rollbackErr.message);
+        });
+      }
+      throw err;
+    }
+  }
+
+  async _rollbackActivatedTime(policy) {
+    const policyKey = policyPrefix + policy.pid;
+    const stored = await rclient.hgetAsync(policyKey, "activatedTime");
+    if (stored !== null && String(stored) === String(policy.activatedTime))
+      await rclient.hdelAsync(policyKey, "activatedTime");
+    delete policy.activatedTime;
+  }
+
+  async _enforceRules(policy) {
+    const type = policy["i.type"] || policy["type"]; //backward compatibility
 
     if (this.isFirewallaOrCloud(policy) && (policy.action || "block") === "block") {
       throw new Error("Firewalla and it's cloud service can't be blocked.")
