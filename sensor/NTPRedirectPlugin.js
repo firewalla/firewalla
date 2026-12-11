@@ -54,8 +54,10 @@ const SYSTEM_CHRONYD = '/usr/sbin/chronyd'
 // flock's exit code when chrony_nts.sh holds the lock
 const LOCK_BUSY = 75
 const UNSYNCED_LOG_DELAY = 10 * 60 * 1000
-// how often job() asks chrony_nts.sh whether a hold has expired, so it costs one process per hour at most
-const HOLD_CHECK_INTERVAL = 60 * 60 * 1000
+// seconds between job() asking chrony_nts.sh whether a hold has expired, so it costs one process per hour at most
+const HOLD_CHECK_INTERVAL = 60 * 60
+// chrony_nts.sh hold-expired: 0 expired, this when it has not (or there is no hold), anything else is a failed run
+const HOLD_NOT_EXPIRED = 3
 
 
 class NTPRedirectPlugin extends MonitorablePolicyPlugin {
@@ -94,7 +96,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     this.localServerStatus = true
     this.runDone = false
     this.ensuring = false
-    this.holdCheckedAt = 0
+    this.holdCheckedAt = null
     this.chronySince = 0
     this.unsyncedChecked = false
   }
@@ -149,13 +151,13 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
   // list change; the expiry rule lives in chrony_nts.sh only, and ensure itself clears the expired hold
   async expireHold() {
     if (!this.runDone || !fs.existsSync(CHRONY_HOLD)) return
-    if (Date.now() - this.holdCheckedAt < HOLD_CHECK_INTERVAL) return
-    this.holdCheckedAt = Date.now()
+    // process.uptime() and not Date.now(): a clock set back must not stall the check
+    if (this.holdCheckedAt !== null && process.uptime() - this.holdCheckedAt < HOLD_CHECK_INTERVAL) return
+    this.holdCheckedAt = process.uptime()
     try {
       await execAsync(`sudo ${CHRONY_NTS_SH} hold-expired`, { timeout: 10000 });
     } catch (err) {
-      // exit code 1: not expired yet
-      if (err.code !== 1) log.warn('chrony_nts.sh hold-expired failed', err.message);
+      if (err.code !== HOLD_NOT_EXPIRED) log.warn('chrony_nts.sh hold-expired failed', err.message);
       return
     }
     log.info('chrony hold expired, migration pending');
