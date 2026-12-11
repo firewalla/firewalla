@@ -542,7 +542,7 @@ class Monitorable {
   async qosTimer(policy = {}) {
     if (this._qosTimer)
       clearTimeout(this._qosTimer);
-    if (policy.hasOwnProperty("state") && !isNaN(policy.state) && policy.time) {
+    if (policy.hasOwnProperty("state") && !isNaN(policy.time) && policy.time) {
       const nextState = policy.state;
       if (Number(policy.time) > Date.now() / 1000) {
         this._qosTimer = setTimeout(() => {
@@ -578,6 +578,9 @@ class Monitorable {
   }
 
   async _extractAllTags(tagUid, tagType, result) {
+    // already visited, also stops a cycle of parent groups from recursing forever
+    if (_.has(result, [tagType, tagUid]))
+      return;
     const TagManager = require('./TagManager.js');
     const tag = TagManager.getTagByUid(tagUid);
     if (!tag)

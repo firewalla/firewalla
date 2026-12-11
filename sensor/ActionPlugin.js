@@ -16,7 +16,7 @@
 
 const log = require('../net2/logger.js')(__filename);
 const _ = require('lodash');
-const { difference } = require('../util/util.js');
+const { difference, redactLog, redactPair } = require('../util/util.js');
 const extensionManager = require('../sensor/ExtensionManager.js');
 const Sensor = require('./Sensor.js').Sensor;
 const key = "action:history";
@@ -122,7 +122,21 @@ class ActionPlugin extends Sensor {
       action.diff = difference(newValue, action.origin);
     }
 
-    await rclient.zaddAsync(key, ts, JSON.stringify(action))
+    await rclient.zaddAsync(key, ts, JSON.stringify(this.redactRecord(action)))
+  }
+
+  // secrets masked only after the diff is taken, before and after together so a changed one still shows as changed
+  redactRecord(action) {
+    let { origin, diff } = action;
+    let value = _.get(action, 'action.value');
+    if (_.isPlainObject(diff)) { // a network config save: changed sections, before in origin and after in diff
+      [origin, diff] = redactPair(origin, diff);
+      value = redactLog(value);
+    } else
+      [origin, value] = redactPair(origin, value);
+    const record = Object.assign({}, action, { origin, diff });
+    if (action.action) record.action = Object.assign({}, action.action, { value });
+    return record;
   }
 
   stringToJSON(string) {
