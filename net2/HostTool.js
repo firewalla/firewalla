@@ -391,6 +391,11 @@ class HostTool {
     return this.getMACEntry(entry.mac)
   }
 
+  // an address in the box's subnets, or one a known device was last seen on (e.g. left over from an old prefix)
+  async isLocalOrKnownIP(ip) {
+    return sysManager.isLocalIP(ip) || !!await this.getMacEntryByIPRecord(ip)
+  }
+
   async getAllMACs() {
     const keys = await rclient.scanResults("host:mac:*");
     return keys.map(key => key.substring(9)).filter(Boolean);

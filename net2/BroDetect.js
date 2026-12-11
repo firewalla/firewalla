@@ -2101,7 +2101,7 @@ class BroDetect {
 
         // make sure lh points to local device, a known device whose address is outside the box's
         // subnets counts as local so the alarm is filed under it
-        if (lh && !sysManager.isLocalIP(lh) && !await hostTool.getMacEntryByIPRecord(lh)) {
+        if (lh && !await hostTool.isLocalOrKnownIP(lh)) {
           let tmp = lh;
           lh = dh;
           dh = tmp;
