@@ -31,6 +31,14 @@ const em = new ExceptionManager()
 
 const HostTool = require('../net2/HostTool.js')
 const hostTool = new HostTool();
+const Host = require('../net2/Host.js');
+const HostManager = require('../net2/HostManager.js');
+const TagManager = require('../net2/TagManager.js');
+const hostManager = new HostManager();
+const NetworkProfileManager = require('../net2/NetworkProfileManager.js');
+const MessageBus = require('../net2/MessageBus.js');
+const messageBus = new MessageBus('info');
+const { deleteHostsRelatedData, resetDap } = require('../net2/DeviceCleanup.js');
 
 const _ = require('lodash');
 
@@ -41,7 +49,7 @@ const migrationPrefix = "oldDataMigration";
 
 const CommonKeys = require('../net2/CommonKeys.js');
 
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
@@ -50,6 +58,21 @@ const fsp = require('fs').promises;
 const f = require('../net2/Firewalla.js');
 const sysManager = require('../net2/SysManager.js');
 const Policy = require('../alarm/Policy.js');
+
+const MIN_HOST_TTL = 6 * 3600;
+const MAX_HOST_TTL_EXPIRY_PER_RUN = 200; // per network
+// a candidate stays expirable while it has not been active since it was read and has not been
+// pinned or DHCP-reserved since the exemption set was built
+const EXPIRABLE_CHECK = 'local v = redis.call("hmget", KEYS[1], "lastActiveTimestamp", "firstFoundTimestamp", "pinned") ' +
+  'if (v[1] or v[2]) ~= ARGV[1] or v[3] or redis.call("sismember", KEYS[3], ARGV[2]) == 1 ' +
+  'or redis.call("sismember", KEYS[4], ARGV[2]) == 1 then return 0 end ';
+const IS_EXPIRABLE_SCRIPT = EXPIRABLE_CHECK + 'return 1';
+// removes an expirable host:mac and returns its fields
+const UNLINK_IF_EXPIRABLE_SCRIPT = EXPIRABLE_CHECK +
+  'local h = redis.call("hgetall", KEYS[1]) ' +
+  'redis.call("unlink", KEYS[1]) redis.call("zrem", KEYS[2], ARGV[2]) return h';
+const ZADD_IF_EXISTS_SCRIPT = 'if redis.call("exists", KEYS[1]) == 0 then return 0 end ' +
+  'return redis.call("zadd", KEYS[2], ARGV[1], ARGV[2])';
 
 function arrayDiff(a, b) {
   return a.filter(function(i) {return b.indexOf(i) < 0;});
@@ -123,17 +146,79 @@ class OldDataCleanSensor extends Sensor {
     return count;
   }
 
-  async regularClean(fullClean = false) {
+  // maxMem is the trigger threshold, not the hard memory limit
+  async cleanByMaxMem(key, maxMem, keepCount = 100) {
+    if (!maxMem)
+      return;
+    try {
+      // SAMPLES 0 walks the whole key and can block Redis, avoid using it
+      const usage = Number(await rclient.memoryAsync("usage", key, "SAMPLES", 100));
+      if (!Number.isFinite(usage) || usage <= maxMem)
+        return;
+      const removed = await this.cleanToCount(key, keepCount + 1); // +1 to keep the first kept member
+      log.info(`${key} MEMORY USAGE ${usage} > ${maxMem}, kept latest ${keepCount}, removed ${removed}`);
+    } catch (err) {
+      log.error('Error cleaning by maxMem', key, err);
+    }
+  }
+
+  async buildHostTTLContext(enabled) {
+    const ctx = { ttlByIntf: {}, retained: new Set(), candidatesByIntf: {}, invalidate: [], candidates: [], otherJobExpires: !enabled };
+    if (!enabled) {
+      log.verbose('hostTTL expiry is running in the other clean job, skipped in this one');
+      return ctx;
+    }
+    try {
+      const globalTTL = this.config['host:mac'].expires;
+      for (const [uuid, np] of Object.entries(NetworkProfileManager.networkProfiles)) {
+        let ttl = np.getPolicyFast('hostTTL');
+        if (ttl === undefined || ttl === null)
+          continue;
+        if (typeof ttl === 'string' && ttl.trim() !== '')
+          ttl = Number(ttl);
+        if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) {
+          log.verbose(`Ignoring invalid hostTTL of network ${uuid}`, ttl);
+          continue;
+        }
+        if (ttl < MIN_HOST_TTL) {
+          log.info(`hostTTL ${ttl} of network ${uuid} is below ${MIN_HOST_TTL}, using ${MIN_HOST_TTL}`);
+          ttl = MIN_HOST_TTL;
+        }
+        ctx.ttlByIntf[uuid] = Math.min(ttl, globalTTL);
+      }
+      // an incomplete exemption set could delete a kept device, so hostTTL is skipped this run
+      if (!_.isEmpty(ctx.ttlByIntf))
+        ctx.retained = await hostManager.getAlwaysVisibleMACs(await hostManager.getPortforwardConfig(true), true, true);
+    } catch (err) {
+      log.error('Failed to read hostTTL of networks or the devices exempt from it, only the global host expiry applies', err);
+      ctx.ttlByIntf = {};
+    }
+    return ctx;
+  }
+
+  async regularClean(fullClean = false, withHostTTL = true) {
     let batch = []
+    const maxMemKeys = []
+    const hostTTLCtx = await this.buildHostTTLContext(withHostTTL)
+    // one lookup per tag in a clean, a tag has many time series keys
+    this.tagExists = new Map()
+    const execBatch = async () => {
+      await rclient.pipelineAndLog(batch)
+      batch = []
+      // only after the keys are gone, or a read in between caches them again
+      for (const mac of hostTTLCtx.invalidate)
+        hostTool.invalidateMacEntryCache(mac)
+      hostTTLCtx.invalidate = []
+    }
     await rclient.scanAll(null, async (keys) => {
       for (const key of keys) {
-        for (const {type, filterFunc, count, expireInterval, fullCleanOnly, customCleanerFunc, dropTTL} of this.filterFunctions) {
+        for (const {type, filterFunc, count, expireInterval, fullCleanOnly, customCleanerFunc, dropTTL, limits} of this.filterFunctions) {
           if (fullCleanOnly && !fullClean)
             continue;
           if (filterFunc(key)) {
             if (customCleanerFunc) {
               try {
-                await customCleanerFunc(type, key, batch)
+                await customCleanerFunc(type, key, batch, hostTTLCtx)
               } catch(err) {
                 log.error('Error executing customized clean', type, key, err)
               }
@@ -155,17 +240,24 @@ class OldDataCleanSensor extends Sensor {
                 batch.push(['zremrangebyrank', key, 0, -count])
               }
             }
+            const maxMem = limits && limits.maxMem;
+            if (maxMem) {
+              const keepCount = (limits && limits.keepCount) || 100;
+              maxMemKeys.push({ key, maxMem, keepCount })
+            }
           }
         }
 
-        if (batch.length > 200) {
-          await rclient.pipelineAndLog(batch)
-          batch = []
-        }
+        if (batch.length > 200)
+          await execBatch()
       }
     });
     if (batch.length)
-      await rclient.pipelineAndLog(batch)
+      await execBatch()
+    await this.expireHostTTLCandidates(hostTTLCtx)
+    // add a protection to prevent memory usage from growing too large
+    for (const { key, maxMem, keepCount } of maxMemKeys)
+      await this.cleanByMaxMem(key, maxMem, keepCount)
   }
 
   async cleanExceptions() {
@@ -195,6 +287,22 @@ class OldDataCleanSensor extends Sensor {
     if(ttl === -1) {
       batch.push(['unlink', key]);
     }
+  }
+
+  // drop names of subdomains2:<suffix> (net2/DNSTool.js) not seen in 24 hours, aligned with the lifetime of
+  // rdns:domain:<name>. this is the only place old names are pruned, readers do not prune
+  async cleanSubdomains(type, key, batch) {
+    batch.push(['zremrangebyscore', key, '-inf', Date.now() / 1000 - 86400]);
+  }
+
+  // traffic stats of a tag that no longer exists are not written or read any more, but its
+  // 1day and 1month keys would stay for years
+  async cleanTagTimeSeries(type, key, batch) {
+    const uid = key.split(':').slice(-3)[0];
+    if (!this.tagExists.has(uid))
+      this.tagExists.set(uid, await TagManager.tagUidExists(uid));
+    if (!this.tagExists.get(uid))
+      batch.push(['unlink', key]);
   }
 
   async cleanFlowGraphWhenInitializng() {
@@ -227,22 +335,85 @@ class OldDataCleanSensor extends Sensor {
     }
   }
 
-  async cleanHostData(type, key, batch) {
+  async cleanHostData(type, key, batch, hostTTLCtx) {
     const expireInterval = this.config[type] && this.config[type].expires
     const expireTS = Date.now() / 1000 - expireInterval;
-    const results = await rclient.hmgetAsync(key, 'lastActiveTimestamp', 'firstFoundTimestamp')
+    const results = await rclient.hmgetAsync(key, 'lastActiveTimestamp', 'firstFoundTimestamp', 'intf')
     if (!results) return
     const activeTS = results[0] || results[1]
     if (!activeTS) return
     if (activeTS < expireTS) {
       log.info(key, "Deleting due to timeout", activeTS);
       batch.push(['unlink', key])
-      if (type == 'host:mac')
+      if (type == 'host:mac') {
         batch.push(['zrem', Constants.REDIS_KEY_HOST_ACTIVE, key.substring(9)])
-    } else {
-      if (type == 'host:mac')
+        hostTTLCtx.invalidate.push(key.substring(9))
+      }
+    } else if (type == 'host:mac') {
+      if (await this.expireByHostTTL(key, activeTS, results[2], hostTTLCtx))
+        return
+      // the other job may expire the device before this batch runs, don't re-add it then
+      if (hostTTLCtx.otherJobExpires)
+        batch.push(['eval', ZADD_IF_EXISTS_SCRIPT, 2, key, Constants.REDIS_KEY_HOST_ACTIVE, activeTS, key.substring(9)])
+      else
         batch.push(['zadd', Constants.REDIS_KEY_HOST_ACTIVE, activeTS, key.substring(9)])
     }
+  }
+
+  // returns true when the device is left to expireHostTTLCandidates
+  async expireByHostTTL(key, activeTS, intf, ctx) {
+    const ttl = ctx.ttlByIntf[intf];
+    if (!ttl || activeTS >= Date.now() / 1000 - ttl)
+      return false;
+    const mac = key.substring(9);
+    // explicitly kept devices are left to the global expiry
+    if (ctx.retained.has(mac))
+      return false;
+    if ((ctx.candidatesByIntf[intf] || 0) >= MAX_HOST_TTL_EXPIRY_PER_RUN)
+      return false;
+
+    ctx.candidatesByIntf[intf] = (ctx.candidatesByIntf[intf] || 0) + 1;
+    ctx.candidates.push({ key, mac, activeTS, intf });
+    return true;
+  }
+
+  async expireHostTTLCandidates(ctx) {
+    if (!ctx.candidates.length)
+      return;
+    const expired = [];
+    let resetDapOn = true;
+    let noDapReset = 0;
+    for (const { key, mac, activeTS, intf } of ctx.candidates) {
+      let removed, dapReset = false
+      const keys = [key, Constants.REDIS_KEY_HOST_ACTIVE, Constants.REDIS_KEY_HOST_PINNED, Constants.REDIS_KEY_HOST_DHCPCONF];
+      try {
+        // a device active again, pinned or reserved since the scan keeps its record and its DAP state
+        if (!await rclient.evalAsync(IS_EXPIRABLE_SCRIPT, keys.length, ...keys, activeTS, mac))
+          continue;
+        // DAP looks the device up through FireApi, so it is reset while host:mac still exists
+        if (resetDapOn)
+          resetDapOn = dapReset = await resetDap([mac]);
+        removed = await rclient.evalAsync(UNLINK_IF_EXPIRABLE_SCRIPT, keys.length, ...keys, activeTS, mac);
+      } catch (err) {
+        // the device is kept and retried next run
+        log.error('Failed to expire by hostTTL', key, err);
+        continue;
+      }
+      if (!removed) // active again, pinned or reserved since the scan
+        continue;
+      expired.push(mac);
+      if (!dapReset)
+        noDapReset++;
+      log.info(key, "Deleting due to hostTTL", activeTS, intf);
+      hostTool.invalidateMacEntryCache(mac);
+      // tear down the device in every process, after its key is gone. It carries the removed fields,
+      // as FireMain may never have loaded the device, and FireApi/FireMon may hold one FireMain does not
+      messageBus.publish("DiscoveryEvent", "Device:Delete", mac, Object.assign(_.fromPairs(_.chunk(removed, 2)), { mac }));
+    }
+    if (!resetDapOn)
+      log.warn(`DAP resets stopped after a failure, ${noDapReset} devices expired by hostTTL without one`);
+    if (expired.length)
+      await deleteHostsRelatedData(expired);
   }
 
   async cleanDuplicatedPolicy() {
@@ -322,21 +493,15 @@ class OldDataCleanSensor extends Sensor {
   }
 
   async cleanAlarmIndex() {
-    const activeKey = "alarm_active";
-    const archiveKey = "alarm_archive";
     try {
-      let activeIndex = await rclient.zrangebyscoreAsync(activeKey, '-inf', '+inf');
-      let archiveIndex = await rclient.zrangebyscoreAsync(archiveKey, '-inf', '+inf');
       const batch = []
-
-      // exists returns a numbers of all existing with provided list, so this has to be done separately
-      const activeData = await rclient.pipelineAndLog(activeIndex.map(id => ['exists', '_alarm:'+id]))
-      for (let i in activeIndex) {
-        if (!activeData[i]) batch.push(['zrem', activeKey, activeIndex[i]])
-      }
-      const archiveData = await rclient.pipelineAndLog(archiveIndex.map(id => ['exists', '_alarm:'+id]))
-      for (let i in archiveIndex) {
-        if (!archiveData[i]) batch.push(['zrem', archiveKey, archiveIndex[i]])
+      for (const key of ["alarm_active", "alarm_archive", "event_alarm_active"]) {
+        const index = await rclient.zrangebyscoreAsync(key, '-inf', '+inf');
+        // exists returns a numbers of all existing with provided list, so this has to be done separately
+        const data = await rclient.pipelineAndLog(index.map(id => ['exists', '_alarm:'+id]))
+        for (let i in index) {
+          if (!data[i]) batch.push(['zrem', key, index[i]])
+        }
       }
       await rclient.pipelineAndLog(batch)
     } catch(err) {
@@ -411,6 +576,8 @@ class OldDataCleanSensor extends Sensor {
       log.warn(`The previous ${fullClean ? "full clean" : "regular clean"} scheduled job is still running, skip this time`);
       return;
     }
+    // a regular and a full clean may overlap, only one of them expires devices by hostTTL
+    const withHostTTL = !this.hostTTLRunning;
     try {
       if (fullClean)
         this.fullCleanRunning = true;
@@ -418,7 +585,12 @@ class OldDataCleanSensor extends Sensor {
         this.regularCleanRunning = true;
       log.info(`Start ${fullClean ? "full" : "regular"} cleaning old data in redis`)
 
-      await this.regularClean(fullClean);
+      if (withHostTTL)
+        this.hostTTLRunning = true;
+      await this.regularClean(fullClean, withHostTTL);
+      await Host.destroyOrphanEnvs().catch(err => {
+        log.error('Failed to destroy ipsets of removed devices', err);
+      });
 
       await this.cleanUserAgents();
       await this.cleanupAlarmExtendedKeys();
@@ -440,6 +612,8 @@ class OldDataCleanSensor extends Sensor {
         this.fullCleanRunning = false;
       else
         this.regularCleanRunning = false;
+      if (withHostTTL)
+        this.hostTTLRunning = false;
     }
   }
 
@@ -570,7 +744,7 @@ class OldDataCleanSensor extends Sensor {
         }
         if (shouldRemove) {
           log.info(`Directory ${file.name} under ${f.getUserConfigFolder()}/dnsmasq is no longer used in any historical network config, delete it`);
-          await exec(`rm -rf ${f.getUserConfigFolder()}/dnsmasq/${file.name}`).catch((err) => {});
+          await execFile("rm", ["-rf", `${f.getUserConfigFolder()}/dnsmasq/${file.name}`]).catch((err) => {});
         }
       }
     }
@@ -583,7 +757,8 @@ class OldDataCleanSensor extends Sensor {
     this._registerFilterFunction("flowDNS", (key) => key.startsWith("flow:dns:"), false, null, true);
     this._registerFilterFunction("flowLocal", (key) => key.startsWith("flow:local:"), false, null, true);
     this._registerFilterFunction("auditDrop", (key) => key.startsWith("audit:drop:"), false, null, true);
-    this._registerFilterFunction("auditAccept", (key) => key.startsWith("audit:accept:"), false, null, true);
+    // audit:dns:* holds allowed DNS records (dnsmasq_log_allow_redis), keep them like audit:accept:*
+    this._registerFilterFunction("auditAccept", (key) => key.startsWith("audit:accept:") || key.startsWith("audit:dns:"), false, null, true);
     this._registerFilterFunction("auditLocalDrop", (key) => key.startsWith("audit:local:drop"), false, null, true);
     this._registerFilterFunction("http", (key) => key.startsWith("flow:http:"));
     this._registerFilterFunction("x509", key => key.startsWith("flow:x509:"), false, this.cleanFlowX509.bind(this));
@@ -617,7 +792,12 @@ class OldDataCleanSensor extends Sensor {
     this._registerFilterFunction("api_stats", (key) => key.startsWith("api:stats:"));
     this._registerFilterFunction("sigDetectedServers", (key) => key.startsWith("category:") && key.endsWith(":sigDetectedServers"));
     this._registerFilterFunction("ntp_off_set", (key) => key === Constants.REDIS_KEY_NTP_OFF_SET);
+    this._registerFilterFunction("radius_event", (key) => key === Constants.REDIS_KEY_RADIUS_EVENTS);
     this._registerFilterFunction("flow_domain:", (key) => key.startsWith("flow_domain:"));
+    this._registerFilterFunction("subdomains2", (key) => key.startsWith("subdomains2:"), false, this.cleanSubdomains);
+    // timedTraffic:<stat>[:lo[:<direction>]]:tag:<uid>:<granularity>:<ts>. A blockStatsAggrCounter series is
+    // named from a setting key and event values, which may read "tag:<x>" without being a tag
+    this._registerFilterFunction("tagTimeSeries", (key) => /^timedTraffic:(?!blockStatsAggrCounter:)\w+(:lo(:\w+)?)?:tag:[^:]+:\w+:\d+$/.test(key), false, this.cleanTagTimeSeries.bind(this));
   }
 
   // dropTTL is only for types whose write path no longer sets TTL, otherwise persist fights with it
@@ -639,11 +819,12 @@ class OldDataCleanSensor extends Sensor {
     }
     let count = (this.config[type] && this.config[type].count * platformRetentionCountMultiplier) || 10000;
     let expireInterval = (this.config[type] && this.config[type].expires * platformRetentionTimeMultiplier) || 0;
+    const limits = this.config[type] && this.config[type].limits;
     if (count < 0)
       count = null;
     if (expireInterval < 0)
       expireInterval = null;
-    this.filterFunctions.push({type, filterFunc, count, expireInterval, fullCleanOnly, customCleanerFunc, dropTTL});
+    this.filterFunctions.push({type, filterFunc, count, expireInterval, fullCleanOnly, customCleanerFunc, dropTTL, limits});
   }
 
   run() {
