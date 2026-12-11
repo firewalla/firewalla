@@ -5,23 +5,48 @@
 # $3: url
 # $4: fullcontrol
 
-/home/pi/firewalla/scripts/techsupport short 10
+STAGE=/home/pi/tmp/sendlog
+
+cleanup() {
+  rm -rf -- "$STAGE" 2>/dev/null || sudo -n rm -rf -- "$STAGE"
+}
+
+fail() {
+  echo "encrypt-upload-s3: $1" >&2
+  exit 1
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p /home/pi/tmp || fail "cannot create /home/pi/tmp"
+cleanup
+mkdir -m 700 "$STAGE" || fail "cannot create staging directory"
+
+FIREWALLA_TMP="$STAGE" /home/pi/firewalla/scripts/techsupport short 10
+[[ -s "$STAGE/support.tar.gz" ]] || fail "techsupport did not produce a bundle"
+gzip -t "$STAGE/support.tar.gz" 2>/dev/null || fail "techsupport bundle is incomplete"
+
 GPG_VERSION=$(gpg --version | head -n 1 | awk '{print $3}' | awk -F. '{print $1}')
 
 if [[ $GPG_VERSION == "1" ]]; then
-  gpg --passphrase $2 --symmetric --cipher-algo AES256 /home/pi/tmp/support.tar.gz
+  gpg --passphrase "$2" --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
 else
-  echo $2 | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 /home/pi/tmp/support.tar.gz
+  echo "$2" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
 fi
+gpg_rc=$?
+[[ $gpg_rc -eq 0 && -s "$STAGE/support.tar.gz.gpg" ]] || fail "gpg failed with code $gpg_rc"
 
-mv /home/pi/tmp/support.tar.gz.gpg /home/pi/tmp/$1
+mv "$STAGE/support.tar.gz.gpg" "$STAGE/$1" || fail "cannot move encrypted bundle"
+[[ -s "$STAGE/$1" ]] || fail "encrypted bundle is missing"
 
 if [ -z "$4" ]
    then 
-       curl -sS --fail --upload /home/pi/tmp/$1 $3 
+       curl -sS --fail --upload "$STAGE/$1" "$3"
    else 
-       curl -sS --fail --upload /home/pi/tmp/$1 -H 'x-amz-acl: bucket-owner-full-control' $3
+       curl -sS --fail --upload "$STAGE/$1" -H 'x-amz-acl: bucket-owner-full-control' "$3"
 fi
 rc=$?
-rm -f /home/pi/tmp/$1
 exit $rc
