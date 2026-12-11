@@ -89,3 +89,75 @@ describe.skip('Test Host Tool', () => {
     })
   })
 });
+
+describe('HostTool.removeDupIPv4FromMacEntry', function() {
+  const testMac = 'AA:BB:CC:DD:EE:02';
+  const testIp = '192.168.9.9';
+  const rclient = require('../util/redis_manager.js').getRedisClient();
+  const macKey = `host:mac:${testMac}`;
+
+  beforeEach(async() => {
+    await rclient.hmsetAsync(macKey, {
+      mac: testMac,
+      ipv4: testIp,
+      ipv4Addr: testIp,
+      localDomain: 'olddevice'
+    });
+  });
+
+  afterEach(async() => {
+    await rclient.unlinkAsync(macKey);
+    hostTool.invalidateMacEntryCache(testMac);
+  });
+
+  it('should drop both ipv4 keys and invalidate the cached entry', async() => {
+    // prime the LRU so we can tell the invalidation actually happened
+    const before = await hostTool.getMACEntry(testMac);
+    expect(before.ipv4Addr).to.equal(testIp);
+
+    await hostTool.removeDupIPv4FromMacEntry(testMac, testIp, 'AA:BB:CC:DD:EE:03');
+
+    const raw = await rclient.hgetallAsync(macKey);
+    expect(raw.ipv4).to.be.undefined;
+    expect(raw.ipv4Addr).to.be.undefined;
+    expect(raw.localDomain).to.equal('olddevice');
+
+    const after = await hostTool.getMACEntry(testMac);
+    expect(after.ipv4Addr).to.be.undefined;
+  });
+
+  it('should keep an ipv4 that belongs to a different address', async() => {
+    await hostTool.removeDupIPv4FromMacEntry(testMac, '192.168.9.10', 'AA:BB:CC:DD:EE:03');
+    const raw = await rclient.hgetallAsync(macKey);
+    expect(raw.ipv4Addr).to.equal(testIp);
+  });
+});
+
+describe('HostTool.getAllMACEntries', function() {
+  const Constants = require('../net2/Constants.js');
+  const rclient = require('../util/redis_manager.js').getRedisClient();
+  const indexed = '00:00:5E:00:53:E1';
+  const unindexed = '00:00:5E:00:53:E2';
+  const recordless = '00:00:5E:00:53:E3';
+
+  before(async() => {
+    await hostTool.updateMACKey({ mac: indexed, ipv4Addr: '192.0.2.201', lastActiveTimestamp: Date.now() / 1000 });
+    await rclient.hmsetAsync(`host:mac:${unindexed}`, { mac: unindexed, ipv4Addr: '192.0.2.202' });
+    await rclient.zaddAsync(Constants.REDIS_KEY_HOST_ACTIVE, Date.now() / 1000, recordless);
+  });
+
+  after(async() => {
+    for (const mac of [indexed, unindexed, recordless]) {
+      await rclient.unlinkAsync(`host:mac:${mac}`);
+      await rclient.zremAsync(Constants.REDIS_KEY_HOST_ACTIVE, mac);
+      hostTool.invalidateMacEntryCache(mac);
+    }
+  });
+
+  it('should return the records of the MACs in the index, skipping index members without a record', async() => {
+    const macs = (await hostTool.getAllMACEntries()).map(entry => entry.mac);
+    expect(macs).to.include(indexed);
+    expect(macs).to.not.include(unindexed);
+    expect(macs).to.not.include(recordless);
+  });
+});

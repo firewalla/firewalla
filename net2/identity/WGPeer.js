@@ -24,12 +24,13 @@ const Constants = require('../Constants.js');
 const NetworkProfile = require('../NetworkProfile.js');
 const Message = require('../Message.js');
 const FireRouter = require('../FireRouter.js');
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 const spawn = require('child-process-promise').spawn;
 
 const Identity = require('../Identity.js');
 const country = require('../../extension/country/country.js');
 const _ = require('lodash');
+const { Address4, Address6 } = require('ip-address');
 
 class WGPeer extends Identity {
 
@@ -121,7 +122,7 @@ class WGPeer extends Identity {
                 if (endpoint !== "(none)")
                   obj.endpoint = endpoint;
                 obj.rxBytes = !isNaN(rxBytes) && Number(rxBytes) || 0;
-                obj.txBytes = !isNaN(rxBytes) && Number(txBytes) || 0;
+                obj.txBytes = !isNaN(txBytes) && Number(txBytes) || 0;
                 if (autonomousPeerInfo && autonomousPeerInfo[pubKey])
                   obj.router = autonomousPeerInfo[pubKey].router;
               } else {
@@ -301,7 +302,7 @@ class WGPeer extends Identity {
     }
 
     for (const intf of intfs) {
-      const endpointsResults = (await exec(`sudo ${this.wgCmd()} show ${intf} endpoints`).then(result => result.stdout.trim().split('\n')).catch((err) => {
+      const endpointsResults = (await execFile("sudo", [this.wgCmd(), "show", intf, "endpoints"]).then(result => result.stdout.trim().split('\n')).catch((err) => {
         log.debug(`Failed to show endpoints using ${this.wgCmd()} command`, err.message);
         return [];
       })).map(result => result.split(/\s+/g));
@@ -350,9 +351,26 @@ class WGPeer extends Identity {
     return [Message.MSG_WG_CONN_ACCEPTED];
   }
 
+  // a remote access peer only carries host routes of its own tunnel addresses,
+  // a site-to-site peer also routes the subnets behind it
+  static isHostRoute(cidr) {
+    const addr4 = new Address4(cidr);
+    if (addr4.isValid())
+      return addr4.subnetMask === 32;
+    const addr6 = new Address6(cidr);
+    if (addr6.isValid())
+      return addr6.subnetMask === 128;
+    return true; // an unparsable entry should not change the type of the peer
+  }
+
+  static getVpnNotificationType() {
+    return "wgvpn";
+  }
+
   getLocalizedNotificationKeySuffix() {
-    const obj = this.toJson();
-    return `.vpn.${_.isArray(obj.allowedIPs) && obj.allowedIPs.length > 1 ? "s2s" : "cs"}.wgvpn`;
+    const allowedIPs = this.o && this.o.allowedIPs;
+    const s2s = _.isArray(allowedIPs) && allowedIPs.some(cidr => !this.constructor.isHostRoute(cidr));
+    return `.vpn.${s2s ? "s2s" : "cs"}.${this.constructor.getVpnNotificationType()}`;
   }
 
   getReadableName() {

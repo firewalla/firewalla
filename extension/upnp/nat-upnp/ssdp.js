@@ -1,6 +1,7 @@
 var dgram = require('dgram');
 var util = require('util');
 var os = require('os');
+var url = require('url');
 var EventEmitter = require('events').EventEmitter;
 var ssdp = exports;
 
@@ -17,6 +18,7 @@ function Ssdp(opts) {
   this._queue = [];
   this.listenAddr = this._opts.listenAddr || null;
   this.type = this._opts.type || 'udp4';
+  this._allowedSourceAddress = this._opts.allowedSourceAddress || null;
 
   // Create sockets on all external interfaces
   this.createSockets();
@@ -155,11 +157,22 @@ Ssdp.prototype.parseResponse = function parseResponse(response, addr, remote) {
   // Ignore incorrect packets
   if (!/^(HTTP|NOTIFY)/m.test(response)) return;
 
+  if (this._allowedSourceAddress && (!remote || remote.address !== this._allowedSourceAddress)) return;
+
   var headers = Ssdp.parseMimeHeader(response);
 
   // We are only interested in messages that can be matched against the original
   // search target
   if (!headers.st) return;
+
+  // the description must be on the responder, so a reply cannot point the client at another host
+  var host;
+  try {
+    host = url.parse(headers.location || '').hostname;
+  } catch (e) {
+    return;
+  }
+  if (!remote || host !== remote.address) return;
 
   this.emit('_device', headers, addr);
 };

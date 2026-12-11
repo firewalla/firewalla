@@ -21,7 +21,6 @@ const platform = PlatformLoader.getPlatform();
 const Constants = require('../Constants.js');
 const WGPeer = require('./WGPeer.js');
 const Message = require('../Message.js');
-const _ = require('lodash');
 
 class AWGPeer extends WGPeer {
 
@@ -63,9 +62,8 @@ class AWGPeer extends WGPeer {
     return [Message.MSG_AMNEZIAWG_CONN_ACCEPTED];
   }
 
-  getLocalizedNotificationKeySuffix() {
-    const obj = this.toJson();
-    return `.vpn.${_.isArray(obj.allowedIPs) && obj.allowedIPs.length > 1 ? "s2s" : "cs"}.awgvpn`;
+  static getVpnNotificationType() {
+    return "awgvpn";
   }
   
 }
