@@ -27,118 +27,61 @@ const bone = require('../lib/Bone.js');
 const aiRuleManager = require('./AiRuleManager.js');
 const aiActionManager = require('./AiActionManager.js');
 
-// the one switch for every LLM question; turning it on means agreeing to send findings, alarms and device summaries to the cloud
+// turning it on means agreeing to send findings, alarms and device summaries to the cloud
 const FEATURE_NAME = 'ai_advisor';
-const MAX_FIELD_LENGTH = 500;
 
-// the cloud reasoning types, one per kind of question
+// the cloud reasoning types
 const FINDING_TYPE = 'aca_judge';
 const ALARM_TYPE = 'alarm_judge';
 const REVIEW_TYPE = 'device_review';
+
+const DEFAULTS = {
+  // the cloud path drops a request with no answer after about a minute
+  timeoutSeconds: 55,
+  // counted from the end of the last question, so it covers fishbone's cooldown however fishbone measures it
+  cooldownMs: 11000,
+  verdictTtl: 7 * 86400,
+};
+
+// set on an alarm once it was judged, so it is not judged again when it comes back to the alarm queue
+const VERDICT_FIELD = 'p.ai.verdict';
+const REASON_FIELD = 'p.ai.reason';
+const VERDICT_KEY_PREFIX = 'ai:verdict:';
+const SUPPRESSED_KEY = 'ai:suppressed';
+const SUPPRESSED_MAX = 200;
 
 // never sent to the cloud: who the user is and where, not what the traffic did
 const ALARM_FIELDS_NOT_SENT = [
   'p.device.name', 'p.device.id', 'p.device.ip', 'p.device.guid', 'p.device.real.ip',
   'p.device.latitude', 'p.device.longitude', 'p.device.country', 'p.device.wgPeer', 'p.device.awgPeer',
 ];
-// interfaces and the user's own groups and tags
 const ALARM_FIELD_PREFIXES_NOT_SENT = ['p.intf.', 'p.tag.', 'p.utag.'];
+// longer alarm values are evidence dumps the LLM does not need
+const MAX_FIELD_LENGTH = 500;
 const FINDING_FIELDS_NOT_SENT = ['src', 'src_l2_addr', 'uid'];
 
-const DEFAULTS = {
-  // seconds; the cloud path drops a request with no answer after about a minute
-  timeout: 55,
-  // counted from the end of the last question, which covers the cooldown whether fishbone starts it when a question arrives or when it is answered
-  cooldownMs: 11000,
-  // seconds a verdict is reused for alarms of the same pattern before the LLM is asked again
-  verdictTtl: 7 * 86400,
-};
-
-// one hash per alarm pattern, for every device: the LLM's last verdict on it and how often it was reused
-const VERDICT_KEY_PREFIX = 'ai:verdict:';
-// the alarms the LLM kept from the user, newest first, so a person can check them
-const SUPPRESSED_KEY = 'ai:suppressed';
-const SUPPRESSED_MAX = 200;
-// set on an alarm once it was judged, so it is not judged again when it comes back to the alarm queue
-const VERDICT_FIELD = 'p.ai.verdict';
-const REASON_FIELD = 'p.ai.reason';
-// pattern -> the question about it still waiting for an answer
-const pendingQuestions = new Map();
-
-// fishbone answers "busy" to any question within about 10 seconds of the box's last one, whatever its type, so questions wait in one line
+// fishbone rejects any question within about 10 seconds of the box's last one, whatever its type, so all questions share one line
 const CLOUD_LOCK = 'cloud_reasoning';
 const MAX_WAITING = 20;
-const cloudLock = new AsyncLock({ maxPending: MAX_WAITING });
-// more than one only for a cooldown started by another process on the box, such as dap
+// more than one only for a cooldown another process on the box started, such as dap
 const MAX_ATTEMPTS = 3;
-// when the last question to the cloud ended, in ms
+
+// state
+const cloudLock = new AsyncLock({ maxPending: MAX_WAITING });
+// pattern -> the answer still on its way for it
+const pendingAnswers = new Map();
+// ms
 let lastAskEnd = 0;
 
-// Every question to the LLM goes through here, to the cloud reasoning service; answers become rules through AiRuleManager and actions through AiActionManager
 class AiAdvisor {
 
-  getSettings() {
-    return Object.assign({}, DEFAULTS, fc.getConfig().aiAdvisor || {});
-  }
+  // ---- public API ----
 
-  // true when the switch is on and the box can reach the cloud, which needs its cloud token
   isReady() {
     return fc.isFeatureOn(FEATURE_NAME) && Boolean(bone.getToken());
   }
 
-  // the cloud gets the device MAC hashed, the same way DAP sends it: base64(sha256(uppercase MAC with colons))
-  hashMac(mac) {
-    return crypto.createHash('sha256').update(String(mac).toUpperCase()).digest('base64');
-  }
-
-  // ACA judge: whether a finding a default rule wants to alarm on reaches the owner; the verdict, or null with no answer
-  async judgeFinding(context, defaultRule) {
-    const finding = context.finding;
-    const mac = context.device.id;
-    const pattern = this.getFindingPattern(context);
-    const verdict = await this.getOrAskVerdict(pattern, mac, () => this.askAboutFinding(context, defaultRule, pattern));
-    if (verdict && verdict.verdict === 'noise') {
-      const dest = finding.domain || finding.dst;
-      await this.recordSuppressed({ type: `ALARM_ACA ${finding.type}`, 'p.device.mac': mac, 'p.dest.name': dest }, pattern, verdict.reason);
-      log.info(`LLM kept back ${finding.type} of ${mac} to ${dest}: ${verdict.reason}`);
-    }
-    return verdict;
-  }
-
-  // the LLM's verdict on a new finding pattern, saved for later findings of the pattern; null without an answer
-  async askAboutFinding(context, defaultRule, pattern) {
-    const mac = context.device.id;
-    // the LLM needs what the device is, not the alarm payload fields
-    const meta = {
-      context: {
-        finding: context.finding,
-        device: _.omit(context.device, ['alarmFields']),
-        learned: context.learned,
-        cloud: context.cloud,
-        summary: context.summary,
-      },
-      matchedRule: defaultRule,
-    };
-    log.info(`Ask the LLM about ${pattern} for ${mac}`);
-    const answer = await this.ask(FINDING_TYPE, meta, mac, this.getSettings().timeout);
-    if (!answer || !['real', 'noise'].includes(answer.verdict)) {
-      return null;
-    }
-    const verdict = { verdict: answer.verdict, reason: String(answer.reason || '') };
-    await this.saveVerdict(pattern, verdict, FINDING_TYPE);
-    return verdict;
-  }
-
-  // what makes two findings the same question, whichever device of a kind found it: detector, destination and port, device type
-  getFindingPattern(context) {
-    const finding = context.finding;
-    const dest = String(finding.domain || finding.dst || '').toLowerCase();
-    const port = finding.dst_p || '';
-    const deviceType = context.device.type || 'unknown';
-    return `ALARM_ACA|${finding.type}|${dest}|${port}|${deviceType}`;
-  }
-
-  // Alarm: true for a security alarm the LLM has not judged yet; ACA alarms are left to the ACA judge, which already asked
+  // a security alarm the LLM has not judged yet; ACA alarms are left to the ACA judge, which already asked
   shouldJudgeAlarm(alarm) {
     if (!alarm.isSecurityAlarm() || alarm.type === 'ALARM_ACA') {
       return false;
@@ -156,81 +99,109 @@ class AiAdvisor {
     return this.isReady();
   }
 
-  // Alarm: decides whether a security alarm reaches the user; the alarm to raise, with the verdict on it, or null when the LLM kept it back as noise
+  // { verdict: 'real' | 'noise' | 'unanswered', reason }; never throws
   async judgeAlarm(alarm) {
     const mac = alarm['p.device.mac'];
     const pattern = this.getAlarmPattern(alarm);
-    const verdict = await this.getOrAskVerdict(pattern, mac, () => this.askAboutAlarm(alarm, pattern));
-
-    // with no answer the alarm is raised as before: a missed attack costs more than an extra alarm
-    if (!verdict) {
-      alarm[VERDICT_FIELD] = 'unanswered';
-      return alarm;
-    }
-    if (verdict.verdict === 'noise') {
-      await this.recordSuppressed(alarm, pattern, verdict.reason);
-      log.info(`LLM kept back ${alarm.type} of ${mac} to ${alarm['p.dest.name'] || alarm['p.dest.ip']}: ${verdict.reason}`);
-      return null;
-    }
-    alarm[VERDICT_FIELD] = 'real';
-    alarm[REASON_FIELD] = verdict.reason;
-    return alarm;
+    const about = { type: alarm.type, mac: mac, dest: alarm['p.dest.name'] || alarm['p.dest.ip'] };
+    return this.judge(ALARM_TYPE, pattern, { alarm: alarm }, about);
   }
 
-  // the LLM's verdict on a new alarm pattern, saved for later alarms of the pattern; null without an answer
-  async askAboutAlarm(alarm, pattern) {
-    const mac = alarm['p.device.mac'];
-    // only the alarm's own fields; long values are evidence dumps, not needed
-    const fields = {};
-    for (const key of Object.keys(alarm)) {
-      if (key !== 'type' && !key.startsWith('p.')) {
-        continue;
-      }
-      const value = alarm[key];
-      if (typeof value === 'string' && value.length > MAX_FIELD_LENGTH) {
-        continue;
-      }
-      fields[key] = value;
-    }
-
-    log.info(`Ask the LLM about ${pattern} for ${mac}`);
-    const answer = await this.ask(ALARM_TYPE, { alarm: fields }, mac, this.getSettings().timeout);
-    if (!answer || !['real', 'noise'].includes(answer.verdict)) {
-      return null;
-    }
-    const verdict = { verdict: answer.verdict, reason: String(answer.reason || '') };
-    await this.saveVerdict(pattern, verdict, ALARM_TYPE);
-    return verdict;
+  // { verdict: 'real' | 'noise' | 'unanswered', reason }; never throws
+  async judgeFinding(context, defaultRule) {
+    const finding = context.finding;
+    const pattern = this.getFindingPattern(context);
+    const about = { type: `ALARM_ACA ${finding.type}`, mac: context.device.id, dest: finding.domain || finding.dst };
+    return this.judge(FINDING_TYPE, pattern, { context: context, matchedRule: defaultRule }, about);
   }
 
-  // what makes two alarms the same question, whichever device raised them: kind, signature or notice, and destination
+  // the cloud's answer with the rules applied and the actions taken in answer.takenActions, or null
+  async adviseOnReview(summary) {
+    const mac = summary.device.mac;
+    log.info(`Ask the LLM to review ${mac}: ${summary.traffic.totals.destinations} destinations, ${summary.traffic.flaggedCount} flagged`);
+    const answer = await this.ask(REVIEW_TYPE, { summary: summary }, mac);
+    if (!answer) {
+      return null;
+    }
+    const origin = { source: 'device_review', device: mac };
+
+    // rules come with any verdict: a normal device can still teach a layer what to leave alone
+    const ruleRecords = await aiRuleManager.applyRules(answer.rules, origin);
+    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, applied ${ruleRecords.length} of ${(answer.rules || []).length} rules`);
+
+    answer.takenActions = await aiActionManager.applyActions(answer, origin);
+    log.info(`LLM review of ${mac}: took ${answer.takenActions.length} of ${(answer.actions || []).length} actions`);
+    return answer;
+  }
+
+  // two alarms are the same question whichever device raised them: kind, signature or notice, destination
   getAlarmPattern(alarm) {
     const detail = alarm['p.noticeType'] || alarm['p.suricata.signatureId'] || '';
     const dest = String(alarm['p.dest.name'] || alarm['p.dest.ip'] || '').toLowerCase();
     return `${alarm.type}|${detail}|${dest}`;
   }
 
-  // the verdict on a pattern: the saved one while it lasts, else asked once however many wait for it at the same time; null with no answer
-  async getOrAskVerdict(pattern, mac, askLlm) {
+  // two findings are the same question for every device of a type: detector, destination and port, device type
+  getFindingPattern(context) {
+    const finding = context.finding;
+    const dest = String(finding.domain || finding.dst || '').toLowerCase();
+    const port = finding.dst_p || '';
+    const deviceType = context.device.type || 'unknown';
+    return `ALARM_ACA|${finding.type}|${dest}|${port}|${deviceType}`;
+  }
+
+  // ---- verdicts ----
+
+  // an error anywhere ends as unanswered, so the alarm still goes out: a missed attack costs more than an extra alarm
+  async judge(type, pattern, input, about) {
+    try {
+      const judgement = await this.getOrAskVerdict(type, pattern, about.mac, input);
+      if (!judgement) {
+        return { verdict: 'unanswered' };
+      }
+      if (judgement.verdict === 'noise') {
+        await this.recordSuppressed(about, pattern, judgement.reason);
+        log.info(`LLM kept back ${about.type} of ${about.mac} to ${about.dest}: ${judgement.reason}`);
+      }
+      return judgement;
+    } catch (err) {
+      log.warn(`Failed to judge ${pattern} for ${about.mac}, raising it as it is`, err.message);
+      return { verdict: 'unanswered' };
+    }
+  }
+
+  // the saved verdict while it lasts, else the answer to one question however many wait for it; null with no answer
+  async getOrAskVerdict(type, pattern, mac, input) {
     const saved = await this.getVerdict(pattern);
     if (saved) {
       log.info(`Reuse the LLM verdict ${saved.verdict} on ${pattern} for ${mac}, used ${saved.hits} times`);
       return saved;
     }
-    // the same alarm or finding often comes many times in a row: they all wait for the one question already asked
-    if (pendingQuestions.has(pattern)) {
-      return pendingQuestions.get(pattern);
+    // the same alarm or finding often comes many times in a row
+    if (pendingAnswers.has(pattern)) {
+      return pendingAnswers.get(pattern);
     }
-    const question = askLlm(); // question is a promise
-    pendingQuestions.set(pattern, question);
+    const pendingAnswer = this.askVerdict(type, pattern, mac, input);
+    pendingAnswers.set(pattern, pendingAnswer);
     try {
-      return await question;
+      return await pendingAnswer;
     } finally {
-      pendingQuestions.delete(pattern);
+      pendingAnswers.delete(pattern);
     }
   }
 
-  // the saved verdict on a pattern, counted as used once more, or null when there is none or it expired
+  async askVerdict(type, pattern, mac, input) {
+    log.info(`Ask the LLM about ${pattern} for ${mac}`);
+    const answer = await this.ask(type, input, mac);
+    if (!answer || !['real', 'noise'].includes(answer.verdict)) {
+      return null;
+    }
+    const judgement = { verdict: answer.verdict, reason: String(answer.reason || '') };
+    await this.saveVerdict(pattern, judgement, type);
+    return judgement;
+  }
+
+  // counted as used once more; null when there is none or it expired
   async getVerdict(pattern) {
     const key = `${VERDICT_KEY_PREFIX}${pattern}`;
     const saved = await rclient.hgetallAsync(key);
@@ -241,87 +212,62 @@ class AiAdvisor {
     return { verdict: saved.verdict, reason: saved.reason, hits: hits };
   }
 
-  async saveVerdict(pattern, verdict, by) {
+  async saveVerdict(pattern, judgement, type) {
     const key = `${VERDICT_KEY_PREFIX}${pattern}`;
-    await rclient.hmsetAsync(key, 'verdict', verdict.verdict, 'reason', verdict.reason, 'by', by, 'ts', String(Date.now() / 1000), 'hits', '0');
+    await rclient.hmsetAsync(key, 'verdict', judgement.verdict, 'reason', judgement.reason, 'by', type, 'ts', String(Date.now() / 1000), 'hits', '0');
     await rclient.expireAsync(key, this.getSettings().verdictTtl);
   }
 
-  // what the user did not see because of the LLM, kept on the box for a person to check
-  async recordSuppressed(alarm, pattern, reason) {
-    const entry = {
-      ts: Date.now() / 1000,
-      type: alarm.type,
-      device: alarm['p.device.mac'],
-      dest: alarm['p.dest.name'] || alarm['p.dest.ip'],
-      pattern: pattern,
-      reason: reason,
-    };
+  // what the owner did not see because of the LLM, kept on the box for a person to check
+  async recordSuppressed(about, pattern, reason) {
+    const entry = { ts: Date.now() / 1000, type: about.type, device: about.mac, dest: about.dest, pattern: pattern, reason: reason };
     await rclient.lpushAsync(SUPPRESSED_KEY, JSON.stringify(entry));
     await rclient.ltrimAsync(SUPPRESSED_KEY, 0, SUPPRESSED_MAX - 1);
     await rclient.expireAsync(SUPPRESSED_KEY, this.getSettings().verdictTtl);
   }
 
-  // Device review: a summary of what one device did lately; returns the answer, whose issues the caller raises
-  async adviseOnReview(summary) {
-    if (!this.isReady()) {
-      return null;
-    }
-    const settings = this.getSettings();
-    const mac = summary.device.mac;
-    log.info(`Ask the LLM to review ${mac}: ${summary.traffic.totals.destinations} destinations, ${summary.traffic.flaggedCount} flagged`);
-    const answer = await this.ask(REVIEW_TYPE, { summary: summary }, mac, settings.timeout);
-    if (!answer) {
-      return null;
-    }
-    const origin = { source: 'device_review', device: mac };
+  // ---- cloud ----
 
-    // 1. rules come with any verdict: a normal device can still teach a layer what to leave alone
-    const ruleRecords = await aiRuleManager.applyRules(answer.rules, origin);
-    log.info(`LLM review of ${mac}: ${answer.verdict}, ${answer.issues.length} issues, applied ${ruleRecords.length} of ${(answer.rules || []).length} rules`);
-
-    // 2. actions taken go back with the answer, so the caller can tell the user
-    answer.takenActions = await aiActionManager.applyActions(answer, origin);
-    log.info(`LLM review of ${mac}: took ${answer.takenActions.length} of ${(answer.actions || []).length} actions`);
-    return answer;
-  }
-
-  // the answer, or null after logging why there is none; mac is the real MAC of the device the question is about
-  async ask(type, meta, mac, timeout) {
-    const cloudMeta = this.prepareForCloud(type, meta, mac);
-    // what left the box, which can be tens of KB, so only at debug
+  // the cloud's answer, or null; mac is the real MAC of the device the question is about
+  async ask(type, input, mac) {
+    const cloudMeta = this.prepareForCloud(type, input, mac);
+    // what left the box, which can be tens of KB
     log.debug(`Cloud reasoning request for ${type} of ${mac}: ${JSON.stringify(cloudMeta)}`);
     let answer = null;
     try {
-      answer = await cloudLock.acquire(CLOUD_LOCK, () => this.askCloud(type, cloudMeta, timeout));
+      answer = await cloudLock.acquire(CLOUD_LOCK, () => this.askCloud(type, cloudMeta));
     } catch (err) {
-      // askCloud never throws, so this is the line already holding too many questions
+      // askCloud never throws: the line already holds too many questions
       log.warn(`Skip cloud reasoning for ${type} of ${mac}: ${err.message}`);
       return null;
     }
     log.verbose(`Cloud reasoning answer for ${type} of ${mac}: ${JSON.stringify(answer)}`);
-    if (!answer || typeof answer !== 'object') {
-      return null;
+    if (answer) {
+      swapMac(answer.rules, cloudMeta.mac, mac);
     }
-    if (answer.error) {
-      log.warn(`Cloud reasoning gave no answer for ${type}: ${answer.error}`);
-      return null;
-    }
-    this.restoreMacs(answer.rules, mac, cloudMeta.mac);
     return answer;
   }
 
-  // the answer, or null; waits out fishbone's cooldown before each try, and a busy answer without a cooldown means no quota, which waiting does not fix
-  async askCloud(type, cloudMeta, timeout) {
+  // a usable answer or null; a busy answer without a cooldown means no quota, which waiting does not fix
+  async askCloud(type, cloudMeta) {
+    const settings = this.getSettings();
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const waitMs = lastAskEnd + this.getSettings().cooldownMs - Date.now();
+      const waitMs = lastAskEnd + settings.cooldownMs - Date.now();
       if (waitMs > 0) {
         log.verbose(`Wait ${waitMs} ms for the cloud reasoning cooldown before asking ${type}`);
         await delay(waitMs);
       }
-      const answer = await bone.fingerReason(type, cloudMeta, timeout);
+      const answer = await bone.fingerReason(type, cloudMeta, settings.timeoutSeconds);
       lastAskEnd = Date.now();
-      if (!answer || !answer.busy) {
+
+      if (!answer || typeof answer !== 'object') {
+        return null;
+      }
+      if (answer.error) {
+        log.warn(`Cloud reasoning gave no answer for ${type}: ${answer.error}`);
+        return null;
+      }
+      if (!answer.busy) {
         return answer;
       }
       if (!answer.cooldown) {
@@ -334,80 +280,94 @@ class AiAdvisor {
     return null;
   }
 
-  // a copy of meta without fields shared with the rest of the box that the LLM does not need, and with the MAC hashed
-  prepareForCloud(type, meta, mac) {
-    const cloudMeta = _.cloneDeep(meta);
-    const hashedMac = this.hashMac(mac);
-    cloudMeta.mac = hashedMac;
+  // ---- what leaves the box ----
 
-    if (type === FINDING_TYPE) {
-      const context = cloudMeta.context;
-      context.finding = _.omit(context.finding, FINDING_FIELDS_NOT_SENT);
-      context.device = _.omit(context.device, ['name']);
-      context.device.id = hashedMac;
-      return cloudMeta;
-    }
+  // picks what the LLM needs from input, without who the user is and with the MAC hashed; input itself is left as it was
+  prepareForCloud(type, input, mac) {
+    const hashedMac = this.hashMac(mac);
 
     if (type === ALARM_TYPE) {
-      const alarm = cloudMeta.alarm;
-      const deviceName = alarm['p.device.name'];
+      const alarm = input.alarm;
+      const fields = {};
       for (const key of Object.keys(alarm)) {
-        let sent = !ALARM_FIELDS_NOT_SENT.includes(key);
-        for (const prefix of ALARM_FIELD_PREFIXES_NOT_SENT) {
-          if (key.startsWith(prefix)) {
-            sent = false;
-          }
+        if (key !== 'type' && !key.startsWith('p.')) {
+          continue;
         }
-        if (!sent) {
-          delete alarm[key];
+        if (ALARM_FIELDS_NOT_SENT.includes(key)) {
+          continue;
         }
+        if (ALARM_FIELD_PREFIXES_NOT_SENT.some((prefix) => key.startsWith(prefix))) {
+          continue;
+        }
+        const value = alarm[key];
+        if (typeof value === 'string' && value.length > MAX_FIELD_LENGTH) {
+          continue;
+        }
+        fields[key] = _.cloneDeep(value);
       }
-      alarm['p.device.mac'] = hashedMac;
+      fields['p.device.mac'] = hashedMac;
       // the detector's sentence names the device, e.g. "Wei's iPhone accessed site ..."
-      if (deviceName && typeof alarm['p.message'] === 'string') {
-        alarm['p.message'] = alarm['p.message'].split(deviceName).join('The device');
+      const deviceName = alarm['p.device.name'];
+      if (deviceName && typeof fields['p.message'] === 'string') {
+        fields['p.message'] = fields['p.message'].split(deviceName).join('The device');
       }
-      return cloudMeta;
+      return { alarm: fields, mac: hashedMac };
     }
 
-    // device review: DeviceReviewPlugin already left out names and the router's own addresses, only the MAC is left to hash
-    const summary = cloudMeta.summary;
+    if (type === FINDING_TYPE) {
+      const context = input.context;
+      const device = _.omit(context.device, ['alarmFields', 'name']);
+      device.id = hashedMac;
+      return {
+        context: _.cloneDeep({
+          finding: _.omit(context.finding, FINDING_FIELDS_NOT_SENT),
+          device: device,
+          learned: context.learned,
+          cloud: context.cloud,
+          summary: context.summary,
+        }),
+        matchedRule: _.cloneDeep(input.matchedRule),
+        mac: hashedMac,
+      };
+    }
+
+    // device review: DeviceReviewPlugin already left out names and the router's own addresses
+    const summary = _.cloneDeep(input.summary);
     summary.device.mac = hashedMac;
-
-    // rules the box already has name the device by its real MAC; the cloud's copy names it the way the rest of the summary does
-    for (const rule of summary.existingRules) {
-      if (_.isPlainObject(rule.match)) {
-        for (const key of ['device.id', 'p.device.mac']) {
-          if (rule.match[key] === mac) {
-            rule.match[key] = hashedMac;
-          }
-        }
-      }
-      if (rule.field === 'ignore_macs' && rule.value === mac) {
-        rule.value = hashedMac;
-      }
-    }
-    return cloudMeta;
+    // rules the box already has name the device by its real MAC
+    swapMac(summary.existingRules, mac, hashedMac);
+    return { summary: summary, mac: hashedMac };
   }
 
-  // the cloud only saw the hashed MAC, so its rules name the device by it; the box installs them with the real one
-  restoreMacs(rules, mac, hashedMac) {
-    for (const rule of rules || []) {
-      if (!_.isPlainObject(rule)) {
-        continue;
-      }
-      if (_.isPlainObject(rule.match)) {
-        for (const key of ['device.id', 'p.device.mac']) {
-          if (rule.match[key] === hashedMac) {
-            rule.match[key] = mac;
-          }
+  // the way DAP sends a MAC: base64(sha256(uppercase MAC with colons))
+  hashMac(mac) {
+    return crypto.createHash('sha256').update(String(mac).toUpperCase()).digest('base64');
+  }
+
+  getSettings() {
+    return Object.assign({}, DEFAULTS, fc.getConfig().aiAdvisor || {});
+  }
+}
+
+// a rule names its device in match.device.id, match.p.device.mac, or the value of an ignore_macs rule
+function swapMac(rules, from, to) {
+  for (const rule of rules || []) {
+    if (!_.isPlainObject(rule)) {
+      continue;
+    }
+    if (_.isPlainObject(rule.match)) {
+      for (const key of ['device.id', 'p.device.mac']) {
+        if (rule.match[key] === from) {
+          rule.match[key] = to;
         }
       }
-      if (rule.field === 'ignore_macs' && rule.value === hashedMac) {
-        rule.value = mac;
-      }
+    }
+    if (rule.field === 'ignore_macs' && rule.value === from) {
+      rule.value = to;
     }
   }
 }
 
 module.exports = new AiAdvisor();
+module.exports.VERDICT_FIELD = VERDICT_FIELD;
+module.exports.REASON_FIELD = REASON_FIELD;

@@ -60,7 +60,7 @@ describe('AiAdvisor', function () {
   before(() => {
     originals.fingerReason = bone.fingerReason;
     originals.getSettings = aiAdvisor.getSettings;
-    aiAdvisor.getSettings = () => ({ timeout: 55, cooldownMs: COOLDOWN_MS, verdictTtl: 600 });
+    aiAdvisor.getSettings = () => ({ timeoutSeconds: 55, cooldownMs: COOLDOWN_MS, verdictTtl: 600 });
     bone.fingerReason = async (type, meta) => {
       const call = { type: type, meta: meta, start: Date.now() };
       calls.push(call);
@@ -85,7 +85,7 @@ describe('AiAdvisor', function () {
   describe('cloud cooldown', () => {
     it('asks again after a cooldown busy and returns the answer', async () => {
       answers = [busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       expect(answer.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       expect(calls[1].start - calls[0].end).to.be.at.least(COOLDOWN_MS - 5);
@@ -93,23 +93,23 @@ describe('AiAdvisor', function () {
 
     it('gives up at once on a busy answer without a cooldown, the quota is used up', async () => {
       answers = [busy(false), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(1);
     });
 
     it('gives up after three cooldown answers in a row', async () => {
       answers = [busy(true), busy(true), busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(3);
     });
 
     it('sends questions of any type one at a time, a cooldown apart', async () => {
       await Promise.all([
-        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55),
-        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55),
-        aiAdvisor.ask('device_review', { summary: { device: { mac: MAC }, existingRules: [] } }, MAC, 55),
+        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC),
+        aiAdvisor.ask('alarm_judge', alarmMeta(), MAC),
+        aiAdvisor.ask('device_review', { summary: { device: { mac: MAC }, existingRules: [] } }, MAC),
       ]);
       expect(calls.map((call) => call.type)).to.have.members(['alarm_judge', 'alarm_judge', 'device_review']);
       for (let i = 1; i < calls.length; i++) {
@@ -119,14 +119,14 @@ describe('AiAdvisor', function () {
 
     it('returns null for an answer the cloud reports as an error', async () => {
       answers = [{ error: 'the model gave no readable answer' }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       expect(answer).to.be.null;
     });
   });
 
   describe('what goes to the cloud', () => {
     it('leaves out who and where the device is, and hashes its MAC', async () => {
-      await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       const sent = calls[0].meta;
       const hashedMac = aiAdvisor.hashMac(MAC);
       expect(sent.mac).to.equal(hashedMac);
@@ -145,13 +145,13 @@ describe('AiAdvisor', function () {
         verdict: 'noise',
         rules: [{ layer: 'alarm', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': hashedMac, 'p.dest.name': 'example.com' } }],
       }];
-      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC, 55);
+      const answer = await aiAdvisor.ask('alarm_judge', alarmMeta(), MAC);
       expect(answer.rules[0].match['p.device.mac']).to.equal(MAC);
     });
 
     it('does not change the meta the caller passed in', async () => {
       const meta = alarmMeta();
-      await aiAdvisor.ask('alarm_judge', meta, MAC, 55);
+      await aiAdvisor.ask('alarm_judge', meta, MAC);
       expect(meta.alarm['p.device.name']).to.equal("Wei's iPhone");
       expect(meta.alarm['p.device.mac']).to.equal(MAC);
     });
@@ -172,81 +172,107 @@ describe('AiAdvisor', function () {
       }, fields);
     }
 
+    // the verdicts live in memory here, never in the box's redis
+    let savedVerdicts;
+
     before(() => {
       originals.isReady = aiAdvisor.isReady;
       originals.recordSuppressed = aiAdvisor.recordSuppressed;
+      originals.getVerdict = aiAdvisor.getVerdict;
+      originals.saveVerdict = aiAdvisor.saveVerdict;
       aiAdvisor.isReady = () => true;
-      aiAdvisor.recordSuppressed = async (alarm, pattern, reason) => {
-        suppressedEntries.push({ alarm, pattern, reason });
+      aiAdvisor.recordSuppressed = async (about, pattern, reason) => {
+        suppressedEntries.push({ about, pattern, reason });
+      };
+      aiAdvisor.getVerdict = async (pattern) => {
+        const saved = savedVerdicts.get(pattern);
+        if (!saved) {
+          return null;
+        }
+        saved.hits++;
+        return saved;
+      };
+      aiAdvisor.saveVerdict = async (pattern, judgement) => {
+        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
       };
     });
 
-    after(async () => {
+    after(() => {
       aiAdvisor.isReady = originals.isReady;
       aiAdvisor.recordSuppressed = originals.recordSuppressed;
-      const keys = await rclient.keysAsync('ai:verdict:*ai-advisor-test*');
-      for (const key of keys) {
-        await rclient.unlinkAsync(key);
-      }
+      aiAdvisor.getVerdict = originals.getVerdict;
+      aiAdvisor.saveVerdict = originals.saveVerdict;
     });
 
     beforeEach(() => {
       dest = `ai-advisor-test-${Date.now()}-${Math.floor(Math.random() * 1000)}.example.com`;
       suppressedEntries.length = 0;
+      savedVerdicts = new Map();
     });
 
-    it('shows a real alarm with the verdict and reason on it', async () => {
+    it('gives a real verdict with its reason', async () => {
       answers = [{ verdict: 'real', reason: 'the certificate is expired on a public site' }];
-      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judged['p.ai.verdict']).to.equal('real');
-      expect(judged['p.ai.reason']).to.equal('the certificate is expired on a public site');
+      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judgement).to.eql({ verdict: 'real', reason: 'the certificate is expired on a public site' });
     });
 
     it('keeps a noise alarm from the user and records it on the box', async () => {
       answers = [{ verdict: 'noise', reason: 'a printer on the LAN with its own certificate' }];
-      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judged).to.be.null;
+      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judgement.verdict).to.equal('noise');
       expect(suppressedEntries).to.have.lengthOf(1);
+      expect(suppressedEntries[0].about).to.eql({ type: 'ALARM_BRO_NOTICE', mac: MAC, dest: dest });
       expect(suppressedEntries[0].reason).to.equal('a printer on the LAN with its own certificate');
     });
 
     it('reuses the verdict for the same pattern on another device without asking again', async () => {
       answers = [{ verdict: 'noise', reason: 'harmless' }];
       await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      const judged = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
-      expect(judged).to.be.null;
+      const judgement = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
+      expect(judgement.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(1);
-      const saved = await rclient.hgetallAsync(`ai:verdict:${aiAdvisor.getAlarmPattern(securityAlarm(MAC))}`);
-      expect(saved.hits).to.equal('1');
+      expect(savedVerdicts.get(aiAdvisor.getAlarmPattern(securityAlarm(MAC))).hits).to.equal(1);
     });
 
     it('asks again for another destination', async () => {
       answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'real', reason: 'bad' }];
       await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC, { 'p.dest.name': `other-${dest}` }));
-      expect(judged['p.ai.verdict']).to.equal('real');
+      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC, { 'p.dest.name': `other-${dest}` }));
+      expect(judgement.verdict).to.equal('real');
       expect(calls).to.have.lengthOf(2);
     });
 
     it('asks once for alarms of one pattern that come together', async () => {
       answers = [{ verdict: 'real', reason: 'scan' }];
-      const judged = await Promise.all([
+      const judgements = await Promise.all([
         aiAdvisor.judgeAlarm(securityAlarm(MAC)),
         aiAdvisor.judgeAlarm(securityAlarm(MAC)),
         aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09')),
       ]);
       expect(calls).to.have.lengthOf(1);
-      for (const alarm of judged) {
-        expect(alarm['p.ai.verdict']).to.equal('real');
+      for (const judgement of judgements) {
+        expect(judgement.verdict).to.equal('real');
       }
     });
 
     it('raises the alarm as it is when the LLM gives no answer', async () => {
       answers = [busy(false)];
-      const judged = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judged['p.ai.verdict']).to.equal('unanswered');
-      const saved = await rclient.existsAsync(`ai:verdict:${aiAdvisor.getAlarmPattern(securityAlarm(MAC))}`);
-      expect(saved).to.equal(0);
+      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(judgement.verdict).to.equal('unanswered');
+      expect(savedVerdicts.size).to.equal(0);
+    });
+
+    it('answers unanswered instead of throwing when the verdict store fails', async () => {
+      const getVerdict = aiAdvisor.getVerdict;
+      aiAdvisor.getVerdict = async () => {
+        throw new Error('redis down');
+      };
+      try {
+        const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+        expect(judgement.verdict).to.equal('unanswered');
+      } finally {
+        aiAdvisor.getVerdict = getVerdict;
+      }
     });
 
     it('judges each security alarm once, and leaves ACA alarms to the ACA judge', () => {
@@ -280,11 +306,11 @@ describe('AiAdvisor', function () {
       originals.saveVerdict = aiAdvisor.saveVerdict;
       originals.recordSuppressed2 = aiAdvisor.recordSuppressed;
       aiAdvisor.getVerdict = async (pattern) => savedVerdicts.get(pattern) || null;
-      aiAdvisor.saveVerdict = async (pattern, verdict) => {
-        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, verdict));
+      aiAdvisor.saveVerdict = async (pattern, judgement) => {
+        savedVerdicts.set(pattern, Object.assign({ hits: 0 }, judgement));
       };
-      aiAdvisor.recordSuppressed = async (alarm, pattern, reason) => {
-        suppressed.push({ alarm, pattern, reason });
+      aiAdvisor.recordSuppressed = async (about, pattern, reason) => {
+        suppressed.push({ about, pattern, reason });
       };
     });
 
@@ -319,10 +345,10 @@ describe('AiAdvisor', function () {
       expect(suppressed[0].reason).to.equal('a computer updating itself');
     });
 
-    it('gives no verdict and saves nothing when the LLM gives no answer', async () => {
+    it('answers unanswered and saves nothing when the LLM gives no answer', async () => {
       answers = [busy(false)];
-      const verdict = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
-      expect(verdict).to.be.null;
+      const judgement = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
+      expect(judgement.verdict).to.equal('unanswered');
       expect(savedVerdicts.size).to.equal(0);
     });
 

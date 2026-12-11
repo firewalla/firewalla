@@ -748,11 +748,7 @@ describe('AcaLogPlugin', function () {
       aiAdvisor.isReady = () => true;
       aiAdvisor.judgeFinding = async (context, defaultRule) => {
         asked.push({ type: context.finding.type, rule: defaultRule && defaultRule.name });
-        const next = verdicts.shift();
-        if (next instanceof Error) {
-          throw next;
-        }
-        return next === undefined ? null : next;
+        return verdicts.shift() || { verdict: 'unanswered' };
       };
     });
 
@@ -780,15 +776,13 @@ describe('AcaLogPlugin', function () {
       expect(asked).to.have.length(1);
     });
 
-    it('raises the alarm as before when the LLM gives no answer or fails', async () => {
-      verdicts = [undefined, new Error('cloud down')];
-      await plugin.processLine(dotLine());
-      cooldowns.clear();
+    it('raises the alarm as before when the LLM gives no answer', async () => {
+      verdicts = [{ verdict: 'unanswered' }];
       await plugin.processLine(dotLine());
 
-      expect(alarms).to.have.length(2);
+      expect(alarms).to.have.length(1);
       expect(alarms[0]['p.ai.verdict']).to.equal('unanswered');
-      expect(alarms[1]['p.ai.verdict']).to.equal('unanswered');
+      expect(alarms[0]).to.not.have.property('p.ai.reason');
     });
 
     it('never asks about a finding a rule only logs as an event', async () => {

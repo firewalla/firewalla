@@ -1216,7 +1216,7 @@ module.exports = class {
     }
 
     // an alarm back from the LLM went through the cloud before it was judged
-    const backFromLlm = Boolean(alarm['p.ai.verdict']);
+    const backFromLlm = Boolean(alarm[aiAdvisor.VERDICT_FIELD]);
     const arbitrationResult = alarm.needCloudArbitration() && !backFromLlm ? await bone.arbitration(alarm) : alarm;
 
     if (!arbitrationResult) {
@@ -1238,17 +1238,19 @@ module.exports = class {
       }
     }
 
-    // a security alarm waits for the LLM before anyone sees it; the alarm comes back through the queue with the verdict on it,
-    // and every check above runs again then, so a mute the user made meanwhile still wins
+    // the LLM judges a security alarm before anyone sees it; the alarm comes back through the queue with the verdict on it, so a mute made meanwhile still wins
     if (aiAdvisor.shouldJudgeAlarm(alarm)) {
-      aiAdvisor.judgeAlarm(alarm).then((judged) => {
-        if (judged) {
-          return this.enqueueAlarm(judged, true, profile);
+      aiAdvisor.judgeAlarm(alarm).then((judgement) => {
+        if (judgement.verdict === 'noise') {
+          return;
         }
-      }).catch((err) => {
-        log.warn(`Failed to judge ${alarm.type} of ${alarm['p.device.mac']}, raising it as it is`, err.message);
-        alarm['p.ai.verdict'] = 'unanswered';
+        alarm[aiAdvisor.VERDICT_FIELD] = judgement.verdict;
+        if (judgement.reason) {
+          alarm[aiAdvisor.REASON_FIELD] = judgement.reason;
+        }
         return this.enqueueAlarm(alarm, true, profile);
+      }).catch((err) => {
+        log.warn(`Failed to queue the judged ${alarm.type} of ${alarm['p.device.mac']}`, err.message);
       });
       return 0;
     }

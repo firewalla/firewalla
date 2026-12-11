@@ -142,20 +142,12 @@ class AcaLogPlugin extends Sensor {
       return;
     }
 
-    // 5. A default rule wants an alarm no learned rule covers: the LLM decides first whether the owner sees it.
-    // The cooldown has started, so the same finding is neither asked about nor raised again while it waits or after noise.
+    // 5. The LLM decides first whether an alarm no learned rule covers reaches the owner; the cooldown has started, so it is asked once
     if (rule.action === 'alarm' && !learnedRule && aiAdvisor.isReady()) {
-      let verdict = null;
-      try {
-        verdict = await aiAdvisor.judgeFinding(context, defaultRule);
-      } catch (err) {
-        log.warn(`Failed to ask the LLM about ${finding.type} of ${context.device.id}, raising it as it is`, err.message);
-      }
-      if (verdict && verdict.verdict === 'noise') {
+      context.aiJudgement = await aiAdvisor.judgeFinding(context, defaultRule);
+      if (context.aiJudgement.verdict === 'noise') {
         return;
       }
-      // with no answer the alarm goes out as before: a missed attack costs more than an extra alarm
-      context.aiVerdict = verdict || { verdict: 'unanswered' };
     }
 
     // 6. Send alarm or event
@@ -387,9 +379,9 @@ class AcaLogPlugin extends Sensor {
       payload['p.aca.skipPolicyMatch'] = true;
     }
     // what the LLM said before the alarm went out, for the owner and the MSP to read
-    if (context.aiVerdict) {
-      payload['p.ai.verdict'] = context.aiVerdict.verdict;
-      payload['p.ai.reason'] = context.aiVerdict.reason;
+    if (context.aiJudgement) {
+      payload[aiAdvisor.VERDICT_FIELD] = context.aiJudgement.verdict;
+      payload[aiAdvisor.REASON_FIELD] = context.aiJudgement.reason;
     }
     const cleanPayload = _.omitBy(payload, _.isNil);
 

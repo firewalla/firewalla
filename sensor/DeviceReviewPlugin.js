@@ -111,9 +111,6 @@ class DeviceReviewPlugin extends Sensor {
   }
 
   async runRound() {
-    if (!aiAdvisor.isReady()) {
-      return;
-    }
     // a round can take minutes; one asked for meanwhile is skipped, not queued, so rounds never pile up
     if (lock.isBusy(LOCK_ROUND)) {
       log.info('Skip a device review round, the last one is still running');
@@ -236,7 +233,7 @@ class DeviceReviewPlugin extends Sensor {
   async reviewDevice(mac) {
     // without it the device would be marked reviewed without being asked about
     if (!aiAdvisor.isReady()) {
-      log.info(`Skip review of ${mac}, the LLM advisor is off or the box has no cloud token`);
+      log.verbose(`Skip review of ${mac}, the LLM advisor is off or the box has no cloud token`);
       return;
     }
     const settings = this.getSettings();
