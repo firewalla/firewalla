@@ -115,10 +115,10 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     await this.prepareConfig(service);
     await this.restartService(service);
 
-    await this.writeServerList();
+    await this.writeServerListSafe();
     sclient.on('message', (channel) => {
       if (channel === 'config:updated')
-        this.writeServerList().catch((err) => log.error('Failed to write NTP server list', err.message));
+        this.writeServerListSafe();
     });
     sclient.subscribe('config:updated');
     this.runDone = true
@@ -137,6 +137,12 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
       log.info('NTP server list updated', content);
     }
     this.serverListWritten = content
+  }
+
+  // a full disk or a bad permission must not stop run() before the subscription and runDone; the next list
+  // change retries, as the failed content is not remembered in serverListWritten
+  async writeServerListSafe() {
+    await this.writeServerList().catch((err) => log.error('Failed to write NTP server list', err.message));
   }
 
   // ensure drops pending while a hold exists, so nothing else would look at the hold again before the next boot or
