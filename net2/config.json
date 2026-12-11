@@ -1596,6 +1596,11 @@
   "alarms": {
     "apply": {
       "default": {"state": "ready"}
+    },
+    "queue": {
+      "maxWaiting": 1000,
+      "maxAge": 3600,
+      "jobTimeout": 60
     }
   },
   "invalidCertIssuerBlacklist": [
