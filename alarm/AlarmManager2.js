@@ -66,6 +66,7 @@ const ALARM_EXPIRE_SLACK = 2 * 60 * 60;
 const EVENT_WINDOW_DAYS = 14;
 const ExceptionManager = require('./ExceptionManager.js');
 const exceptionManager = new ExceptionManager();
+const aiAdvisor = require('./AiAdvisor.js');
 
 const tm = require('./TrustManager.js');
 
@@ -647,7 +648,9 @@ module.exports = class {
           try {
             log.verbose("Try to create alarm:", event.alarm);
             let aid = await this.checkAndSaveAsync(alarm, event.profile);
-            if (aid > 0) log.info(`Alarm ${aid} is created successfully`);
+            if (aid > 0) {
+              log.info(`Alarm ${aid} is created successfully`);
+            }
           } catch (err) {
             if (err.code === 'ERR_DUP_ALARM' ||
                 err.code === 'ERR_NO_RELATED_APP_TIME_USAGE' ||
@@ -1214,7 +1217,9 @@ module.exports = class {
       throw trustErr;
     }
 
-    const arbitrationResult = alarm.needCloudArbitration() ? await bone.arbitration(alarm) : alarm;
+    // an alarm back from the LLM went through the cloud before it was judged
+    const backFromLlm = Boolean(alarm[aiAdvisor.VERDICT_FIELD]);
+    const arbitrationResult = alarm.needCloudArbitration() && !backFromLlm ? await bone.arbitration(alarm) : alarm;
 
     if (!arbitrationResult) {
       throw new Error("invalid alarm, failed to pass cloud verification");
@@ -1233,6 +1238,23 @@ module.exports = class {
       if (alarm["p.cloud.decision"] && alarm["p.cloud.decision"] === 'block') {
         log.info(`Decision from cloud is auto-block`, alarm.type, alarm["p.device.ip"], alarm["p.dest.ip"]);
       }
+    }
+
+    // the LLM judges a security alarm before anyone sees it; the alarm comes back through the queue with the verdict on it, so a mute made meanwhile still wins
+    if (aiAdvisor.shouldJudgeAlarm(alarm)) {
+      aiAdvisor.judgeAlarm(alarm).then((judgement) => {
+        if (judgement.verdict === 'noise') {
+          return;
+        }
+        alarm[aiAdvisor.VERDICT_FIELD] = judgement.verdict;
+        if (judgement.reason) {
+          alarm[aiAdvisor.REASON_FIELD] = judgement.reason;
+        }
+        return this.enqueueAlarm(alarm, true, profile);
+      }).catch((err) => {
+        log.warn(`Failed to queue the judged ${alarm.type} of ${alarm['p.device.mac']}`, err.message);
+      });
+      return 0;
     }
 
     // HACK, update rdns if missing, sometimes intel contains ip => domain, but rdns entry is missing

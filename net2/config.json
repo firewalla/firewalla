@@ -928,6 +928,14 @@
           "dedupBy": ["device.id", "finding.dst", "finding.dst_p", "finding.proto"]
         },
         {
+          "name": "exec_download",
+          "match": { "finding.type": "exec_download" },
+          "action": "alarm",
+          "feature": "aca_exec_download",
+          "cooldown": 86400,
+          "dedupBy": ["device.id", "finding.evidence.kind"]
+        },
+        {
           "name": "new_country",
           "match": { "finding.type": "new_country" },
           "action": "alarm",
@@ -942,6 +950,20 @@
           "action": "drop"
         }
       ]
+    },
+    "DeviceReviewPlugin": {
+      "interval": 3600,
+      "minDevicesPerRound": 3,
+      "maxDevicesPerRound": 20,
+      "windowHours": 6,
+      "topCount": 20,
+      "reviewCooldown": 86400,
+      "minReviewGap": 3600,
+      "recheckFindingTypes": ["exec_download", "c2_destination", "dns_dga", "dns_tunnel"],
+      "keyFindingTypes": ["exec_download", "c2_destination", "dns_dga", "dns_tunnel", "brute_force", "fan_out", "arp_spoof", "rogue_dhcp", "rogue_dns"],
+      "keyFindingsMax": 20,
+      "otherFindingsPerType": 3,
+      "reportedTtl": 604800
     },
     "WireGuardPlugin": {},
     "NewDeviceTagSensor": {},
@@ -1513,6 +1535,8 @@
     "aca_lan_new_contact": true,
     "aca_beacon": false,
     "aca_new_country": true,
+    "aca_exec_download": true,
+    "ai_advisor": false,
     "new_device_tag": false,
     "dual_wan": true,
     "clash": false,

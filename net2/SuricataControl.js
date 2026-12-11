@@ -28,6 +28,8 @@ const BASIC_RULES_DIR = `${f.getRuntimeInfoFolder()}/suricata_basic_rules`;
 const BASIC_RULES_ASSETS_DIR = `${f.getRuntimeInfoFolder()}/assets/suricata_basic_rules`;
 const MSP_RULES_DIR = `${f.getRuntimeInfoFolder()}/suricata_msp_rules`;
 const MSP_RULES_ASSETS_DIR = `${f.getRuntimeInfoFolder()}/assets/suricata_msp_rules`;
+// signatures an LLM wrote; SuricataRuleSetSensor only empties the basic and msp directories, so these survive a restart
+const AI_RULES_DIR = `${f.getRuntimeInfoFolder()}/suricata_ai_rules`;
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const FlowEngine = require('./FlowEngine.js');
 const fc = require('./config.js');
@@ -51,6 +53,14 @@ class SuricataControl {
       if (callback)
         callback(eventType, filename);
     })
+    fs.watch(AI_RULES_DIR, (eventType, filename) => {
+      if (callback)
+        callback(eventType, filename);
+    })
+  }
+
+  getAiRulesDir() {
+    return AI_RULES_DIR;
   }
 
   async reloadSuricataRules() {
@@ -134,6 +144,7 @@ class SuricataControl {
   async prepareAssets() {
     await fsp.mkdir(BASIC_RULES_DIR, {recursive: true}).catch((err) => {});
     await fsp.mkdir(MSP_RULES_DIR, {recursive: true}).catch((err) => {});
+    await fsp.mkdir(AI_RULES_DIR, {recursive: true}).catch((err) => {});
     await fsp.mkdir(BASIC_RULES_ASSETS_DIR, {recursive: true}).catch((err) => {});
     await fsp.mkdir(MSP_RULES_ASSETS_DIR, {recursive: true}).catch((err) => {});
     await fsp.mkdir(`${f.getRuntimeInfoFolder()}/suricata`, {recursive: true}).catch((err) => {});
@@ -177,6 +188,10 @@ class SuricataControl {
     if (!source || source === "msp") {
       const mspRuleFiles = await fsp.readdir(MSP_RULES_DIR).catch((err) => []);
       ruleFiles.push(...mspRuleFiles.map(filename => `${MSP_RULES_DIR}/${filename}`));
+    }
+    if (!source || source === "ai") {
+      const aiRuleFiles = await fsp.readdir(AI_RULES_DIR).catch((err) => []);
+      ruleFiles.push(...aiRuleFiles.map(filename => `${AI_RULES_DIR}/${filename}`));
     }
     return ruleFiles;
   }
