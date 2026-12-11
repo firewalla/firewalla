@@ -130,8 +130,8 @@ class AcaLogPlugin extends Sensor {
 
     // 5. The LLM decides first whether an alarm reaches the owner; the cooldown has started, so it is asked once
     if (rule.action === 'alarm' && aiAdvisor.isReady()) {
-      context.aiJudgement = await aiAdvisor.judgeFinding(context, rule);
-      if (context.aiJudgement.verdict === 'noise') {
+      context.aiVerdict = await aiAdvisor.judgeFinding(context, rule);
+      if (context.aiVerdict.value === 'noise') {
         return;
       }
     }
@@ -274,13 +274,9 @@ class AcaLogPlugin extends Sensor {
     const recentTypes = [];
     const rawEntries = await rclient.lrangeAsync(key, 0, -1);
     for (const raw of rawEntries) {
-      try {
-        const type = JSON.parse(raw).type;
-        if (!recentTypes.includes(type)) {
-          recentTypes.push(type);
-        }
-      } catch (err) {
-        // a broken entry only drops out of the summary
+      const type = JSON.parse(raw).type;
+      if (!recentTypes.includes(type)) {
+        recentTypes.push(type);
       }
     }
     context.summary.recentTypes = recentTypes;
@@ -345,9 +341,9 @@ class AcaLogPlugin extends Sensor {
       payload['p.aca.skipPolicyMatch'] = true;
     }
     // what the LLM said before the alarm went out, for the owner and the MSP to read
-    if (context.aiJudgement) {
-      payload[aiAdvisor.VERDICT_FIELD] = context.aiJudgement.verdict;
-      payload[aiAdvisor.REASON_FIELD] = context.aiJudgement.reason;
+    if (context.aiVerdict) {
+      payload[aiAdvisor.VERDICT_FIELD] = context.aiVerdict.value;
+      payload[aiAdvisor.REASON_FIELD] = context.aiVerdict.reason;
     }
     const cleanPayload = _.omitBy(payload, _.isNil);
 

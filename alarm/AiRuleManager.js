@@ -29,7 +29,7 @@ const suricataControl = require('../net2/SuricataControl.js');
 // every rule an LLM wrote, whatever layer it went to: id -> what it was, why, and how to take it back
 const RULES_KEY = 'ai:rules';
 const RULE_ID_KEY = 'ai:rule:id';
-// only layers whose rules hold for every device; what the LLM concludes about one finding or alarm is a verdict in AiAdvisor, which expires
+// only layers whose rules hold for every device; what the LLM concludes about one finding or alarm is a verdict in AiVerdictStore, which expires
 const LAYERS = ['ids', 'aca_detect'];
 
 // ids: sids of LLM signatures start here, away from ET and Firewalla's own ranges
@@ -143,11 +143,7 @@ class AiRuleManager {
       return records;
     }
     for (const id of Object.keys(rawRecords)) {
-      try {
-        records.push(JSON.parse(rawRecords[id]));
-      } catch (err) {
-        log.warn(`Unreadable LLM rule record ${id}`);
-      }
+      records.push(JSON.parse(rawRecords[id]));
     }
     return records;
   }

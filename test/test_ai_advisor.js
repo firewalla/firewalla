@@ -21,6 +21,9 @@ const expect = chai.expect;
 const bone = require('../lib/Bone.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
+const aiCloud = require('../alarm/AiCloud.js');
+const aiVerdictStore = require('../alarm/AiVerdictStore.js');
+const deviceReviewSummary = require('../sensor/DeviceReviewSummary.js');
 const aiRuleManager = require('../alarm/AiRuleManager.js');
 const HostManager = require('../net2/HostManager.js');
 const AM2 = require('../alarm/AlarmManager2.js');
@@ -109,8 +112,8 @@ describe('AiAdvisor', function () {
 
   before(() => {
     originals.fingerReason = bone.fingerReason;
-    originals.getSettings = aiAdvisor.getSettings;
-    aiAdvisor.getSettings = () => ({ timeoutSeconds: 55, cooldownMs: COOLDOWN_MS, verdictTtl: 600 });
+    originals.getSettings = aiCloud.getSettings;
+    aiCloud.getSettings = () => ({ timeoutSeconds: 55, cooldownMs: COOLDOWN_MS });
     bone.fingerReason = async (questionType, cloudMeta) => {
       const call = { questionType: questionType, cloudMeta: cloudMeta, start: Date.now() };
       calls.push(call);
@@ -122,7 +125,7 @@ describe('AiAdvisor', function () {
 
   after(() => {
     bone.fingerReason = originals.fingerReason;
-    aiAdvisor.getSettings = originals.getSettings;
+    aiCloud.getSettings = originals.getSettings;
   });
 
   beforeEach(async () => {
@@ -135,7 +138,7 @@ describe('AiAdvisor', function () {
   describe('cloud cooldown', () => {
     it('asks again after a cooldown busy and returns the answer', async () => {
       answers = [busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      const answer = await aiCloud.ask('alarm_judge', MAC, alarmInput());
       expect(answer.verdict).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       expect(calls[1].start - calls[0].end).to.be.at.least(COOLDOWN_MS - 5);
@@ -143,23 +146,23 @@ describe('AiAdvisor', function () {
 
     it('gives up at once on a busy answer without a cooldown, the quota is used up', async () => {
       answers = [busy(false), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      const answer = await aiCloud.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(1);
     });
 
     it('gives up after three cooldown answers in a row', async () => {
       answers = [busy(true), busy(true), busy(true), { verdict: 'noise', rules: [] }];
-      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      const answer = await aiCloud.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
       expect(calls).to.have.lengthOf(3);
     });
 
     it('sends questions of any type one at a time, a cooldown apart', async () => {
       await Promise.all([
-        aiAdvisor.ask('alarm_judge', MAC, alarmInput()),
-        aiAdvisor.ask('alarm_judge', MAC, alarmInput()),
-        aiAdvisor.ask('device_review', MAC, { summary: { device: { mac: MAC }, existingRules: [] } }),
+        aiCloud.ask('alarm_judge', MAC, alarmInput()),
+        aiCloud.ask('alarm_judge', MAC, alarmInput()),
+        aiCloud.ask('device_review', MAC, { summary: { device: { mac: MAC }, existingRules: [] } }),
       ]);
       expect(calls.map((call) => call.questionType)).to.have.members(['alarm_judge', 'alarm_judge', 'device_review']);
       for (let i = 1; i < calls.length; i++) {
@@ -169,16 +172,16 @@ describe('AiAdvisor', function () {
 
     it('returns null for an answer the cloud reports as an error', async () => {
       answers = [{ error: 'the model gave no readable answer' }];
-      const answer = await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      const answer = await aiCloud.ask('alarm_judge', MAC, alarmInput());
       expect(answer).to.be.null;
     });
   });
 
   describe('what goes to the cloud', () => {
     it('leaves out who and where the device is, and hashes its MAC', async () => {
-      await aiAdvisor.ask('alarm_judge', MAC, alarmInput());
+      await aiCloud.ask('alarm_judge', MAC, alarmInput());
       const sent = calls[0].cloudMeta;
-      const hashedMac = aiAdvisor.hashMac(MAC);
+      const hashedMac = aiCloud.hashMac(MAC);
       expect(sent.mac).to.equal(hashedMac);
       expect(sent.alarm['p.device.mac']).to.equal(hashedMac);
       for (const key of ['p.device.name', 'p.device.ip', 'p.device.latitude', 'p.intf.name', 'p.tag.names']) {
@@ -190,13 +193,13 @@ describe('AiAdvisor', function () {
     });
 
     it('tells the LLM the device type its verdict will be reused for', async () => {
-      await aiAdvisor.ask('alarm_judge', MAC, Object.assign(alarmInput(), { deviceType: 'phone' }));
+      await aiCloud.ask('alarm_judge', MAC, Object.assign(alarmInput(), { deviceType: 'phone' }));
       expect(calls[0].cloudMeta.alarm['p.device.type']).to.equal('phone');
     });
 
     it('does not change the input the caller passed in', async () => {
       const input = alarmInput();
-      await aiAdvisor.ask('alarm_judge', MAC, input);
+      await aiCloud.ask('alarm_judge', MAC, input);
       expect(input.alarm['p.device.name']).to.equal("Wei's iPhone");
       expect(input.alarm['p.device.mac']).to.equal(MAC);
     });
@@ -238,14 +241,14 @@ describe('AiAdvisor', function () {
 
     it('gives a real verdict with its reason', async () => {
       answers = [{ verdict: 'real', reason: 'the certificate is expired on a public site' }];
-      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judgement).to.eql({ verdict: 'real', reason: 'the certificate is expired on a public site' });
+      const verdict = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(verdict).to.eql({ value: 'real', reason: 'the certificate is expired on a public site' });
     });
 
     it('keeps a noise alarm from the user and records it on the box', async () => {
       answers = [{ verdict: 'noise', reason: 'a printer on the LAN with its own certificate' }];
-      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judgement.verdict).to.equal('noise');
+      const verdict = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(verdict.value).to.equal('noise');
       const entries = suppressedEntries();
       expect(entries).to.have.lengthOf(1);
       expect(entries[0].device).to.equal(MAC);
@@ -255,16 +258,16 @@ describe('AiAdvisor', function () {
     it('reuses the verdict for the same pattern on another device without asking again', async () => {
       answers = [{ verdict: 'noise', reason: 'harmless' }];
       await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      const judgement = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
-      expect(judgement.verdict).to.equal('noise');
+      const verdict = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
+      expect(verdict.value).to.equal('noise');
       expect(calls).to.have.lengthOf(1);
-      expect(savedVerdict(aiAdvisor.getAlarmPattern(securityAlarm(MAC), 'phone')).hits).to.equal('1');
+      expect(savedVerdict(aiVerdictStore.patternOfAlarm(securityAlarm(MAC), 'phone')).hits).to.equal('1');
     });
 
     it('names the alarm pattern in the shape every source shares, without the device MAC', () => {
-      const pattern = aiAdvisor.getAlarmPattern(securityAlarm(MAC), 'phone');
+      const pattern = aiVerdictStore.patternOfAlarm(securityAlarm(MAC), 'phone');
       expect(pattern).to.equal(`ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|${dest}|443|phone`);
-      expect(aiAdvisor.getAlarmPattern({ type: 'ALARM_INTEL', 'p.dest.name': 'Evil.Example.com' }, null)).to.equal('ALARM_INTEL||evil.example.com||unknown');
+      expect(aiVerdictStore.patternOfAlarm({ type: 'ALARM_INTEL', 'p.dest.name': 'Evil.Example.com' }, null)).to.equal('ALARM_INTEL||evil.example.com||unknown');
     });
 
     it('asks again for a device of another type', async () => {
@@ -272,8 +275,8 @@ describe('AiAdvisor', function () {
       await aiAdvisor.judgeAlarm(securityAlarm(MAC));
       aiAdvisor.getDeviceTypeByMac = async () => 'camera';
       try {
-        const judgement = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
-        expect(judgement.verdict).to.equal('real');
+        const verdict = await aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09'));
+        expect(verdict.value).to.equal('real');
       } finally {
         aiAdvisor.getDeviceTypeByMac = async () => 'phone';
       }
@@ -284,8 +287,8 @@ describe('AiAdvisor', function () {
       answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'noise', reason: 'harmless' }];
       const localAlarm = securityAlarm(MAC, { 'p.dest.name': undefined, 'p.dest.ip': '192.168.1.20' });
       await aiAdvisor.judgeAlarm(localAlarm);
-      const judgement = await aiAdvisor.judgeAlarm(localAlarm);
-      expect(judgement.verdict).to.equal('noise');
+      const verdict = await aiAdvisor.judgeAlarm(localAlarm);
+      expect(verdict.value).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       expect(memoryStore.hashes.size).to.equal(0);
     });
@@ -293,41 +296,41 @@ describe('AiAdvisor', function () {
     it('asks again for another destination', async () => {
       answers = [{ verdict: 'noise', reason: 'harmless' }, { verdict: 'real', reason: 'bad' }];
       await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC, { 'p.dest.name': `other-${dest}` }));
-      expect(judgement.verdict).to.equal('real');
+      const verdict = await aiAdvisor.judgeAlarm(securityAlarm(MAC, { 'p.dest.name': `other-${dest}` }));
+      expect(verdict.value).to.equal('real');
       expect(calls).to.have.lengthOf(2);
     });
 
     it('asks once for alarms of one pattern that come together', async () => {
       answers = [{ verdict: 'real', reason: 'scan' }];
-      const judgements = await Promise.all([
+      const verdicts = await Promise.all([
         aiAdvisor.judgeAlarm(securityAlarm(MAC)),
         aiAdvisor.judgeAlarm(securityAlarm(MAC)),
         aiAdvisor.judgeAlarm(securityAlarm('AA:BB:CC:00:00:09')),
       ]);
       expect(calls).to.have.lengthOf(1);
-      for (const judgement of judgements) {
-        expect(judgement.verdict).to.equal('real');
+      for (const verdict of verdicts) {
+        expect(verdict.value).to.equal('real');
       }
     });
 
     it('raises the alarm as it is when the LLM gives no answer', async () => {
       answers = [busy(false)];
-      const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-      expect(judgement.verdict).to.equal('unanswered');
+      const verdict = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+      expect(verdict.value).to.equal('unanswered');
       expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('answers unanswered instead of throwing when the verdict store fails', async () => {
-      const getSavedJudgement = aiAdvisor.getSavedJudgement;
-      aiAdvisor.getSavedJudgement = async () => {
+      const get = aiVerdictStore.get;
+      aiVerdictStore.get = async () => {
         throw new Error('redis down');
       };
       try {
-        const judgement = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
-        expect(judgement.verdict).to.equal('unanswered');
+        const verdict = await aiAdvisor.judgeAlarm(securityAlarm(MAC));
+        expect(verdict.value).to.equal('unanswered');
       } finally {
-        aiAdvisor.getSavedJudgement = getSavedJudgement;
+        aiVerdictStore.get = get;
       }
     });
 
@@ -372,8 +375,8 @@ describe('AiAdvisor', function () {
       answers = [{ verdict: 'real', reason: 'a camera fetching a program' }];
       const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
       const second = await aiAdvisor.judgeFinding(findingContext('AA:BB:CC:00:00:09', 'camera'), { name: 'exec_download' });
-      expect(first.verdict).to.equal('real');
-      expect(second.verdict).to.equal('real');
+      expect(first.value).to.equal('real');
+      expect(second.value).to.equal('real');
       expect(calls).to.have.lengthOf(1);
       expect(calls[0].questionType).to.equal('aca_judge');
     });
@@ -382,7 +385,7 @@ describe('AiAdvisor', function () {
       answers = [{ verdict: 'real', reason: 'x' }, { verdict: 'noise', reason: 'a computer updating itself' }];
       await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
       const computer = await aiAdvisor.judgeFinding(findingContext('AA:BB:CC:00:00:09', 'laptop'), { name: 'exec_download' });
-      expect(computer.verdict).to.equal('noise');
+      expect(computer.value).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       const entries = suppressedEntries();
       expect(entries).to.have.lengthOf(1);
@@ -391,14 +394,14 @@ describe('AiAdvisor', function () {
 
     it('answers unanswered and saves nothing when the LLM gives no answer', async () => {
       answers = [busy(false)];
-      const judgement = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
-      expect(judgement.verdict).to.equal('unanswered');
+      const verdict = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera'), { name: 'exec_download' });
+      expect(verdict.value).to.equal('unanswered');
       expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('names the finding pattern without the device MAC', () => {
       const context = findingContext(MAC, 'camera');
-      const pattern = aiAdvisor.getFindingPattern(context.finding, context.device.type);
+      const pattern = aiVerdictStore.patternOfFinding(context.finding, context.device.type);
       expect(pattern).to.equal('ALARM_ACA|exec_download|files.example.net|80|camera');
       expect(pattern).to.not.include(MAC);
     });
@@ -409,9 +412,9 @@ describe('AiAdvisor', function () {
       const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
       const second = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
       const third = await aiAdvisor.judgeFinding(findingContext(MAC, 'camera', sweep), { name: 'fan_out_subnet_sweep' });
-      expect(first.verdict).to.equal('noise');
-      expect(second.verdict).to.equal('real');
-      expect(third.verdict).to.equal('real');
+      expect(first.value).to.equal('noise');
+      expect(second.value).to.equal('real');
+      expect(third.value).to.equal('real');
       expect(calls).to.have.lengthOf(2);
     });
 
@@ -420,45 +423,44 @@ describe('AiAdvisor', function () {
       answers = [{ verdict: 'noise', reason: 'the NAS' }, { verdict: 'noise', reason: 'the NAS' }];
       const first = await aiAdvisor.judgeFinding(findingContext(MAC, 'laptop', local), { name: 'exec_download' });
       const second = await aiAdvisor.judgeFinding(findingContext(MAC, 'laptop', local), { name: 'exec_download' });
-      expect(first.verdict).to.equal('noise');
-      expect(second.verdict).to.equal('noise');
+      expect(first.value).to.equal('noise');
+      expect(second.value).to.equal('noise');
       expect(calls).to.have.lengthOf(2);
       expect(memoryStore.hashes.size).to.equal(0);
     });
 
     it('never lets noise replace a saved real verdict', async () => {
       const pattern = 'ALARM_ACA|exec_download|files.example.net|80|camera';
-      await aiAdvisor.saveJudgement('device_review', pattern, { verdict: 'real', reason: 'part of an infection' });
-      const standing = await aiAdvisor.saveJudgement('aca_judge', pattern, { verdict: 'noise', reason: 'looks like an update' });
-      expect(standing).to.eql({ verdict: 'real', reason: 'part of an infection' });
+      await aiVerdictStore.save(pattern, { value: 'real', reason: 'part of an infection' }, 'device_review');
+      const standing = await aiVerdictStore.save(pattern, { value: 'noise', reason: 'looks like an update' }, 'aca_judge');
+      expect(standing).to.eql({ value: 'real', reason: 'part of an infection' });
       expect(savedVerdict(pattern).verdict).to.equal('real');
       expect(savedVerdict(pattern).by).to.equal('device_review');
 
-      const overruled = await aiAdvisor.saveJudgement('device_review', 'ALARM_INTEL||cdn.example.org|443|nas', { verdict: 'noise', reason: 'x' });
-      expect(overruled.verdict).to.equal('noise');
-      await aiAdvisor.saveJudgement('device_review', 'ALARM_INTEL||cdn.example.org|443|nas', { verdict: 'real', reason: 'it serves malware' });
+      const overruled = await aiVerdictStore.save('ALARM_INTEL||cdn.example.org|443|nas', { value: 'noise', reason: 'x' }, 'device_review');
+      expect(overruled.value).to.equal('noise');
+      await aiVerdictStore.save('ALARM_INTEL||cdn.example.org|443|nas', { value: 'real', reason: 'it serves malware' }, 'device_review');
       expect(savedVerdict('ALARM_INTEL||cdn.example.org|443|nas').verdict).to.equal('real');
     });
   });
 
   describe('remembering what a device review concluded about its signals', () => {
-    function reviewSummary() {
-      return {
-        device: { mac: MAC, type: 'nas' },
-        signals: {
-          aca: [
-            { id: 's1', type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
-            { id: 's2', type: 'fan_out' },
-          ],
-          alarms: [
-            { id: 's3', type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.ip': '198.51.100.7', 'p.dest.port': 443 },
-            { type: 'ALARM_ACA', 'p.dest.name': 'relay.example.net' },
-          ],
-          heldBack: [
-            { id: 's4', pattern: 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas', reason: 'looked harmless' },
-          ],
-        },
-      };
+    const plugin = new DeviceReviewPlugin({});
+
+    // the patterns behind the ids of one NAS's signals, as the summary builder numbers them
+    function signalPatterns() {
+      const findings = [
+        { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
+        { type: 'fan_out' },
+      ];
+      const alarms = [
+        { type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.ip': '198.51.100.7', 'p.dest.port': 443 },
+        { type: 'ALARM_ACA', 'p.dest.name': 'relay.example.net' },
+      ];
+      const heldBack = [
+        { pattern: 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas', reason: 'looked harmless' },
+      ];
+      return deviceReviewSummary.numberSignals(findings, alarms, heldBack, 'nas');
     }
 
     before(() => {
@@ -477,15 +479,15 @@ describe('AiAdvisor', function () {
     });
 
     it('saves each verdict under the pattern the judges look up, and skips what it cannot place', async () => {
-      const savedCount = await aiAdvisor.saveSignalVerdicts(reviewSummary(), [
+      const keptCount = await plugin.keepSignalVerdicts([
         { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
         { id: 's2', verdict: 'noise', reason: 'a backup job' },
         { id: 's3', verdict: 'real', reason: 'it serves malware' },
         { id: 's9', verdict: 'real', reason: 'no such signal' },
         { id: 's1', verdict: 'harmless' },
         'nonsense',
-      ]);
-      expect(savedCount).to.equal(2);
+      ], signalPatterns());
+      expect(keptCount).to.equal(2);
       expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').verdict).to.equal('noise');
       expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').by).to.equal('device_review');
       expect(savedVerdict('ALARM_INTEL||cdn.example.org|443|nas').verdict).to.equal('real');
@@ -494,10 +496,10 @@ describe('AiAdvisor', function () {
     });
 
     it('lets the ACA judge and the alarm judge reuse the review verdicts without asking', async () => {
-      await aiAdvisor.saveSignalVerdicts(reviewSummary(), [
+      await plugin.keepSignalVerdicts([
         { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
         { id: 's3', verdict: 'real', reason: 'it serves malware' },
-      ]);
+      ], signalPatterns());
       const otherNas = {
         finding: { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.9', dst_p: 443 },
         device: { id: 'AA:BB:CC:00:00:09', type: 'nas', alarmFields: {} },
@@ -506,26 +508,26 @@ describe('AiAdvisor', function () {
       const alarm = await aiAdvisor.judgeAlarm({
         type: 'ALARM_INTEL', 'p.device.mac': 'AA:BB:CC:00:00:09', 'p.dest.name': 'cdn.example.org', 'p.dest.port': 443,
       });
-      expect(finding.verdict).to.equal('noise');
-      expect(alarm.verdict).to.equal('real');
+      expect(finding.value).to.equal('noise');
+      expect(alarm.value).to.equal('real');
       expect(alarm.reason).to.equal('it serves malware');
       expect(calls).to.have.lengthOf(0);
     });
 
     it('overrules what an earlier judge held back', async () => {
       const heldBackPattern = 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas';
-      await aiAdvisor.saveJudgement('alarm_judge', heldBackPattern, { verdict: 'noise', reason: 'looked harmless' });
-      await aiAdvisor.saveSignalVerdicts(reviewSummary(), [{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }]);
+      await aiVerdictStore.save(heldBackPattern, { value: 'noise', reason: 'looked harmless' }, 'alarm_judge');
+      await plugin.keepSignalVerdicts([{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }], signalPatterns());
       expect(savedVerdict(heldBackPattern).verdict).to.equal('real');
     });
 
     it('lists what was held back for one device since a time', async () => {
-      await aiAdvisor.recordSuppressed('ALARM_INTEL||a.example.com|443|nas', MAC, 'x');
-      await aiAdvisor.recordSuppressed('ALARM_INTEL||b.example.com|443|nas', 'AA:BB:CC:00:00:09', 'y');
-      const entries = await aiAdvisor.getSuppressed(MAC, Date.now() / 1000 - 60);
+      await aiVerdictStore.recordHeldBack('ALARM_INTEL||a.example.com|443|nas', MAC, 'x');
+      await aiVerdictStore.recordHeldBack('ALARM_INTEL||b.example.com|443|nas', 'AA:BB:CC:00:00:09', 'y');
+      const entries = await aiVerdictStore.getHeldBack(MAC, Date.now() / 1000 - 60);
       expect(entries).to.have.lengthOf(1);
       expect(entries[0].pattern).to.equal('ALARM_INTEL||a.example.com|443|nas');
-      expect(await aiAdvisor.getSuppressed(MAC, Date.now() / 1000 + 60)).to.have.lengthOf(0);
+      expect(await aiVerdictStore.getHeldBack(MAC, Date.now() / 1000 + 60)).to.have.lengthOf(0);
     });
   });
 });
@@ -585,36 +587,40 @@ describe('DeviceReviewPlugin picking devices', function () {
   });
 });
 
-describe('DeviceReviewPlugin signals of a summary', function () {
+describe('DeviceReviewSummary signals', function () {
   const originals = {};
 
   before(() => {
-    originals.getSuppressed = aiAdvisor.getSuppressed;
+    originals.getHeldBack = aiVerdictStore.getHeldBack;
   });
 
   after(() => {
-    aiAdvisor.getSuppressed = originals.getSuppressed;
+    aiVerdictStore.getHeldBack = originals.getHeldBack;
   });
 
   it('gives every finding, alarm and held-back signal its own id, except an ACA alarm', () => {
     const findings = [{ type: 'beacon' }, { type: 'exec_download' }];
     const alarms = [{ type: 'ALARM_ACA' }, { type: 'ALARM_INTEL' }];
     const heldBack = [{ pattern: 'ALARM_INTEL||a.example.com|443|nas' }];
-    new DeviceReviewPlugin({}).numberSignals(findings, alarms, heldBack);
+    const patterns = deviceReviewSummary.numberSignals(findings, alarms, heldBack, 'nas');
     expect(findings.map((finding) => finding.id)).to.eql(['s1', 's2']);
     expect(alarms[0]).to.not.have.property('id');
     expect(alarms[1].id).to.equal('s3');
     expect(heldBack[0].id).to.equal('s4');
+    expect(patterns.get('s1')).to.equal('ALARM_ACA|beacon|||nas');
+    expect(patterns.get('s3')).to.equal('ALARM_INTEL||||nas');
+    expect(patterns.get('s4')).to.equal('ALARM_INTEL||a.example.com|443|nas');
+    expect(patterns.size).to.equal(4);
   });
 
   it('lists what was held back once per pattern, newest first', async () => {
     const now = Date.now() / 1000;
-    aiAdvisor.getSuppressed = async () => [
+    aiVerdictStore.getHeldBack = async () => [
       { ts: now - 10, device: MAC, pattern: 'ALARM_INTEL||a.example.com|443|nas', reason: 'newest' },
       { ts: now - 20, device: MAC, pattern: 'ALARM_INTEL||a.example.com|443|nas', reason: 'older' },
       { ts: now - 30, device: MAC, pattern: 'ALARM_ACA|beacon|b.example.com|443|nas', reason: 'other' },
     ];
-    const rows = await new DeviceReviewPlugin({}).getHeldBack(MAC, now - 3600);
+    const rows = await deviceReviewSummary.getHeldBackRows(MAC, now - 3600);
     expect(rows.map((row) => row.reason)).to.eql(['newest', 'other']);
     expect(rows[0].pattern).to.equal('ALARM_INTEL||a.example.com|443|nas');
   });

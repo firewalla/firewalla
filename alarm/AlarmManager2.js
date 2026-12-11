@@ -1240,13 +1240,13 @@ module.exports = class {
 
     // the LLM judges a security alarm before anyone sees it; the alarm comes back through the queue with the verdict on it, so a mute made meanwhile still wins
     if (aiAdvisor.shouldJudgeAlarm(alarm)) {
-      aiAdvisor.judgeAlarm(alarm).then((judgement) => {
-        if (judgement.verdict === 'noise') {
+      aiAdvisor.judgeAlarm(alarm).then((verdict) => {
+        if (verdict.value === 'noise') {
           return;
         }
-        alarm[aiAdvisor.VERDICT_FIELD] = judgement.verdict;
-        if (judgement.reason) {
-          alarm[aiAdvisor.REASON_FIELD] = judgement.reason;
+        alarm[aiAdvisor.VERDICT_FIELD] = verdict.value;
+        if (verdict.reason) {
+          alarm[aiAdvisor.REASON_FIELD] = verdict.reason;
         }
         return this.enqueueAlarm(alarm, true, profile);
       }).catch((err) => {

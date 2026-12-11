@@ -41,10 +41,10 @@ const FIREWALLA_DOMAINS = ['firewalla.com', 'firewalla.net', 'firewalla.org', 'e
 // Carries out what an LLM decided to do about a device, as a timed block policy, keeping a record that can take it back
 class AiActionManager {
 
-  // answer holds the actions the LLM asked for; origin is { source, device }; the box trusts the LLM's call and only checks each action's own shape
-  async applyActions(answer, origin) {
+  // origin is { source, device }; the box trusts the LLM's call and only checks each action's own shape
+  async applyActions(actions, origin) {
     const records = [];
-    for (const action of answer.actions || []) {
+    for (const action of actions || []) {
       try {
         const record = await this.applyAction(action, origin);
         records.push(record);
@@ -146,11 +146,7 @@ class AiActionManager {
       return records;
     }
     for (const id of Object.keys(rawRecords)) {
-      try {
-        records.push(JSON.parse(rawRecords[id]));
-      } catch (err) {
-        log.warn(`Unreadable LLM action record ${id}`);
-      }
+      records.push(JSON.parse(rawRecords[id]));
     }
     return records;
   }

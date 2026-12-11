@@ -742,9 +742,9 @@ describe('AcaLogPlugin', function () {
       verdicts = [];
       asked = [];
       aiAdvisor.isReady = () => true;
-      aiAdvisor.judgeFinding = async (context, defaultRule) => {
-        asked.push({ type: context.finding.type, rule: defaultRule && defaultRule.name });
-        return verdicts.shift() || { verdict: 'unanswered' };
+      aiAdvisor.judgeFinding = async (context, matchedRule) => {
+        asked.push({ type: context.finding.type, rule: matchedRule && matchedRule.name });
+        return verdicts.shift() || { value: 'unanswered' };
       };
     });
 
@@ -754,7 +754,7 @@ describe('AcaLogPlugin', function () {
     });
 
     it('raises a real finding with the verdict and reason on the alarm', async () => {
-      verdicts = [{ verdict: 'real', reason: 'a computer hiding its lookups' }];
+      verdicts = [{ value: 'real', reason: 'a computer hiding its lookups' }];
       await plugin.processLine(dotLine());
 
       expect(asked).to.eql([{ type: 'dns_bypass', rule: 'dns_bypass_encrypted' }]);
@@ -764,7 +764,7 @@ describe('AcaLogPlugin', function () {
     });
 
     it('keeps a noise finding from the owner and does not ask again while it cools down', async () => {
-      verdicts = [{ verdict: 'noise', reason: 'a browser with DNS over HTTPS' }];
+      verdicts = [{ value: 'noise', reason: 'a browser with DNS over HTTPS' }];
       await plugin.processLine(dotLine());
       await plugin.processLine(dotLine());
 
@@ -773,7 +773,7 @@ describe('AcaLogPlugin', function () {
     });
 
     it('raises the alarm as before when the LLM gives no answer', async () => {
-      verdicts = [{ verdict: 'unanswered' }];
+      verdicts = [{ value: 'unanswered' }];
       await plugin.processLine(dotLine());
 
       expect(alarms).to.have.length(1);
