@@ -1,6 +1,7 @@
 var dgram = require('dgram');
 var util = require('util');
 var os = require('os');
+var url = require('url');
 var EventEmitter = require('events').EventEmitter;
 var ssdp = exports;
 
@@ -163,6 +164,15 @@ Ssdp.prototype.parseResponse = function parseResponse(response, addr, remote) {
   // We are only interested in messages that can be matched against the original
   // search target
   if (!headers.st) return;
+
+  // the description must be on the responder, so a reply cannot point the client at another host
+  var host;
+  try {
+    host = url.parse(headers.location || '').hostname;
+  } catch (e) {
+    return;
+  }
+  if (!remote || host !== remote.address) return;
 
   this.emit('_device', headers, addr);
 };
