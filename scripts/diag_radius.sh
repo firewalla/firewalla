@@ -4,6 +4,19 @@
 : ${FIREWALLA_HIDDEN:=/home/pi/.firewalla}
 source ${FIREWALLA_HOME}/platform/platform.sh
 
+# containers of the freeradius compose service (pass -a to include stopped ones); found by label because
+# the name depends on the compose version: v1 freeradius_freeradius_1, v2 freeradius-freeradius-1
+function freeradius_containers() {
+    sudo docker ps "$@" --format '{{.Names}}' \
+        --filter label=com.docker.compose.project=freeradius \
+        --filter label=com.docker.compose.service=freeradius
+}
+
+# the running freeradius container, empty if none
+function freeradius_container() {
+    freeradius_containers | head -1
+}
+
 if [ -f ~/.fwrc ]; then
   source ~/.fwrc
 fi
@@ -19,7 +32,7 @@ VERBOSE=""
 IMAGE=""
 EXPECTED_IMAGE=""
 RELEASE_CODE=""
-EXPECTED_CONTAINER_NAME="freeradius_freeradius_1"
+EXPECTED_CONTAINER_NAME=""
 
 RUNNING=false
 
@@ -92,6 +105,14 @@ done
 
 # get image tag
 function get_image_tag() {
+  # test/debug override from ~/.fwrc
+  if [[ -n "$RADIUS_TAG" ]]; then
+    if [[ "$RADIUS_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+      image_tag=$RADIUS_TAG
+      return
+    fi
+    echo "Ignoring invalid RADIUS_TAG in ~/.fwrc" >&2
+  fi
   image_tag=$(redis-cli hget policy:system freeradius_server | jq -r '.options.image_tag // empty')
   if [ -z "$image_tag" ]; then
       image_tag=$(get_release_type|tail -n 1)
@@ -116,14 +137,7 @@ if [ -z "$image_tag" ]; then
 fi
 get_image
 
-function get_expected_container_name() {
-    if sudo docker compose version &>/dev/null; then
-        EXPECTED_CONTAINER_NAME="freeradius-freeradius-1"
-    else
-        EXPECTED_CONTAINER_NAME="freeradius_freeradius_1"
-    fi
-}
-get_expected_container_name
+EXPECTED_CONTAINER_NAME=$(freeradius_container)
 
 function frcc() {
     curl "http://localhost:8837/v1/config/active" 2>/dev/null | jq "$@"
@@ -301,7 +315,7 @@ function check_radius_server_status() {
         warn "Warn: Freeradius feature is disabled"
     fi
 
-    if sudo docker ps -q -f "name=$EXPECTED_CONTAINER_NAME" | grep -q .; then
+    if [ -n "$EXPECTED_CONTAINER_NAME" ]; then
         RUNNING=true
         if [ "$enabled" == "1" ]; then
             success "OK: Freeradius container is running."
@@ -320,7 +334,7 @@ function check_radius_server_status() {
             check_radius_configure
         else
             success "OK: Freeradius container not running"
-            sudo docker ps  -f "name=$EXPECTED_CONTAINER_NAME"
+            freeradius_containers -a
             check_radius_configure
         fi
     fi

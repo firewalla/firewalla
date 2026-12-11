@@ -415,12 +415,12 @@ class InternalScanSensor extends Sensor {
           const results = await this.nmapGuessPassword(ip, config, hostId);
           if (_.isArray(results)) {
             for (const r of results)
-              weakPasswords.push(Object.assign({}, r, { protocol: config.protocol, port: config.port, serviceName: config.serviceName }));
+              weakPasswords.push(Object.assign({}, r, { protocol: config.protocol, port: config.port, serviceName: config.serviceName, ip }));
           }
         }
       }
     }
-    const result = Object.assign({}, { host: hostId, ts: Date.now() / 1000, result: weakPasswords });
+    const result = Object.assign({}, { host: hostId, ts: Date.now() / 1000, ips, result: weakPasswords });
     await this.saveToRedis(hostId, result);
     await this.setLastCompletedScanTs();
     await lock.acquire(LOCK_TASK_QUEUE, async () => {
@@ -1210,7 +1210,7 @@ class InternalScanSensor extends Sensor {
     if (process.env.FWDEBUG) {
       const content = await execFile("cat", [credfile]).then((result) => result.stdout.trim()).catch((err) => err.stderr);
       if (content != creds) {
-        log.warn(`fail to write credfile, (user/pass=${username}/${password}, file=${content}, path ${credfile}`);
+        log.warn(`fail to write credfile for user ${username}, path ${credfile}`);
       }
     }
 
@@ -1224,12 +1224,12 @@ class InternalScanSensor extends Sensor {
     const cmd = `sudo nmap -n -p ${port} --script ${scriptName} --script-args unpwdb.timelimit=10s,brute.mode=creds,brute.credfile=${credfile} ${ipAddr} | grep "Valid credentials" | wc -l`
     const result = await execAsync(cmd);
     if (result.stderr) {
-      log.warn(`fail to running command: ${cmd} (user/pass=${username}/${password}), err: ${result.stderr}`);
+      log.warn(`fail to running command: ${cmd} (user ${username}), err: ${result.stderr}`);
       return true;
     }
 
     await execFile("rm", ["-f", credfile]); // cleanup credfile after finished
-    log.info(`[httpbruteCreds] Running command: ${cmd} (user/pass=${username}/${password})`);
+    log.info(`[httpbruteCreds] Running command: ${cmd} (user ${username})`);
     return  result.stdout.trim() == "1"
   }
 }

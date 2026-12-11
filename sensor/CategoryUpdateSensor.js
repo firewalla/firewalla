@@ -43,7 +43,6 @@ const dnsmasq = new DNSMASQ();
 const util = require('util');
 
 const fs = require('fs');
-const { execFile } = require('child-process-promise');
 const { execSync } = require('child_process');
 const cloudcache = require('../extension/cloudcache/cloudcache');
 const writeFileAsync = util.promisify(fs.writeFile);
@@ -55,6 +54,10 @@ const crypto = require('crypto');
 const _ = require('lodash');
 const Message = require('../net2/Message.js');
 const { CategoryEntry } = require('../control/CategoryEntry.js');
+const AsyncLock = require('../vendor_lib/async-lock');
+const lock = new AsyncLock();
+const LOCK_BF_DATA = "LOCK_BF_DATA";
+const LOCK_BF_CONF = "LOCK_BF_CONF";
 
 const INTEL_PROXY_CHANNEL = "intel_proxy";
 
@@ -71,6 +74,12 @@ const Constants = require('../net2/Constants.js');
 // fallbacks in case a sensor config override omits one of these fields;
 // setInterval() clamps a NaN delay to 1ms instead of erroring out
 const DEFAULT_REGULAR_INTERVAL = 28800;
+// How long to hold a bf-driven dnsmasq restart so a batch of filter updates costs one restart
+// instead of one per category. A cloud rebuild publishes a batch of lists and regularJob() walks
+// them one at a time with a download each, which is well outside the 5s debounce inside
+// scheduleRestartDNSService(). The filter has been stale for hours by then, a minute more to
+// collapse the batch is a good trade for not stopping DNS on every network N times in a row.
+const BF_RESTART_DELAY = 60;
 const DEFAULT_SECURITY_INTERVAL = 14400;
 const DEFAULT_COUNTRY_INTERVAL = 86400;
 
@@ -103,20 +112,7 @@ class CategoryUpdateSensor extends Sensor {
       await this.updateFlowSignatureList(true);
     } catch (err) {
       log.error("Failed to update categories", err)
-    } finally {
-      // one restart for all bf updates of this round
-      this.flushBfRestart();
     }
-  }
-
-  // dnsmasq caches a bf filter by path for its whole lifetime, a config reload never re-reads
-  // new bytes, so a bf data change needs a real service restart
-  flushBfRestart() {
-    if (!this.bfRestartPending)
-      return;
-    this.bfRestartPending = false;
-    log.info("Bloom filter data changed, restart dns service");
-    dnsmasq.scheduleRestartDNSService(true, true);
   }
 
   resetCategoryHashsetMapping() {
@@ -165,6 +161,12 @@ class CategoryUpdateSensor extends Sensor {
   async updateCategory(category) {
     log.info(`Loading domains for ${category} from cloud`);
 
+    // dnsmasq keeps using the bf content it loaded at startup, so any change to the data
+    // files themselves needs a service restart rather than a config reload
+    let bfDataChanged = false;
+    // set when a part's data was deleted rather than rewritten, which is what tells
+    // updateDnsmasqConfig() that an empty meta set means "gone", not "not written yet"
+    let bfDataRemoved = false;
     const hashset = this.getCategoryHashset(category);
 
     let domains, info;
@@ -344,34 +346,47 @@ class CategoryUpdateSensor extends Sensor {
         for (const part of removedParts) {
           const hashsetName = `bf:app.${part}`;
           await cloudcache.disableCache(hashsetName);
-          await this.removeData(part).catch((err) => { });
-          updated = this.bfRestartPending = true;
+          if (await this.removeData(part).catch((err) => false)) {
+            updated = true;
+            bfDataChanged = true;
+            bfDataRemoved = true;
+          }
         }
         await categoryUpdater.setCategoryBfParts(category, parts);
         for (const part of parts) {
           const hashsetName = `bf:app.${part}`;
-          let currentCacheItem = cloudcache.getCacheItem(hashsetName);
-          if (currentCacheItem) {
-            await currentCacheItem.download();
-          } else {
-            log.debug("Add category data item to cloud cache:", part);
-            await cloudcache.enableCache(hashsetName);
-            currentCacheItem = cloudcache.getCacheItem(hashsetName);
-          }
           try {
+            let currentCacheItem = cloudcache.getCacheItem(hashsetName);
+            if (currentCacheItem) {
+              await currentCacheItem.download();
+            } else {
+              log.debug("Add category data item to cloud cache:", part);
+              await cloudcache.enableCache(hashsetName);
+              currentCacheItem = cloudcache.getCacheItem(hashsetName);
+            }
             const content = await currentCacheItem.getLocalCacheContent();
             if (content) {
-              if (await this.updateData(part, content))
-                updated = this.bfRestartPending = true;
+              const result = await this.updateData(part, content);
+              bfDataChanged = bfDataChanged || result.dataChanged;
+              updated = updated || result.dataChanged || result.metaChanged;
             } else {
               // remove obselete category data
               log.error(`Category ${category} part ${part} data is invalid. Remove it`);
-              await this.removeData(part);
-              updated = this.bfRestartPending = true;
+              if (await this.removeData(part)) {
+                bfDataChanged = true;
+                bfDataRemoved = true;
+                updated = true;
+              }
             }
           } catch (e) {
+            // break, not return: whatever the earlier parts already wrote to disk still has to
+            // reach dnsmasq, otherwise a failure on one part strands the others' new data - and
+            // worse, a part removed earlier in this round would stay in the conf as a path with
+            // no file behind it. The cost is that a part that failed before its first download
+            // is left out of the conf until the next round, which is the better of the two:
+            // under-blocking one new part beats pointing dnsmasq at files that are gone.
             log.error(`Fail to update filter data for ${category}.`, e);
-            return;
+            break;
           }
         }
         if (updated) {
@@ -398,7 +413,7 @@ class CategoryUpdateSensor extends Sensor {
       }
     }
 
-    await this.updateDnsmasqConfig(category);
+    await this.updateDnsmasqConfig(category, bfDataChanged, bfDataRemoved);
 
     const event = {
       type: "UPDATE_CATEGORY_DOMAIN",
@@ -408,13 +423,29 @@ class CategoryUpdateSensor extends Sensor {
     sem.sendEventToAll(event);
   }
 
-  // return true on successful update.
-  // return false on skip.
+  scheduleBfRestart() {
+    if (this.bfRestartTask)
+      clearTimeout(this.bfRestartTask);
+    this.bfRestartTask = setTimeout(() => {
+      delete this.bfRestartTask;
+      // ignoreFileCheck as well: the generated conf carries only <path,size,error> and stays
+      // byte-identical when a filter is rebuilt with the same entry count
+      dnsmasq.scheduleRestartDNSService(true, true);
+    }, BF_RESTART_DELAY * 1000);
+  }
+
+  // returns { dataChanged, metaChanged }:
+  //   dataChanged - the bf data file on disk was replaced. dnsmasq only picks up new bf content
+  //                 on a full service restart (it caches the filter per file path for the lifetime
+  //                 of the process and never re-reads it on a config reload), so this is what
+  //                 decides whether we pay for a restart.
+  //   metaChanged - the meta in redis was (re)written, which is all intelproxy needs to reload.
   async updateData(category, content) {
     log.debug("Update category filter data", category);
+    const unchanged = { dataChanged: false, metaChanged: false };
     const obj = JSON.parse(content);
     if (!obj.data || !obj.info) {
-      return false;
+      return unchanged;
     }
 
     const filterFile = `${categoryUpdater.getCategoryFilterDir()}/${category}.data`;
@@ -434,82 +465,122 @@ class CategoryUpdateSensor extends Sensor {
     const actualChecksum = crypto.createHash('md5').update(buf).digest('hex');
     if (meta.checksum && actualChecksum !== meta.checksum) {
       log.error(`Checksum mismatch in bf data of ${category}, expect ${meta.checksum}, got ${actualChecksum}, skip`);
-      return false;
+      return unchanged;
     }
 
-    let currentFileContent;
-    try {
-      currentFileContent = await readFileAsync(filterFile);
-    } catch (e) {
-      currentFileContent = null;
-    }
-
-    if (currentFileContent && buf.equals(currentFileContent)) {
-      // the data file is already up to date, but the meta in redis may have fallen behind, e.g. a
-      // previous round wrote the file and then failed on hset. don't skip until both halves agree,
-      // otherwise the pair stays out of sync forever and intelproxy keeps failing the checksum
-      const currentMeta = await rclient.hgetAsync(CATEGORY_DATA_KEY, uid).then(r => r && JSON.parse(r)).catch(err => null);
-      if (_.isEqual(currentMeta, meta)) {
-        log.debug(`No filter update for ${category}, skip`);
-        return false;
-      }
-      log.warn(`Filter data of ${category} is up to date but its meta in redis is stale, repairing`, currentMeta);
-    } else {
-      // write to a temp file and rename, so intelproxy never reads a partially written data file
-      const tmpFile = `${filterFile}.tmp.${process.pid}`;
+    // regularJob() and the Policy:CategoryActivated handler can both land here for the same
+    // part, and they share the temp file path, so serialize per part
+    return lock.acquire(`${LOCK_BF_DATA}:${category}`, async () => {
+      let currentFileContent;
       try {
-        await writeFileAsync(tmpFile, buf);
-        await renameAsync(tmpFile, filterFile);
-      } catch (err) {
-        await unlinkAsync(tmpFile).catch(() => undefined);
-        throw err;
+        currentFileContent = await readFileAsync(filterFile);
+      } catch (e) {
+        currentFileContent = null;
       }
-    }
 
-    await rclient.hsetAsync(CATEGORY_DATA_KEY, uid, JSON.stringify(meta));
-
-    const updateEvent = {
-      type: "update",
-      msg: {
-        uid: uid
+      let dataChanged = false;
+      if (currentFileContent && buf.equals(currentFileContent)) {
+        // the data file is already up to date, but the meta in redis may have fallen behind, e.g. a
+        // previous round wrote the file and then failed on hset. don't skip until both halves agree,
+        // otherwise the pair stays out of sync forever and intelproxy keeps failing the checksum
+        const currentMeta = await rclient.hgetAsync(CATEGORY_DATA_KEY, uid).then(r => r && JSON.parse(r)).catch(err => null);
+        if (_.isEqual(currentMeta, meta)) {
+          log.debug(`No filter update for ${category}, skip`);
+          return { dataChanged: false, metaChanged: false };
+        }
+        log.warn(`Filter data of ${category} is up to date but its meta in redis is stale, repairing`, currentMeta);
+      } else {
+        // write to a temp file and rename, so intelproxy never reads a partially written data file
+        const tmpFile = `${filterFile}.tmp.${process.pid}`;
+        try {
+          await writeFileAsync(tmpFile, buf);
+          await renameAsync(tmpFile, filterFile);
+        } catch (err) {
+          await unlinkAsync(tmpFile).catch(() => undefined);
+          throw err;
+        }
+        dataChanged = true;
       }
-    };
-    await rclient.publishAsync(INTEL_PROXY_CHANNEL, JSON.stringify(updateEvent));
-    return true;
+
+      await rclient.hsetAsync(CATEGORY_DATA_KEY, uid, JSON.stringify(meta));
+
+      const updateEvent = {
+        type: "update",
+        msg: {
+          uid: uid
+        }
+      };
+      await rclient.publishAsync(INTEL_PROXY_CHANNEL, JSON.stringify(updateEvent));
+      return { dataChanged, metaChanged: true };
+    });
   }
 
+  // returns true if anything was actually removed. Callers use it to tell a real change from a
+  // repeated no-op: a part the cloud does not serve takes the invalid-data branch on every round,
+  // and forcing a dnsmasq restart on every one of those rounds is exactly what this avoids.
   async removeData(category) {
     log.debug("Remove category filter data", category);
     const uid = `category:${category}`;
-    await rclient.hdelAsync(CATEGORY_DATA_KEY, uid);
-
     const filterFile = `${categoryUpdater.getCategoryFilterDir()}/${category}.data`;
-    await execFile("rm", ["-fr", filterFile]);
+    // same lock as updateData(), so a removal can't land between its rename and its hset and
+    // leave redis pointing at a data file that is gone
+    return lock.acquire(`${LOCK_BF_DATA}:${category}`, async () => {
+      const metaRemoved = await rclient.hdelAsync(CATEGORY_DATA_KEY, uid);
+      const fileRemoved = await unlinkAsync(filterFile).then(() => true).catch((err) => {
+        if (err.code !== 'ENOENT')
+          log.error(`Failed to remove filter data of ${category}`, err.message);
+        return false;
+      });
+      return Boolean(metaRemoved) || fileRemoved;
+    });
   }
 
-  async updateDnsmasqConfig(category) {
-    const strategy = await categoryUpdater.getStrategy(category);
-    if (strategy.dnsmasq.useFilter) {
-      const parts = categoryUpdater.getCategoryBfParts(category);
-      const meta = {};
-      for (const part of parts) {
-        const key = `category:${part}`;
-        const partMeta = await rclient.hgetAsync(CATEGORY_DATA_KEY, key);
-        if (partMeta)
-          meta[part] = JSON.parse(partMeta);
-        else
-          log.error(`No bf data found for part ${part} of category ${category}`);
-      }
-      if (!_.isEmpty(meta)) {
-        await dnsmasq.createCategoryFilterMappingFile(category, meta);
+  async updateDnsmasqConfig(category, bfDataChanged = false, bfDataRemoved = false) {
+    // regularJob() and the Policy:CategoryActivated handler can both land here for the same
+    // category, while writeConfig() truncates in place: two overlapping writes of different
+    // lengths can leave a fragment of the longer one behind, which dnsmasq then fails to parse
+    return lock.acquire(`${LOCK_BF_CONF}:${category}`, async () => {
+      const strategy = await categoryUpdater.getStrategy(category);
+      if (strategy.dnsmasq.useFilter) {
+        const parts = categoryUpdater.getCategoryBfParts(category);
+        const meta = {};
+        for (const part of parts) {
+          const key = `category:${part}`;
+          const partMeta = await rclient.hgetAsync(CATEGORY_DATA_KEY, key);
+          if (partMeta)
+            meta[part] = JSON.parse(partMeta);
+          else
+            log.error(`No bf data found for part ${part} of category ${category}`);
+        }
+        if (!_.isEmpty(meta)) {
+          await dnsmasq.createCategoryFilterMappingFile(category, meta);
+        } else if (_.isEmpty(parts) || bfDataRemoved) {
+          // Nothing left to point at. Leaving the entry would keep <path,size,error> for a file
+          // that no longer exists, and on the next restart dnsmasq's mmap of it fails and every
+          // instance falls back to its own full-size empty filter - the very memory the shared
+          // mapping was introduced to save. Nothing retries either: once the cloud withdraws a
+          // list, updateCategory() returns on the missing target list info before it gets here.
+          log.error(`No bf data. Delete dns filter config for category: ${category}`);
+          await dnsmasq.deletePolicyCategoryFilterEntry(category);
+        } else {
+          // Parts are registered but none of them has its meta in redis, and nothing reported a
+          // removal: this is a concurrent round caught between setCategoryBfParts() and the first
+          // updateData() of its new parts. Deleting the config here would stop enforcing the
+          // category until that round finishes, so keep what dnsmasq already has.
+          log.warn(`No bf meta for any part of category ${category}, keep current dns filter config`);
+        }
       } else {
-        log.error(`No bf data. Delete dns filter config for category: ${category}`);
-        await dnsmasq.deletePolicyCategoryFilterEntry(category);
+        await dnsmasq.createCategoryMappingFile(category, [categoryUpdater.getIPSetName(category), `${categoryUpdater.getIPSetNameForIPV6(category)}`]);
       }
-    } else {
-      await dnsmasq.createCategoryMappingFile(category, [categoryUpdater.getIPSetName(category), `${categoryUpdater.getIPSetNameForIPV6(category)}`]);
-    }
-    dnsmasq.scheduleRestartDNSService();
+      // A config reload makes dnsmasq re-read these conf files, but not the bf data they point at:
+      // it keeps one filter per file path for the lifetime of the process and reuses it on every
+      // reload, so new bf content only takes effect on a full service restart. Anything else is
+      // a conf-only change and the usual reload path handles it.
+      if (bfDataChanged)
+        this.scheduleBfRestart();
+      else
+        dnsmasq.scheduleRestartDNSService();
+    });
   }
 
   async updateSecurityCategory(category) {
@@ -621,8 +692,6 @@ class CategoryUpdateSensor extends Sensor {
             }
           } catch (err) {
             log.error("Failed to update category", category, err.message);
-          } finally {
-            this.flushBfRestart();
           }
         } else {
           // only send UPDATE_CATEGORY_DOMAIN event for customized category or reloadFromCloud is false, which will trigger ipset/tls set refresh in CategoryUpdater.js

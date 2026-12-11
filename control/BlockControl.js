@@ -145,11 +145,11 @@ class BlockControl {
       this.queuingTimer = null;
     }
     
-    // Call all registered modules to process their own queued rules
-    // Each module manages its own queue and processes it when called
+    // one snapshot of every queue before any module restores, see ModuleControl.takeQueue
+    const batches = this.modules.map(module => [module, module.takeQueue()]);
     // Process modules in order to avoid races (e.g. iptables referencing ipset before it's created)
-    for (const module of this.modules) try {
-      await module.processRules(fromInitialization);
+    for (const [module, batch] of batches) try {
+      await module.processRules(batch, fromInitialization);
     } catch (err) {
       log.error('Error processing rules', module.name, err);
     }
@@ -180,14 +180,17 @@ class BlockControl {
   /**
    * Start initialization process
    */
-  async callInitScript() {
-    log.info('Running iptables setup script');
+  async callInitScript(attempt = 0) {
+    const maxAttempts = 3;
+    log.info(`Running iptables setup script, attempt ${attempt + 1} of ${maxAttempts}`);
     try {
       const path = require('path');
       const setupScriptPath = path.join(f.getFirewallaHome(), 'control', 'install_iptables_setup.sh');
-      await execFile(setupScriptPath, ["--dry-run"], { timeout: 60000 });
+      await execFile("sudo", [setupScriptPath, "--dry-run"], { timeout: 60000 });
     } catch (err) {
       log.error(`Error running iptables setup script: ${err.message}`);
+      if (attempt + 1 < maxAttempts)
+        return this.callInitScript(attempt + 1);
       throw err;
     }
     log.info('Iptables setup script completed successfully');

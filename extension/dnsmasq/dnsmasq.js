@@ -25,8 +25,6 @@ const util = require('util');
 const net = require('net');
 const f = require('../../net2/Firewalla.js');
 const userID = f.getUserID();
-const childProcess = require('child_process');
-const execAsync = util.promisify(childProcess.exec);
 const { execFile } = require('child-process-promise');
 const Promise = require('bluebird');
 const redis = require('../../util/redis_manager.js').getRedisClient();
@@ -125,6 +123,7 @@ const globalAllowKey = "redis_zset_match:global_allow";
 const globalAllowHighKey = "redis_zset_match:global_allow_high";
 
 const AsyncLock = require('../../vendor_lib/async-lock');
+const scheduler = require('../../util/scheduler.js');
 const lock = new AsyncLock();
 const LOCK_OPS = "LOCK_DNSMASQ_OPS";
 const LOCK_LEASE_FILE = "LOCK_DNSMASQ_LEASE";
@@ -145,7 +144,20 @@ module.exports = class DNSMASQ {
       this.networkFailCountMap = {};
       this.reservedIPHost = {}
       this.lastHostsFileHash = {}
+      // FireMain owns the hosts files; seed their hashes as soon as it starts. writeHostsFile() still
+      // awaits the same promise, so a write that comes first waits for the seeding instead of racing it
+      if (f.isMain())
+        this.loadHostsFileHashes()
       this.writeHostsFileTask = {}
+      // start() runs through this job with no args, so it keeps at most one run pending behind the one
+      // in progress: a slow start on a busy box no longer queues one more start per reload event
+      this.startNeedsIptablesUpdate = false
+      this.startJob = new scheduler.UpdateJob(this._startJob.bind(this), 5000)
+      // dnsmasq reads its lease file only at startup, so a lease record deleted from the file takes
+      // effect at the next DHCP restart. Starts true, so the first DHCP check after every FireMain start
+      // restarts DHCP whatever the hashes say: dnsmasq then reloads everything from disk, and nothing a
+      // previous FireMain left half-applied depends on state that only lived in its memory
+      this.leaseCleanupPending = true
 
       this.hashTypes = {
         adblock: 'ads',
@@ -235,20 +247,15 @@ module.exports = class DNSMASQ {
   }
 
   scheduleStart() {
-    if (this.startTask)
-      clearTimeout(this.startTask);
-    this.startTask = setTimeout(() => {
-      // raw restart dnsmasq to refresh all confs and iptables
-      this.start(false).catch((err) => {
-        log.error("Failed to start dnsmasq", err.message);
-      });
-    }, 5000);
+    // raw restart dnsmasq to refresh all confs and iptables
+    this.start(false).catch((err) => {
+      log.error("Failed to start dnsmasq", err.message);
+    });
   }
 
   async install() {
-    let install_cmd = util.format('cd %s; bash ./install.sh', __dirname);
     try {
-      await execAsync(install_cmd);
+      await execFile("bash", ["./install.sh"], { cwd: __dirname });
       log.info("DNSMASQ:INSTALL:Success", "Dnsmasq is installed successfully");
     } catch (err) {
       log.error("DNSMASQ:INSTALL:Error", "Failed to execute script install.sh", err);
@@ -329,8 +336,7 @@ module.exports = class DNSMASQ {
     await execFile("sudo", ["systemctl", "stop", SERVICE_NAME]).catch((err) => { });
     this.counter.restart++;
     log.info(`Restarting ${SERVICE_NAME}`, this.counter.restart);
-    const cmd = `sudo systemctl restart ${SERVICE_NAME}`;
-    await execAsync(cmd).then(() => {
+    await execFile("sudo", ["systemctl", "restart", SERVICE_NAME]).then(() => {
       log.verbose(`${SERVICE_NAME} has been restarted`, this.counter.restart);
     }).catch((err) => {
       log.error(`Failed to restart ${SERVICE_NAME} service`, err.message);
@@ -407,13 +413,20 @@ module.exports = class DNSMASQ {
     this.restartDHCPIgnoreFileCheck = this.restartDHCPIgnoreFileCheck || ignoreFileCheck
     this.restartDHCPTask = setTimeout(async () => {
       // checkConfsChange will update md5sum in redis, call it before checking ignoreFileCheck to keep md5sum consistent with config files
-      const confChanged = await this.checkConfsChange('dnsmasq:dhcp', [startScriptFile, configFile, HOSTFILE_PATH, DHCP_CONFIG_PATH]);
-      if (!this.restartDHCPIgnoreFileCheck && !confChanged) {
+      // dnsmasq:dhcp covers only what a restart alone applies; the reservations are under dnsmasq:dhcphosts,
+      // because SIGHUP reloads them but not the conf dir or the lease file
+      const confChanged = await this.checkConfsChange('dnsmasq:dhcp', [startScriptFile, configFile, DHCP_CONFIG_PATH]);
+      if (!this.restartDHCPIgnoreFileCheck && !confChanged && !this.leaseCleanupPending) {
         delete this.restartDHCPIgnoreFileCheck;
         delete this.restartDHCPTask;
+        // a reload applies any reservation change
+        this.scheduleReloadDHCPService();
         return;
       }
+      // the restart loads the reservations too, so record them as applied
+      await this.checkConfsChange('dnsmasq:dhcphosts', [HOSTFILE_PATH]);
       delete this.restartDHCPIgnoreFileCheck
+      this.leaseCleanupPending = false
       await execFile("sudo", ["systemctl", "stop", DHCP_SERVICE_NAME]).catch((err) => { });
       this.counter.restartDHCP++;
       log.info(`Restarting ${DHCP_SERVICE_NAME}`, this.counter.restartDHCP);
@@ -544,6 +557,24 @@ module.exports = class DNSMASQ {
     return `rg_${uuid}`;
   }
 
+  _policyDirectiveLine(directive, domain, options, tag) {
+    const line = (d, value) => `${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${d}/${value}$${tag}`;
+    // an empty domain is dnsmasq's no-dots server, which skips block/allow arbitration for single-label names; "#" matches all names
+    const filterDomain = domain === "" ? "#" : domain;
+    switch (options.action) {
+      case "block":
+        return line(filterDomain, BLACK_HOLE_IP);
+      case "allow":
+        return line(filterDomain, "#");
+      case "resolve":
+      case "address":
+        // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
+        return line(domain, options.resolver);
+      default:
+        return null;
+    }
+  }
+
   async cleanUpFilter(type) {
     const file = FILTER_FILE[type];
     log.info("Clean up filter file:", file);
@@ -630,20 +661,9 @@ module.exports = class DNSMASQ {
       for (const domain of domains) {
         if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
           const commonEntries = [];
-          switch (options.action) {
-            case "block":
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$policy_${options.pid}`);
-              break;
-            case "allow":
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$policy_${options.pid}`);
-              break;
-            case "resolve":
-            case "address":
-              // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$policy_${options.pid}`);
-              break;
-            default:
-          }
+          const directiveLine = this._policyDirectiveLine(directive, domain, options, `policy_${options.pid}`);
+          if (directiveLine)
+            commonEntries.push(directiveLine);
           if (!_.isEmpty(options.scope)) {
             // use single config file for all devices configuration
             const entries = [];
@@ -733,20 +753,10 @@ module.exports = class DNSMASQ {
           if (!_.isEmpty(options.parentRgId)) {
             const uuid = options.parentRgId;
             const entries = [];
-            switch (options.action) {
-              case "block":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              case "allow":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              case "resolve":
-              case "address":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              // TODO: support "route" for rules in rule group in dnsmasq
-              default:
-            }
+            // TODO: support "route" for rules in rule group in dnsmasq
+            const directiveLine = this._policyDirectiveLine(directive, domain, options, this._getRuleGroupPolicyTag(uuid));
+            if (directiveLine)
+              entries.push(directiveLine);
             const filePath = this._getRuleGroupConfigPath(options.pid, uuid);
             await this.writeConfig(filePath, entries,  options.append);
           }
@@ -762,20 +772,9 @@ module.exports = class DNSMASQ {
             } else {
               entries.push(`mac-address-tag=%FF:FF:FF:FF:FF:FF$policy_${options.pid}&${options.pid}`);
             }
-            switch (options.action) {
-              case "block":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$policy_${options.pid}`);
-                break;
-              case "allow":
-              case "bypass":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$policy_${options.pid}`);
-                break;
-              case "resolve":
-              case "address":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$policy_${options.pid}`);
-                break;
-              default:
-            }
+            const directiveLine = this._policyDirectiveLine(directive, domain, options, `policy_${options.pid}`);
+            if (directiveLine)
+              entries.push(directiveLine);
             const filePath = `${FILTER_DIR}/policy_${options.pid}.conf`;
             await this.writeConfig(filePath, entries, options.append);
           } else { // a new way to block without restarting dnsmasq, only for non-scheduling
@@ -1557,10 +1556,10 @@ module.exports = class DNSMASQ {
   }
 
   async getCurrentNameServerList() {
-    let cmd = `grep 'nameserver' ${resolvFile} | head -n 1 | cut -d ' ' -f 2`;
-    log.info("Command to get current name server: ", cmd);
-
-    let { stdout } = await execAsync(cmd);
+    // grep fails on no match or a missing file, which the pipeline it replaces turned into empty output
+    let { stdout } = await execFile("grep", ["-m", "1", "nameserver", resolvFile]).catch(() => ({ stdout: '' }));
+    // cut -d ' ' -f 2: the second field, or the whole line when it has no space
+    stdout = stdout.split('\n').map(line => line.includes(' ') ? line.split(' ')[1] : line).join('\n');
 
     if (!stdout || stdout === '') {
       return [];
@@ -1809,8 +1808,7 @@ module.exports = class DNSMASQ {
     const keys = [`ip${fam}_addresses`, `ip${fam}_masks`]
     if (intf[keys[0]])
       await Promise.all(intf[keys[0]].map(async (ip, i) => {
-        const cmd = `sudo conntrack -D -f ipv${fam} -p udp --dport 53 --src ${ip} --mask-src ${intf[keys[1]][i]}`;
-        return execAsync(cmd).catch(err => {
+        return execFile("sudo", ["conntrack", "-D", "-f", `ipv${fam}`, "-p", "udp", "--dport", "53", "--src", ip, "--mask-src", intf[keys[1]][i]]).catch(err => {
           log.debug(`Failed to remove conntrack entry for ${intf.name}`, err.message)
         })
       }))
@@ -1915,14 +1913,12 @@ module.exports = class DNSMASQ {
   }
 
   async isDNSServiceActive() {
-    let cmd = `systemctl -q is-active ${SERVICE_NAME}`;
-    const result = await execAsync(cmd).then(() => true).catch(() => false);
+    const result = await execFile("systemctl", ["-q", "is-active", SERVICE_NAME]).then(() => true).catch(() => false);
     return result;
   }
 
   async isDHCPServiceActive() {
-    let cmd = `systemctl -q is-active ${DHCP_SERVICE_NAME}`;
-    const result = await execAsync(cmd).then(() => true).catch(() => false);
+    const result = await execFile("systemctl", ["-q", "is-active", DHCP_SERVICE_NAME]).then(() => true).catch(() => false);
     return result;
   }
 
@@ -1943,8 +1939,26 @@ module.exports = class DNSMASQ {
     return crypto.createHash('md5').update(content).digest("hex");
   }
 
+  // lastHostsFileHash is kept in memory only. Seeding it once from the files on disk keeps a FireMain
+  // restart from making every unchanged reservation look new, which would rewrite the file and clean
+  // up its leases. Only FireMain writes HOSTFILE_PATH, so after that the in-memory hashes stay accurate
+  loadHostsFileHashes() {
+    if (!this.hostsFileHashesLoaded)
+      this.hostsFileHashesLoaded = (async () => {
+        const files = await fsp.readdir(HOSTFILE_PATH).catch(() => []);
+        for (const mac of files) {
+          const content = await fsp.readFile(HOSTFILE_PATH + mac, 'utf8').catch(() => null);
+          if (content !== null && !_.has(this.lastHostsFileHash, mac))
+            this.lastHostsFileHash[mac] = this.computeHash(content);
+        }
+      })();
+    return this.hostsFileHashesLoaded;
+  }
+
   async writeAllHostsFiles() {
     log.info("start to generate hosts files for dnsmasq...");
+    // the stale-file removal below must not race the startup read of the hashes either
+    await this.loadHostsFileHashes()
 
     const HostManager = require('../../net2/HostManager.js');
     const hostManager = new HostManager();
@@ -1953,23 +1967,42 @@ module.exports = class DNSMASQ {
     const hosts = (await hostManager.getHostsAsync())
       .filter(h => !sysManager.isMyMac(h.o.mac))
 
+    // a DHCP reload or restart still pending would act on a half-written set if it fired during the
+    // loop. The DHCP action after the loop covers both: it compares against what dnsmasq last loaded,
+    // and a pending restart's intent stays in restartDHCPIgnoreFileCheck and leaseCleanupPending
+    if (this.reloadDHCPTask) {
+      clearTimeout(this.reloadDHCPTask);
+      delete this.reloadDHCPTask;
+    }
+    if (this.restartDHCPTask) {
+      clearTimeout(this.restartDHCPTask);
+      delete this.restartDHCPTask;
+    }
+
     await execFile("mkdir", ["-p", HOSTFILE_PATH])
     const staleFiles = new Set(await fsp.readdir(HOSTFILE_PATH).catch(err => { log.error('Error listing', HOSTFILE_PATH, err.message); return []; }))
+    // read once for the loop, not per reservation. A cleanup in the loop only deletes lines, so this copy
+    // going stale can at most repeat a cleanup
+    const leases = _.groupBy((await this.readLeaseFileLines()).map(line => line.split(' ')), column => column[2])
 
     for (const h of hosts) try {
       staleFiles.delete(h.o.mac)
-      await this.writeHostsFile(h, true)
+      await this.writeHostsFile(h, true, leases)
     } catch(err) {
       log.error('Error write hosts file for', h.o.mac, err)
     }
 
     for (const mac of staleFiles) {
       const staleFile = pathModule.join(HOSTFILE_PATH, mac)
+      delete this.lastHostsFileHash[mac]
       await fileRemove(staleFile).catch((err) => log.error('Error removing stale hosts file', staleFile, err.message));
     }
   }
 
-  async writeHostsFile(host, force = false) {
+  // bulk: called from writeAllHostsFiles(), whose caller applies the whole set with one DHCP action,
+  // with the lease file it read once for the loop
+  async writeHostsFile(host, bulk = false, leases) {
+    await this.loadHostsFileHashes()
     const mac = host.o.mac
     const p = host.policy.ipAllocation || {}
     const monitor = !(host.policy.monitor == false) // monitor default value is true
@@ -2026,27 +2059,29 @@ module.exports = class DNSMASQ {
     }
 
     if (_.isEmpty(lines)) {
-      if (!force && !_.has(this.lastHostsFileHash, mac)) {
+      if (!_.has(this.lastHostsFileHash, mac)) {
         log.verbose("No need to update hosts file, skipped", mac);
         return
       }
-      delete this.lastHostsFileHash[mac];
-      await fileRemove(HOSTFILE_PATH + mac).catch((err) => {});
+      // the hash goes only once the file is gone, so a failed removal is tried again next time
+      await fileRemove(HOSTFILE_PATH + mac).then(() => { delete this.lastHostsFileHash[mac] }).catch((err) => {});
     } else {
       const content = lines.join('\n') + '\n'
 
       const _hostsHash = this.computeHash(content);
 
-      if (!force && this.lastHostsFileHash[mac] == _hostsHash) {
+      // an unchanged reservation keeps its file and its leases, except that writeAllHostsFiles() still
+      // frees a reserved IP that another MAC holds in the lease file
+      if (this.lastHostsFileHash[mac] == _hostsHash && !(bulk && this.leaseHeldByOtherMac(mac, reservedIPs, leases))) {
         log.verbose("No need to update hosts file, skipped", mac);
         return
       }
 
-      this.lastHostsFileHash[mac] = _hostsHash;
-
       log.debug("HostsFile:", util.inspect(lines));
 
       await fsp.writeFile(HOSTFILE_PATH + mac, content);
+      // recorded only after the write succeeds, so a failed write is tried again next time
+      this.lastHostsFileHash[mac] = _hostsHash;
     }
     // delete lesase entry in case other device occupies the IP, also deletes for itself but that's fine
     // dnsmasq seems to be able to handle IP conflict if misconfigured, so we are good here
@@ -2067,14 +2102,20 @@ module.exports = class DNSMASQ {
     if (!this.counter.writeHostsFile[mac]) this.counter.writeHostsFile[mac] = 0
     log.verbose("Hosts file has been updated:", mac, ++this.counter.writeHostsFile[mac], 'times')
 
-    // reload or not is check with config hash
-    if (platform.isFireRouterManaged())
+    if (bulk)
+      return
+
+    // a reload does not re-read the lease file, so a pending lease cleanup needs the restart
+    if (platform.isFireRouterManaged() && !this.leaseCleanupPending)
       this.scheduleReloadDHCPService()
     else
       this.scheduleRestartDHCPService()
   }
 
   async removeHostsFile(host) {
+    // like a write, a removal waits for the startup read of the hashes, which would otherwise put back
+    // the hash of a file removed while it ran
+    await this.loadHostsFileHashes()
     await fileRemove(HOSTFILE_PATH + host.o.mac);
     log.info("Hosts file has been removed:", host.o.mac)
 
@@ -2123,9 +2164,13 @@ module.exports = class DNSMASQ {
       log.error('Error writing hosts files', err)
     })
 
-    this.scheduleRestartDNSService(true);
+    // reload DNS only when its config changed, because a reload empties the DNS cache of every instance.
+    // cleanUpLeftoverConfig() deletes the config hash when FireMain starts, so the first refresh still reloads
+    this.scheduleRestartDNSService();
+    // the only DHCP action for the hosts files written above: a restart if a conf file changed or a lease
+    // cleanup is pending, otherwise a reload if only the reservations changed
     if (DHCP_SERVICE_NAME !== SERVICE_NAME)
-      this.scheduleRestartDHCPService(true);
+      this.scheduleRestartDHCPService();
   }
 
   async writeStartScript(cmd) {
@@ -2260,13 +2305,23 @@ module.exports = class DNSMASQ {
     log.info(`Command to stop ${SERVICE_NAME}: ${cmd}`);
 
     try {
-      await execAsync(cmd);
+      await execFile("sudo", ["systemctl", "stop", SERVICE_NAME]);
     } catch (err) {
       log.error(`Failed to stop ${SERVICE_NAME}`, err);
     }
   }
 
+  // a call that finds a run already pending is merged into it and returns without waiting for it
   async start(skipIptablesUpdate) {
+    if (!skipIptablesUpdate)
+      this.startNeedsIptablesUpdate = true;
+    await this.startJob.exec();
+  }
+
+  async _startJob() {
+    // read and cleared before the run, so a request that comes in during it is kept for the next one
+    const skipIptablesUpdate = !this.startNeedsIptablesUpdate;
+    this.startNeedsIptablesUpdate = false;
     await lock.acquire("LOCK_DNSMASQ_START", async () => {
       // 0. update resolv.conf
       // 1. update filter (by default only update filter once per configured interval, unless force is true)
@@ -2358,9 +2413,10 @@ module.exports = class DNSMASQ {
           log.error(`Failed to resolve ${domain} on ${intfIP}`, err.stdout, err.stderr);
           if ((err.stdout && err.stdout.includes('address in use')) 
             || (err.stderr && err.stderr.includes('address in use'))) {
-            let { stdout: netstatResult } = await execAsync(`sudo netstat -4uanp|grep ${intfIP}:${Constants.PORT_DNS_TEST_SRC}`).catch(err => {
+            let { stdout: netstatResult } = await execFile("sudo", ["netstat", "-4uanp"]).catch(err => {
               return { stdout: '' };
             });
+            netstatResult = netstatResult.split('\n').filter(line => line.includes(`${intfIP}:${Constants.PORT_DNS_TEST_SRC}`)).join('\n');
             log.error(`Address in use on ${intfIP}. Diagnostic info: netstat=${netstatResult}`);
           }
         }
@@ -2687,13 +2743,17 @@ module.exports = class DNSMASQ {
     }
   }
 
-  // ip could be a string of single IP or an array of IPs
+  // mac and ip could each be a string or an array
   // return deleted lines
   async deleteLeaseRecord(mac, ip) {
-    if (!mac && (!ip || !ip.length))
+    if ((!mac || !mac.length) && (!ip || !ip.length))
       return [];
     const leaseFile = platform.getDnsmasqLeaseFilePath();
-    const regex = `^[0-9]+ ${mac ? mac.toLowerCase() : '[0-9a-f:]{17}'} ${ip ? Array.isArray(ip) ? `(${ip.join('\|')})` : ip : ''}`
+    const macRegex = !mac || !mac.length ? '[0-9a-f:]{17}'
+      : Array.isArray(mac) ? `(${mac.map(m => m.toLowerCase()).join('|')})` : mac.toLowerCase()
+    // dots escaped and the space after the address required, so 192.0.2.1 cannot match 192.0.2.10
+    const ipRegex = !ip || !ip.length ? '' : `(${[].concat(ip).map(i => i.replace(/\./g, '\\.')).join('|')}) `
+    const regex = `^[0-9]+ ${macRegex} ${ipRegex}`
     log.debug('lease file sed regex', regex)
     return await lock.acquire(LOCK_LEASE_FILE, async () => {
       // https://unix.stackexchange.com/questions/108335/printing-and-deleting-the-first-line-of-a-file-using-sed#comment1121396_442370
@@ -2701,6 +2761,9 @@ module.exports = class DNSMASQ {
       const result = await execFile("sudo", ["sed", "-i", "-r", "-e", `/${regex}/{w /dev/stdout`, "-e", "d}", leaseFile]).catch(err => {
         log.error(`Failed to remove lease record of ${mac} from ${leaseFile}`, err.message);
       })
+      // set after the sed, so a restart that started before it cannot clear the flag. An empty result
+      // still counts: after an earlier `sed -i` dnsmasq may hold records the file no longer has
+      this.leaseCleanupPending = true
       return _.get(result, 'stdout', '').split('\n').filter(line => line.length).map(line => {
         const column = line.split(' ')
         return {
@@ -2710,6 +2773,24 @@ module.exports = class DNSMASQ {
           name: column.slice(3, -1).join(' ')
         }
       })
+    })
+  }
+
+  // whether the lease file, as columns grouped by IP, gives any of these IPs to a MAC other than this one
+  leaseHeldByOtherMac(mac, ips, leases) {
+    return ips.some(ip => (leases[ip] || []).some(column => column[1].toUpperCase() !== mac.toUpperCase()))
+  }
+
+  async readLeaseFileLines() {
+    const leaseFilePath = platform.getDnsmasqLeaseFilePath();
+
+    return lock.acquire(LOCK_LEASE_FILE, async () => {
+      return fsp.readFile(leaseFilePath, {encoding: "utf8"})
+        .then(content => content.trim().split('\n'))
+        .catch((err) => {
+          log.error(`Failed to read DHCP lease file ${leaseFilePath}`, err.message);
+          return []
+        })
     })
   }
 
@@ -2845,16 +2926,7 @@ module.exports = class DNSMASQ {
       log.error(`Failed to read DHCP hosts file ${file}`, err.message);
     }
     // then extract dynamic IPs, and put them together with reserved IPs in stats
-    const leaseFilePath = platform.getDnsmasqLeaseFilePath();
-
-    const lines = await lock.acquire(LOCK_LEASE_FILE, async () => {
-      return fsp.readFile(leaseFilePath, {encoding: "utf8"})
-        .then(content => content.trim().split('\n'))
-        .catch((err) => {
-          log.error(`Failed to read DHCP lease file ${leaseFilePath}`, err.message);
-          return []
-        })
-    })
+    const lines = await this.readLeaseFileLines();
     for (const line of lines) {
       const phrases = line.split(' ');
       if (!_.isEmpty(phrases)) {
