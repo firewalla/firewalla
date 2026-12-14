@@ -25,6 +25,8 @@ const aiRuleManager = require('./AiRuleManager.js');
 // set on an alarm once the LLM gave its verdict, so it is not asked about again when it comes back to the alarm queue
 const VERDICT_FIELD = 'p.ai.verdict';
 const REASON_FIELD = 'p.ai.reason';
+// the pattern the verdict is kept under, on alarms whose pattern cannot be worked out from the alarm itself
+const PATTERN_FIELD = 'p.ai.pattern';
 
 // the LLM gave no usable answer, so the alarm goes out as it is
 const UNANSWERED = { value: 'unanswered' };
@@ -142,3 +144,4 @@ class AiAdvisor {
 module.exports = new AiAdvisor();
 module.exports.VERDICT_FIELD = VERDICT_FIELD;
 module.exports.REASON_FIELD = REASON_FIELD;
+module.exports.PATTERN_FIELD = PATTERN_FIELD;

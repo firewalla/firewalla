@@ -30,7 +30,7 @@ const sysManager = require('../net2/SysManager.js');
 const FireRouter = require('../net2/FireRouter.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
-// written by DeviceReviewPlugin: issues raised for a device, one field per destination
+// written by DeviceReviewPlugin: what reviews called real and showed the owner for a device, one field per destination
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 // written by AcaLogPlugin: every finding of a device, newest first
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
@@ -45,7 +45,7 @@ const COMMON_PORTS = [53, 80, 123, 443, 853, 993, 5223, 5228];
 // Sums up what one device did lately for a device review: its traffic, the signals about it, and what earlier reviews did
 class DeviceReviewSummary {
 
-  // returns the summary to send, and for each signal id in it the pattern its verdict is kept under
+  // returns the summary to send, and for each signal id in it what only the box knows: { pattern, kind, dest }
   async build(host, settings) {
     const mac = host.o.mac;
     const deviceType = aiAdvisor.getDeviceType(host);
@@ -59,16 +59,18 @@ class DeviceReviewSummary {
       rows.push(this.describeGroup(group, dap));
     }
 
-    // 2. Signals: findings, alarms and what the LLM held back, each with an id
+    // 2. What was said about the device: findings, alarms and what the LLM held back
     const findingPick = await this.pickFindings(mac, since, settings);
     const alarms = await this.getRecentAlarms(mac, host.getReadableName(), settings.windowHours * 3600);
     const heldBack = await this.getHeldBackRows(mac, since);
-    const signalPatterns = this.numberSignals(findingPick.findings, alarms, heldBack, deviceType);
 
-    // 3. Destinations worth listing: tagged, busiest, and named by a signal
+    // 3. Destinations worth listing: tagged, busiest, and named by a finding or an alarm
     const namedDestinations = this.collectNamedDestinations(findingPick.findings, alarms);
     const listed = this.pickDestinations(rows, namedDestinations, settings.topCount);
     this.hideOwnRouter(listed.destinations);
+
+    // 4. Every line the LLM may give a verdict on gets an id
+    const signals = this.numberSignals(findingPick.findings, alarms, heldBack, listed.destinations, deviceType);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -101,12 +103,12 @@ class DeviceReviewSummary {
         heldBack: heldBack,
       },
       history: {
-        issues: await this.getReportedIssues(mac),
+        raised: await this.getRaisedBefore(mac),
         actions: await this.getPastActions(mac),
       },
       existingRules: await this.getExistingRules(mac, listed.destinations),
     };
-    return { summary: summary, signalPatterns: signalPatterns };
+    return { summary: summary, signals: signals };
   }
 
   // the connections the device opened since a time, grouped by destination, with their totals
@@ -234,14 +236,19 @@ class DeviceReviewSummary {
     return rows;
   }
 
-  // gives every signal an id the LLM answers by, and returns the pattern behind each id, which only the box knows
-  numberSignals(findings, alarms, heldBack, deviceType) {
-    const signalPatterns = new Map();
+  // gives every signal an id the LLM answers by, and returns what the box knows behind each id:
+  // the pattern its verdict is kept under, what kind of line it is, and the destination it is about, if any
+  numberSignals(findings, alarms, heldBack, destinations, deviceType) {
+    const signals = new Map();
     let count = 0;
     for (const finding of findings) {
       count++;
       finding.id = `s${count}`;
-      signalPatterns.set(finding.id, aiVerdictStore.patternOfFinding(finding, deviceType));
+      signals.set(finding.id, {
+        kind: 'finding',
+        pattern: aiVerdictStore.patternOfFinding(finding, deviceType),
+        dest: finding.domain || finding.dst || null,
+      });
     }
     for (const alarm of alarms) {
       // an ACA alarm is one of the findings above, which already has an id
@@ -250,14 +257,28 @@ class DeviceReviewSummary {
       }
       count++;
       alarm.id = `s${count}`;
-      signalPatterns.set(alarm.id, aiVerdictStore.patternOfAlarm(alarm, deviceType));
+      signals.set(alarm.id, {
+        kind: 'alarm',
+        pattern: aiVerdictStore.patternOfAlarm(alarm, deviceType),
+        dest: alarm['p.dest.name'] || alarm['p.dest.ip'] || null,
+      });
     }
     for (const row of heldBack) {
       count++;
       row.id = `s${count}`;
-      signalPatterns.set(row.id, row.pattern);
+      signals.set(row.id, { kind: 'heldBack', pattern: row.pattern, dest: row.pattern.split('|')[2] || null });
     }
-    return signalPatterns;
+    for (const row of destinations) {
+      // the router itself is never a problem, so the LLM gets no id to call it one by
+      if (row.dest === OWN_ROUTER) {
+        continue;
+      }
+      count++;
+      row.id = `s${count}`;
+      // what the review saw in the traffic itself, with no detector behind it
+      signals.set(row.id, { kind: 'destination', pattern: aiVerdictStore.buildPattern('REVIEW', '', row.dest, '', deviceType), dest: row.dest });
+    }
+    return signals;
   }
 
   // every destination the findings and alarms name, with its IP when one is given
@@ -399,23 +420,23 @@ class DeviceReviewSummary {
     return actions;
   }
 
-  // what earlier reviews raised for the device, given to the next review as history
-  async getReportedIssues(mac) {
-    const rawIssues = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
-    const issues = [];
-    if (!rawIssues) {
-      return issues;
+  // what earlier reviews called real and showed the owner for the device, given to the next review as history
+  async getRaisedBefore(mac) {
+    const rawRecords = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
+    const raised = [];
+    if (!rawRecords) {
+      return raised;
     }
-    for (const dest of Object.keys(rawIssues)) {
-      const record = JSON.parse(rawIssues[dest]);
-      issues.push({
+    for (const dest of Object.keys(rawRecords)) {
+      const record = JSON.parse(rawRecords[dest]);
+      raised.push({
         dest: dest,
         what: record.what,
         severity: record.severity,
         raisedAt: new Date(record.ts * 1000).toISOString(),
       });
     }
-    return issues;
+    return raised;
   }
 
   // LLM rules the box already has about this device's destinations, so they are not written again
@@ -625,4 +646,3 @@ class DeviceReviewSummary {
 }
 
 module.exports = new DeviceReviewSummary();
-module.exports.OWN_ROUTER = OWN_ROUTER;
