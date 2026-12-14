@@ -560,8 +560,8 @@ class FreeRadius {
       });
     }
     // generate new file
-    // fwrc_image_tag is a local override from ~/.fwrc, keep it out of .env
-    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret' && key !== 'fwrc_image_tag').map(([key, value]) => `${key}=${value}`);
+    // fwrc_* are local overrides from ~/.fwrc, keep them out of .env so removing them from ~/.fwrc undoes them
+    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret' && !key.startsWith('fwrc_')).map(([key, value]) => `${key}=${value}`);
     const content = lines.join("\n");
     await fs.writeFileAsync(configPath, content, 'utf8');
     return true;
@@ -610,7 +610,8 @@ class FreeRadius {
         );
         for (const line of envLines) {
           const [key, value] = line.split('=');
-          if (key && value) options[key] = value;
+          // an image_repo here is a RADIUS_REPO saved by older versions, it would never go away
+          if (key && value && key !== 'image_repo') options[key] = value;
         }
       }
 
@@ -624,7 +625,7 @@ class FreeRadius {
         const imageRepo = parseFwrc(envLines, "RADIUS_REPO");
         const imageTag = parseFwrc(envLines, "RADIUS_TAG");
         if (imageRepo) {
-          options.image_repo = imageRepo;
+          options.fwrc_image_repo = imageRepo;
         }
         if (/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(imageTag || "")) {
           options.fwrc_image_tag = imageTag;
@@ -1051,8 +1052,10 @@ class FreeRadius {
       return `public.ecr.aws/a0j1s2e9/freeradius-dev:${tag}`;
     }
 
-    if (options.image_repo) {
-      return `${options.image_repo}:${tag}`;
+    // a policy repo, even an empty one, overrides the local one, as before
+    const repo = _.has(options, "image_repo") ? options.image_repo : options.fwrc_image_repo;
+    if (repo) {
+      return `${repo}:${tag}`;
     }
     return `public.ecr.aws/a0j1s2e9/freeradius:${tag}`;
   }
