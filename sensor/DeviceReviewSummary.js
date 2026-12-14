@@ -477,6 +477,10 @@ class DeviceReviewSummary {
       if (!alarm || alarm['p.device.mac'] !== mac) {
         continue;
       }
+      // video, games and large uploads say how the device is used, not that something is wrong with it
+      if (!alarm.isSecurityAlarm()) {
+        continue;
+      }
       // what the detector said: the IDS signature, the Zeek notice or the ACA message; a field the alarm lacks drops out
       const row = {
         type: alarm.type,

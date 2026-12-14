@@ -613,6 +613,24 @@ describe('DeviceReviewSummary signals', function () {
     expect(patterns.size).to.equal(4);
   });
 
+  it('lists only the security alarms of the device', async () => {
+    const am2 = new AM2();
+    const loadRecentAlarmsAsync = am2.loadRecentAlarmsAsync;
+    const now = Date.now() / 1000;
+    am2.loadRecentAlarmsAsync = async () => [
+      { type: 'ALARM_VIDEO', 'p.device.mac': MAC, 'p.dest.name': 'youtube.com', timestamp: now, isSecurityAlarm: () => false },
+      { type: 'ALARM_INTEL', 'p.device.mac': MAC, 'p.dest.name': 'evil.example.com', timestamp: now, isSecurityAlarm: () => true },
+      { type: 'ALARM_LARGE_UPLOAD_2', 'p.device.mac': MAC, 'p.dest.name': 'api.example.com', timestamp: now, isSecurityAlarm: () => false },
+      { type: 'ALARM_INTEL', 'p.device.mac': 'AA:BB:CC:00:00:09', 'p.dest.name': 'other.example.com', timestamp: now, isSecurityAlarm: () => true },
+    ];
+    try {
+      const alarms = await deviceReviewSummary.getRecentAlarms(MAC, 'test device', 3600);
+      expect(alarms.map((alarm) => alarm['p.dest.name'])).to.eql(['evil.example.com']);
+    } finally {
+      am2.loadRecentAlarmsAsync = loadRecentAlarmsAsync;
+    }
+  });
+
   it('lists what was held back once per pattern, newest first', async () => {
     const now = Date.now() / 1000;
     aiVerdictStore.getHeldBack = async () => [
