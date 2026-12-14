@@ -16,6 +16,7 @@
 
 const expect = require('chai').expect;
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const stream = require('stream');
 const { promisify } = require('util');
@@ -57,10 +58,14 @@ function rangesOf(table, family) {
 async function convert(table, family, chunkSize = 1000) {
   const pieces = [];
   for (let p = 0; p < table.length; p += chunkSize) pieces.push(table.subarray(p, p + chunkSize));
-  const out = [];
-  await promisify(stream.pipeline)(stream.Readable.from(pieces), compact.createConverter(family),
-    new stream.Writable({ write(chunk, encoding, callback) { out.push(chunk); callback(); } }));
-  return Buffer.concat(out);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-'));
+  const target = path.join(dir, 'table.dat');
+  try {
+    await promisify(stream.pipeline)(stream.Readable.from(pieces), compact.createConverter(family, target));
+    return fs.readFileSync(target);
+  } finally {
+    fs.rmdirSync(dir, { recursive: true });
+  }
 }
 
 // the table answers as the ranges do: at the start, middle and end of each, and on both sides of every gap
@@ -173,6 +178,44 @@ describe('compact country table', () => {
         expect(error).to.be.an('error');
       });
     }
+
+    it('should close the file only once the write in flight ends when an earlier stage fails', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-'));
+      const { write, close } = fs;
+      let pending = 0;
+      const closes = [];
+      // one byte per call and a late answer, so the source fails while a partial write is in flight
+      fs.write = (fd, buffer, offset, length, position, callback) => {
+        pending++;
+        write(fd, buffer, offset, 1, position, (err, written) => setTimeout(() => {
+          pending--;
+          callback(err, written);
+        }, 20));
+      };
+      fs.close = (fd, callback) => {
+        closes.push(pending);
+        return close(fd, callback);
+      };
+      try {
+        const source = new stream.Readable({ read() {} });
+        source.push(build([{ start: 10n, end: 20n, code: 'US' }], 4));
+        setTimeout(() => source.destroy(new Error('bad source')), 5);
+        const converter = compact.createConverter(4, path.join(dir, 'table.dat'));
+        const closed = new Promise(resolve => converter.on('close', resolve));
+        let error = null;
+        await promisify(stream.pipeline)(source, converter).catch(err => { error = err; });
+        await closed;
+        // a retry of the partial write after the close would throw outside the pipeline, in the fs callback
+        await new Promise(resolve => setTimeout(resolve, 100));
+
+        expect(error && error.message).to.equal('bad source');
+        expect(closes).to.deep.equal([0]);
+      } finally {
+        fs.write = write;
+        fs.close = close;
+        fs.rmdirSync(dir, { recursive: true });
+      }
+    });
   });
 
   describe('.parse', () => {

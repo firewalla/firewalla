@@ -39,10 +39,11 @@ const table = fs.readFileSync(path.join(__dirname, '../extension/country/data/ge
 // another valid table: the first half of the ranges
 const otherTable = table.subarray(0, Math.floor(table.length / 20) * 10);
 const converted = source => {
-  const out = [];
-  return require('util').promisify(stream.pipeline)(stream.Readable.from([source]), compact.createConverter(4),
-    new stream.Writable({ write(chunk, encoding, callback) { out.push(chunk); callback(); } }))
-    .then(() => Buffer.concat(out));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-'));
+  const target = path.join(dir, 'table.dat');
+  return require('util').promisify(stream.pipeline)(stream.Readable.from([source]), compact.createConverter(4, target))
+    .then(() => fs.readFileSync(target))
+    .finally(() => fs.rmdirSync(dir, { recursive: true }));
 };
 
 describe('CountryIntelPlugin', () => {

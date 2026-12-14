@@ -14,6 +14,7 @@
 //
 // A lookup returns the same country and range as one on the downloaded table.
 
+const fs = require('fs');
 const stream = require('stream');
 
 const MAGIC = Buffer.from('FWGC');
@@ -23,10 +24,35 @@ const SOURCE_RECORD = { 4: 10, 6: 34 };
 const MAIN_RECORD = { 4: 5, 6: 9 };
 const SUB_RECORD = 17;
 
-// Transform stream from the downloaded layout to the compact one. It fails on input that is not sorted, has
-// overlapping ranges or more than 255 country codes, as the compact layout cannot express it.
+// Writable stream that takes the downloaded layout and writes the compact one to path. It fails on input that is
+// not sorted, has overlapping ranges or more than 255 country codes, as the compact layout cannot express it.
 // Addresses are handled as 32-bit words: on Node 12 that is several times faster than BigInt or Buffer.compare.
-function createConverter(family) {
+// It writes the file itself so that one output buffer serves every chunk: the next chunk is taken only once the
+// previous one is written. Buffers made per chunk wait for a garbage collection, and pile up to tens of MB.
+function createConverter(family, path) {
+  let fd = fs.openSync(path, 'w');
+  const close = callback => {
+    if (fd === null) return callback();
+    const closing = fd;
+    fd = null;
+    fs.close(closing, callback);
+  };
+  // destroy waits for the write in flight and closes the file after it: closed under the write, the file
+  // number can go to another file first, and a retry of a partial write would run on no file at all
+  let writing = false, afterWrite = null;
+  const writeOut = (buffer, length, callback) => {
+    writing = true;
+    fs.write(fd, buffer, 0, length, null, (err, written) => {
+      writing = false;
+      if (afterWrite) return close(afterWrite);
+      if (err) callback(err);
+      else if (written < length) writeOut(buffer.subarray(written), length - written, callback);
+      else callback();
+    });
+  };
+  let outScratch = Buffer.alloc(0);
+  // sub records are rare, so this one is reused as well
+  let subScratch = Buffer.alloc(0);
   const size = SOURCE_RECORD[family];
   const width = family === 4 ? 1 : 4;              // words of an address
   const mainWidth = family === 4 ? 1 : 2;          // words of a main start
@@ -58,17 +84,30 @@ function createConverter(family) {
     else mainCount++;
   };
 
-  return new stream.Transform({
-    transform(chunk, encoding, callback) {
+  return new stream.Writable({
+    write(chunk, encoding, callback) {
       try {
-        const data = rest ? Buffer.concat([rest, chunk]) : chunk;
-        const count = Math.floor(data.length / size);
-        rest = data.length > count * size ? Buffer.from(data.subarray(count * size)) : null;
+        // a record split between two chunks is joined on its own, so the chunk itself is never copied
+        let head = null, skip = 0;
+        if (rest) {
+          skip = size - rest.length;
+          if (chunk.length < skip) {
+            rest = Buffer.concat([rest, chunk]);
+            return callback();
+          }
+          head = Buffer.concat([rest, chunk.subarray(0, skip)]);
+        }
+        const count = Math.floor((chunk.length - skip) / size);
+        rest = chunk.length > skip + count * size ? Buffer.from(chunk.subarray(skip + count * size)) : null;
+        const total = count + (head ? 1 : 0);
         // each range adds one record, or two after a gap
-        const out = { buffer: Buffer.allocUnsafe(count * 2 * MAIN_RECORD[family]), offset: 0 };
-        const subOut = { buffer: family === 6 ? Buffer.allocUnsafe(count * 2 * SUB_RECORD) : null, offset: 0 };
-        for (let r = 0; r < count; r++) {
-          const p = r * size;
+        if (outScratch.length < total * 2 * MAIN_RECORD[family]) outScratch = Buffer.alloc(total * 2 * MAIN_RECORD[family]);
+        if (family === 6 && subScratch.length < total * 2 * SUB_RECORD) subScratch = Buffer.alloc(total * 2 * SUB_RECORD);
+        const out = { buffer: outScratch, offset: 0 };
+        const subOut = { buffer: subScratch, offset: 0 };
+        for (let r = head ? -1 : 0; r < count; r++) {
+          const data = r < 0 ? head : chunk;
+          const p = r < 0 ? 0 : skip + r * size;
           // start against next, and end against start: below 0, 0 or above 0
           let startToNext = 0, endToStart = 0;
           for (let k = 0; k < width; k++) {
@@ -92,13 +131,20 @@ function createConverter(family) {
           else next[k]++;
           records++;
         }
-        if (subOut.offset) sub.push(Buffer.from(subOut.buffer.subarray(0, subOut.offset)));
-        callback(null, out.buffer.subarray(0, out.offset));
+        if (subOut.offset) {
+          // kept until the end, so made by Buffer.alloc, which never takes a slice of Buffer's shared pool as
+          // Buffer.from does: a slice keeps its whole pool, 64 KB on Node 24, alive
+          const kept = Buffer.alloc(subOut.offset);
+          subOut.buffer.copy(kept, 0, 0, subOut.offset);
+          sub.push(kept);
+        }
+        if (out.offset) writeOut(out.buffer, out.offset, callback);
+        else callback();
       } catch (err) {
         callback(err);
       }
     },
-    flush(callback) {
+    final(callback) {
       try {
         if (rest) throw new Error('country table ends inside a record');
         if (!records) throw new Error('country table is empty');
@@ -118,10 +164,15 @@ function createConverter(family) {
         trailer[9] = family;
         trailer[10] = VERSION;
         MAGIC.copy(trailer, 11);
-        callback(null, Buffer.concat([tail.buffer.subarray(0, tail.offset)].concat(sub, [codeBuffer, trailer])));
+        const end = Buffer.concat([tail.buffer.subarray(0, tail.offset)].concat(sub, [codeBuffer, trailer]));
+        writeOut(end, end.length, err => err ? callback(err) : close(callback));
       } catch (err) {
         callback(err);
       }
+    },
+    destroy(err, callback) {
+      if (writing) afterWrite = () => callback(err);
+      else close(() => callback(err));
     }
   });
 }

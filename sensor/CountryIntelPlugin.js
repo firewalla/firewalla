@@ -19,7 +19,6 @@ const Sensor = require('./Sensor.js').Sensor;
 const cc = require('../extension/cloudcache/cloudcache.js');
 const sem = require('./SensorEventManager.js').getInstance();
 const zlib = require('zlib');
-const fs = require('fs');
 const fsp = require('fs').promises
 const stream = require('stream');
 const countryDataFolder = require('../extension/country/country.js').countryDataFolder
@@ -108,8 +107,7 @@ class CountryIntelPlugin extends Sensor {
                         callback(null, chunk);
                     }
                 }),
-                compact.createConverter(item.type === 'ipv6' ? 6 : 4),
-                fs.createWriteStream(tmpPath)
+                compact.createConverter(item.type === 'ipv6' ? 6 : 4, tmpPath)
             );
             const sha256 = hash.digest('hex');
             if (meta.sha256sumOrigin) {

@@ -110,7 +110,7 @@ describe('Country', () => {
     let dir;
 
     const convert = (source, target, family) => promisify(stream.pipeline)(
-      stream.Readable.from([source]), compact.createConverter(family), fs.createWriteStream(target));
+      stream.Readable.from([source]), compact.createConverter(family, target));
 
     before(() => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-'));
