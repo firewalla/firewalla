@@ -100,6 +100,18 @@ class IPv6DiscoverySensor extends Sensor {
     return isNew && entry.updated <= maxAge;
   }
 
+  // seconds since the entry was last confirmed, which only an exchange with the device on this interface
+  // does; `updated` of an existing entry is no sign of the device, the kernel's own timer resets it when
+  // the entry ages to STALE. The kernel creates an entry with `confirmed` 1200 s in the past until its
+  // first confirmation, so for an entry new since the previous scan `updated` counts, as in isRecent()
+  static seenAge(entry, previousKeys) {
+    if (entry.state === 'PERMANENT')
+      return 0;
+    const confirmed = entry.confirmed === undefined ? Infinity : entry.confirmed;
+    const isNew = previousKeys && !previousKeys.has(IPv6DiscoverySensor.neighborKey(entry));
+    return isNew && entry.updated !== undefined ? Math.min(confirmed, entry.updated) : confirmed;
+  }
+
   // monotonic, in ms
   now() {
     const [s, ns] = process.hrtime();
@@ -148,11 +160,28 @@ class IPv6DiscoverySensor extends Sensor {
     // back to the previous successful read, one interval for the first
     const maxAge = this.previousScan ? Math.ceil((readAt - this.previousScan.at) / 1000) : SCAN_INTERVAL / 1000;
     const previousKeys = this.previousScan && this.previousScan.keys;
+    // the kernel keeps a device's link-local entry on every network it has been on, so after a move the
+    // MAC is recent on two interfaces for up to a scan interval; report it only where it was seen last
+    const names = new Set(interfaces.map(intf => intf.name));
+    const lastSeen = {};
+    for (const entry of entries) {
+      if (!names.has(entry.intf) || !IPv6DiscoverySensor.isRecent(entry, previousKeys, maxAge))
+        continue;
+      const age = IPv6DiscoverySensor.seenAge(entry, previousKeys);
+      if (!lastSeen[entry.mac] || age < lastSeen[entry.mac].age)
+        lastSeen[entry.mac] = { intf: entry.intf, age };
+      else if (age === lastSeen[entry.mac].age && entry.intf !== lastSeen[entry.mac].intf)
+        lastSeen[entry.mac].intf = null; // confirmed on two interfaces in the same second: report on neither
+    }
     for (const intf of interfaces) {
       let macHostMap = {};
       for (const entry of entries) {
         if (entry.intf !== intf.name || !IPv6DiscoverySensor.isRecent(entry, previousKeys, maxAge))
           continue;
+        if (lastSeen[entry.mac].intf !== intf.name) {
+          log.debug("Discover:v6Neighbor:Scan:Skip", entry.ip6, entry.mac, "of interface", intf.name, "seen last on", lastSeen[entry.mac].intf);
+          continue;
+        }
         log.debug("Discover:v6Neighbor:Scan:Entry", entry.ip6, entry.mac, "of interface", intf.name);
         let _host = macHostMap[entry.mac];
         if (_host) {
