@@ -19,11 +19,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
+const stream = require('stream');
 const crypto = require('crypto');
 
 const cc = require('../extension/cloudcache/cloudcache.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const CountryIntelPlugin = require('../sensor/CountryIntelPlugin.js');
+const compact = require('../vendor_lib/geoip-lite/compact.js');
 
 const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
 // a table as cloudcache hands it over: deflated and base64 encoded, with the hash of the inflated table
@@ -31,6 +33,17 @@ const download = table => ({
   content: zlib.deflateSync(table).toString('base64'),
   meta: { sha256sumOrigin: sha256(table) },
 });
+
+// the bundled IPv4 table is in the downloaded layout; what the converter makes of it is tested in test/compact.js
+const table = fs.readFileSync(path.join(__dirname, '../extension/country/data/geoip-country.dat'));
+// another valid table: the first half of the ranges
+const otherTable = table.subarray(0, Math.floor(table.length / 20) * 10);
+const converted = source => {
+  const out = [];
+  return require('util').promisify(stream.pipeline)(stream.Readable.from([source]), compact.createConverter(4),
+    new stream.Writable({ write(chunk, encoding, callback) { out.push(chunk); callback(); } }))
+    .then(() => Buffer.concat(out));
+};
 
 describe('CountryIntelPlugin', () => {
   const plugin = new CountryIntelPlugin({});
@@ -50,7 +63,12 @@ describe('CountryIntelPlugin', () => {
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-'));
-    item = { hashKey: 'mmdb:ipv6', dataPath: `${dir}/geoip-country6.dat`, type: 'ipv6' };
+    item = {
+      hashKey: 'mmdb:ipv4',
+      dataPath: `${dir}/geoip-country.compact.dat`,
+      legacyPath: `${dir}/geoip-country.dat`,
+      type: 'ipv4'
+    };
     refreshes = 0;
   });
 
@@ -59,13 +77,17 @@ describe('CountryIntelPlugin', () => {
   });
 
   describe('.updateCountryData', () => {
-    const table = crypto.randomBytes(300000);
     const { content, meta } = download(table);
+    let expected;
 
-    it('should write the inflated table, record its hash, size and mtime, and send one GEO_REFRESH', async () => {
+    before(async () => {
+      expected = await converted(table);
+    });
+
+    it('should write the table in the compact layout, record its hash, size and mtime, and send one GEO_REFRESH', async () => {
       await plugin.updateCountryData(item, content, meta);
 
-      expect(fs.readFileSync(item.dataPath).equals(table)).to.be.true;
+      expect(fs.readFileSync(item.dataPath).equals(expected)).to.be.true;
       const stat = fs.statSync(item.dataPath, { bigint: true });
       expect(fs.readFileSync(`${item.dataPath}.sha256`, 'utf8')).to.equal(`${meta.sha256sumOrigin} ${stat.size} ${stat.mtimeNs}`);
       expect(fs.existsSync(`${item.dataPath}.tmp`)).to.be.false;
@@ -93,19 +115,48 @@ describe('CountryIntelPlugin', () => {
 
         await plugin.updateCountryData(item, content, meta);
 
-        expect(fs.readFileSync(item.dataPath).equals(table)).to.be.true;
+        expect(fs.readFileSync(item.dataPath).equals(expected)).to.be.true;
         expect(refreshes).to.equal(2);
       });
     }
 
     it('should keep the previous table and leave no tmp file when the download does not match its hash', async () => {
       await plugin.updateCountryData(item, content, meta);
-      const other = download(crypto.randomBytes(300000));
 
-      await plugin.updateCountryData(item, other.content, meta);
+      await plugin.updateCountryData(item, download(otherTable).content, meta);
 
-      expect(fs.readFileSync(item.dataPath).equals(table)).to.be.true;
+      expect(fs.readFileSync(item.dataPath).equals(expected)).to.be.true;
       expect(fs.existsSync(`${item.dataPath}.tmp`)).to.be.false;
+      expect(refreshes).to.equal(1);
+    });
+
+    it('should keep the previous table and leave no tmp file when the download cannot be converted', async () => {
+      await plugin.updateCountryData(item, content, meta);
+      // a range that ends before it starts
+      const bad = Buffer.from(otherTable);
+      bad.fill(0, 10 * 100 + 4, 10 * 100 + 8);
+
+      await plugin.updateCountryData(item, download(bad).content, download(bad).meta);
+
+      expect(fs.readFileSync(item.dataPath).equals(expected)).to.be.true;
+      expect(fs.existsSync(`${item.dataPath}.tmp`)).to.be.false;
+      expect(refreshes).to.equal(1);
+    });
+
+    it('should remove the table an older version wrote in the downloaded layout, also when its own is unchanged', async () => {
+      const writeLegacy = () => {
+        fs.writeFileSync(item.legacyPath, table);
+        fs.writeFileSync(`${item.legacyPath}.sha256`, 'hash');
+      };
+      writeLegacy();
+      await plugin.updateCountryData(item, content, meta);
+      expect(fs.existsSync(item.legacyPath)).to.be.false;
+      expect(fs.existsSync(`${item.legacyPath}.sha256`)).to.be.false;
+
+      writeLegacy();
+      await plugin.updateCountryData(item, content, meta);
+      expect(fs.existsSync(item.legacyPath)).to.be.false;
+      expect(fs.existsSync(`${item.legacyPath}.sha256`)).to.be.false;
       expect(refreshes).to.equal(1);
     });
   });

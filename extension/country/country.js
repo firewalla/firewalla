@@ -57,8 +57,11 @@ class Country {
       // switched before the checks below yield: a GEO_REFRESH arriving meanwhile reads this folder too
       this.updateGeodatadir(this.countryDataFolder)
       const types = []
-      if (await fileExist(`${this.countryDataFolder}/geoip-country.dat`)) types.push('ipv4')
-      if (await fileExist(`${this.countryDataFolder}/geoip-country6.dat`)) types.push('ipv6')
+      // CountryIntelPlugin writes the compact layout; older versions leave the downloaded one
+      if (await fileExist(`${this.countryDataFolder}/geoip-country.compact.dat`)
+        || await fileExist(`${this.countryDataFolder}/geoip-country.dat`)) types.push('ipv4')
+      if (await fileExist(`${this.countryDataFolder}/geoip-country6.compact.dat`)
+        || await fileExist(`${this.countryDataFolder}/geoip-country6.dat`)) types.push('ipv6')
       for (const type of types) this.reloadDataSync(type)
     }
 

@@ -26,14 +26,19 @@ const countryDataFolder = require('../extension/country/country.js').countryData
 const pipelineAsync = require('util').promisify(stream.pipeline);
 const Buffer = require('buffer').Buffer;
 const crypto = require('crypto');
+const compact = require('../vendor_lib/geoip-lite/compact.js');
 
+// dataPath holds the table in the layout of compact.js, which geoip.js prefers. legacyPath is where older versions
+// write the downloaded layout: they read only that file, so the compact one never misleads them
 const hashData = [{
     hashKey: "mmdb:ipv4",
-    dataPath: `${countryDataFolder}/geoip-country.dat`,
+    dataPath: `${countryDataFolder}/geoip-country.compact.dat`,
+    legacyPath: `${countryDataFolder}/geoip-country.dat`,
     type: "ipv4"
 }, {
     hashKey: "mmdb:ipv6",
-    dataPath: `${countryDataFolder}/geoip-country6.dat`,
+    dataPath: `${countryDataFolder}/geoip-country6.compact.dat`,
+    legacyPath: `${countryDataFolder}/geoip-country6.dat`,
     type: "ipv6"
 }]
 const featureName = "country";
@@ -70,6 +75,10 @@ class CountryIntelPlugin extends Sensor {
         const tmpPath = `${item.dataPath}.tmp`;
         // "<sha256> <size> <mtimeNs>" of the table in dataPath, recorded once it is in place
         const shaPath = `${item.dataPath}.sha256`;
+        // nothing reads the downloaded layout once the compact table is in place; an older version run in between
+        // writes it again
+        const removeLegacy = () => Promise.all([item.legacyPath, `${item.legacyPath}.sha256`]
+            .map(p => fsp.unlink(p).catch(() => {})));
         try {
             if (!content || content.length < 10) {
                 // likely invalid, return null for protection
@@ -83,10 +92,12 @@ class CountryIntelPlugin extends Sensor {
             if (meta.sha256sumOrigin && stat && await fsp.readFile(shaPath, 'utf8').catch(() => null)
                 == `${meta.sha256sumOrigin} ${stat.size} ${stat.mtimeNs}`) {
                 log.info(`Country Data ${item.hashKey} unchanged`);
+                await removeLegacy();
                 return;
             }
             const buf = Buffer.from(content, 'base64');
-            // inflated in pieces straight to the file: the IPv6 data is over 40 MB, and is never held whole
+            // inflated and converted in pieces straight to the file: the IPv6 data is over 40 MB, and is never
+            // held whole; the hash is of the downloaded layout, as sha256sumOrigin is
             const hash = crypto.createHash('sha256');
             await pipelineAsync(
                 stream.Readable.from([buf]),
@@ -97,6 +108,7 @@ class CountryIntelPlugin extends Sensor {
                         callback(null, chunk);
                     }
                 }),
+                compact.createConverter(item.type === 'ipv6' ? 6 : 4),
                 fs.createWriteStream(tmpPath)
             );
             const sha256 = hash.digest('hex');
@@ -110,6 +122,7 @@ class CountryIntelPlugin extends Sensor {
             await fsp.stat(item.dataPath, { bigint: true })
                 .then(written => fsp.writeFile(shaPath, `${sha256} ${written.size} ${written.mtimeNs}`))
                 .catch(err => log.warn('Failed to record country data hash', err.message));
+            await removeLegacy();
             log.info(`Loaded Country Data ${item.hashKey} successfully.`);
             const geoRefreshEvent = {
                 type: 'GEO_REFRESH',
