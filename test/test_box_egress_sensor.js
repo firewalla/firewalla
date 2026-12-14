@@ -41,6 +41,8 @@ const LINES = {
   dhcp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.203.1 sport=68 dport=67 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=67 dport=68`,
   whois: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.0.47.59 sport=50000 dport=43 [UNREPLIED] src=192.0.47.59 dst=${WAN} sport=43 dport=50000`,
   cloud: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=35.81.240.158 sport=50001 dport=443 [UNREPLIED] src=35.81.240.158 dst=${WAN} sport=443 dport=50001`,
+  speedtest: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=222.68.195.1 sport=40800 dport=8080 [UNREPLIED] src=222.68.195.1 dst=${WAN} sport=8080 dport=40800`,
+  wanCheck: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=104.16.132.229 sport=40900 dport=80 [UNREPLIED] src=104.16.132.229 dst=${WAN} sport=80 dport=40900`,
   // not the internet: a scan of one of the box's own LANs, a LAN with public addresses, the network the WAN sits in, multicast
   ownLan: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.168.135.48 sport=40400 dport=80 [UNREPLIED] src=192.168.135.48 dst=${WAN} sport=80 dport=40400`,
   ownLan6: `    [NEW] ipv6     10 tcp      6 120 SYN_SENT src=2409:871e:d00:40::1 dst=2409:871E:d00:41::20 sport=50010 dport=443 [UNREPLIED] src=2409:871e:d00:41::20 dst=2409:871e:d00:40::1 sport=443 dport=50010`,
@@ -58,6 +60,8 @@ describe('BoxEgressSensor', function () {
   let sensor, domainsByIp, published, seen;
   // the whois servers util/Whois.js recorded lately
   let whoisServers;
+  // the speed tests InternetSpeedtestPlugin recorded lately, as it stores them
+  let speedtestResults;
 
   before(() => {
     originals.getAllDns = DNSTool.prototype.getAllDns;
@@ -67,7 +71,12 @@ describe('BoxEgressSensor', function () {
     originals.hsetAsync = rclient.hsetAsync;
     originals.expireAsync = rclient.expireAsync;
     originals.zrangebyscoreAsync = rclient.zrangebyscoreAsync;
-    rclient.zrangebyscoreAsync = async () => whoisServers;
+    rclient.zrangebyscoreAsync = async (key) => {
+      if (key === 'internet_speedtest_results') {
+        return speedtestResults;
+      }
+      return whoisServers;
+    };
     rclient.hgetAsync = async (key, field) => seen.has(field) ? seen.get(field) : null;
     rclient.hsetAsync = async (key, field, value) => {
       seen.set(field, value);
@@ -111,6 +120,7 @@ describe('BoxEgressSensor', function () {
     published = [];
     seen = new Map();
     whoisServers = [];
+    speedtestResults = [];
   });
 
   it('reads the original direction of a new connection', () => {
@@ -233,5 +243,28 @@ describe('BoxEgressSensor', function () {
     expect(seen.size).to.equal(0);
     expect(sensor.isOnInternet('120.48.56.97')).to.be.true;
     expect(sensor.isOnInternet('2620:2d:4000:1::1123')).to.be.true;
+  });
+
+  it('knows a speed test server only when a speed test of the box used it, on the port it used', async () => {
+    domainsByIp['222.68.195.1'] = ['speedtest1.online.sh.cn'];
+    await sensor.processLine(LINES.speedtest);
+    expect(published).to.have.lengthOf(1);
+
+    published = [];
+    speedtestResults = [
+      JSON.stringify({ success: false }),
+      JSON.stringify({ server: { host: 'speedtest1.online.sh.cn:5060' }, success: true }),
+      JSON.stringify({ server: { host: 'speedtest1.online.sh.cn:8080' }, success: true }),
+    ];
+    await sensor.processLine(LINES.speedtest);
+    expect(published).to.have.lengthOf(0);
+  });
+
+  it('knows the speed test services and the http checks of a WAN by their names', async () => {
+    domainsByIp['104.16.132.229'] = ['cp.cloudflare.com'];
+    domainsByIp['35.81.240.158'] = ['www.speedtest.net.cdn.cloudflare.net', 'www.speedtest.net'];
+    await sensor.processLine(LINES.wanCheck);
+    await sensor.processLine(LINES.cloud);
+    expect(published).to.have.lengthOf(0);
   });
 });

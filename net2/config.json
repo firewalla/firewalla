@@ -964,6 +964,8 @@
         { "name": "public ip lookup", "domains": ["ipinfo.io", "ipify.org"], "protocols": ["tcp"], "ports": [443] },
         { "name": "public ip lookup over dns", "domains": ["opendns.com"], "protocols": ["udp"], "ports": [53] },
         { "name": "wan check and dns over https", "domains": ["dns.google", "one.one.one.one", "cloudflare-dns.com"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "wan check over http", "domains": ["captive.apple.com", "cp.cloudflare.com", "clients3.google.com"], "protocols": ["tcp"], "ports": [80] },
+        { "name": "speed test", "domains": ["speedtest.net", "ooklaserver.net", "measurementlab.net", "measurement-lab.org"], "protocols": ["tcp", "udp"], "ports": [80, 443, 5060, 8080] },
         { "name": "public resolvers, reached by address", "ips": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "208.67.222.222", "208.67.220.220", "223.5.5.5", "223.6.6.6", "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"], "ports": [53, 443, 853] }
       ]
     },

@@ -46,6 +46,10 @@ const FINDING_TYPE = 'box_new_egress';
 const SEEN_KEY = 'box_egress:seen';
 const SEEN_TTL = 30 * 86400;
 
+// written by InternetSpeedtestPlugin: each speed test the box ran, with the server it used
+const SPEEDTEST_RESULT_KEY = 'internet_speedtest_results';
+const SPEEDTEST_MEMORY = 30 * 86400;
+
 const DEFAULTS = {
   // seconds between checks of the WAN addresses, the VPN ports and the upstream DNS
   refreshInterval: 300,
@@ -332,6 +336,29 @@ class BoxEgressSensor extends Sensor {
     return false;
   }
 
+  // the server of a speed test the box ran lately, by the host the test recorded, e.g. "speedtest1.online.sh.cn:8080";
+  // an Ookla server carries its operator's own name, which no list of domains covers
+  async isOwnSpeedtestServer(conn, domains) {
+    const since = Date.now() / 1000 - SPEEDTEST_MEMORY;
+    const results = await rclient.zrangebyscoreAsync(SPEEDTEST_RESULT_KEY, since, '+inf');
+    for (const raw of results) {
+      const host = _.get(JSON.parse(raw), ['server', 'host']);
+      if (!host) {
+        continue;
+      }
+      const portStart = host.lastIndexOf(':');
+      const name = host.slice(0, portStart).toLowerCase();
+      const port = Number(host.slice(portStart + 1));
+      if (port !== conn.dport) {
+        continue;
+      }
+      if (name === conn.dst || domains.includes(name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async getNames(ip) {
     const names = await dnsTool.getAllDns(ip);
     return names.map((name) => String(name).toLowerCase());
@@ -362,6 +389,9 @@ class BoxEgressSensor extends Sensor {
       return;
     }
     if (await this.isOwnWhoisLookup(conn, domains)) {
+      return;
+    }
+    if (await this.isOwnSpeedtestServer(conn, domains)) {
       return;
     }
 
