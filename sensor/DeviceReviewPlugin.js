@@ -253,11 +253,11 @@ class DeviceReviewPlugin extends Sensor {
     const origin = { source: 'device_review', device: mac };
     const ruleRecords = await aiRuleManager.applyRules(answer.rules, origin);
     const actionRecords = await aiActionManager.applyActions(answer.actions, origin);
-    log.info(`LLM review of ${mac}: ${answer.verdict}, applied ${ruleRecords.length} of ${(answer.rules || []).length} rules, took ${actionRecords.length} of ${(answer.actions || []).length} actions`);
+    log.info(`LLM review of ${mac}: applied ${ruleRecords.length} of ${(answer.rules || []).length} rules, took ${actionRecords.length} of ${(answer.actions || []).length} actions`);
 
     // 4. Verdicts on signals: kept so the judges of single alarms and findings reuse them, and a real one is shown to the owner
-    const counts = await this.applySignalVerdicts(host, answer.signals, built.signals, settings);
-    log.info(`LLM review of ${mac}: kept ${counts.kept} of ${(answer.signals || []).length} verdicts on signals, showed the owner ${counts.shown}`);
+    const counts = await this.applySignalVerdicts(host, answer.verdicts, built.signals, settings);
+    log.info(`LLM review of ${mac}: kept ${counts.kept} of ${(answer.verdicts || []).length} verdicts on signals, showed the owner ${counts.shown}`);
 
     // 5. Tell the owner what Firewalla did
     await this.announceActions(host, actionRecords);
