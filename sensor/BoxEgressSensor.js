@@ -34,6 +34,7 @@ const hostTool = new HostTool();
 const DNSTool = require('../net2/DNSTool.js');
 const dnsTool = new DNSTool();
 const delay = require('../util/util.js').delay;
+const ipUtil = require('../util/IPUtil.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
 // both have to be on: aca turns findings into alarms, aca_box_egress turns this sensor on
@@ -280,6 +281,15 @@ class BoxEgressSensor extends Sensor {
     return null;
   }
 
+  // false for the box's own networks, whatever their addresses, for multicast, and for any other address that is not public,
+  // like the private network a WAN sits in behind another router: none of them is the internet this sensor watches
+  isOnInternet(ip) {
+    if (sysManager.isLocalIP(ip)) {
+      return false;
+    }
+    return ipUtil.isPublic(ip);
+  }
+
   // the known service the destination belongs to, by its names in the box's DNS cache or its address, or null
   findKnownService(conn, domains) {
     for (const service of this.getSettings().knownServices) {
@@ -333,6 +343,9 @@ class BoxEgressSensor extends Sensor {
       return;
     }
     if (this.getKnownKind(conn)) {
+      return;
+    }
+    if (!this.isOnInternet(conn.dst)) {
       return;
     }
 

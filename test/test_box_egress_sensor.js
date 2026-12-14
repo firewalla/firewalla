@@ -41,6 +41,12 @@ const LINES = {
   dhcp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.203.1 sport=68 dport=67 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=67 dport=68`,
   whois: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.0.47.59 sport=50000 dport=43 [UNREPLIED] src=192.0.47.59 dst=${WAN} sport=43 dport=50000`,
   cloud: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=35.81.240.158 sport=50001 dport=443 [UNREPLIED] src=35.81.240.158 dst=${WAN} sport=443 dport=50001`,
+  // not the internet: a scan of one of the box's own LANs, a LAN with public addresses, the network the WAN sits in, multicast
+  ownLan: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=192.168.135.48 sport=40400 dport=80 [UNREPLIED] src=192.168.135.48 dst=${WAN} sport=80 dport=40400`,
+  ownLan6: `    [NEW] ipv6     10 tcp      6 120 SYN_SENT src=2409:871e:d00:40::1 dst=2409:871E:d00:41::20 sport=50010 dport=443 [UNREPLIED] src=2409:871e:d00:41::20 dst=2409:871e:d00:40::1 sport=443 dport=50010`,
+  wanSide: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.201.1 sport=40500 dport=1900 [UNREPLIED] src=192.168.201.1 dst=${WAN} sport=1900 dport=40500`,
+  otherPrivate: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=10.217.240.48 sport=40600 dport=80 [UNREPLIED] src=10.217.240.48 dst=${WAN} sport=80 dport=40600`,
+  multicast: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=224.0.0.2 sport=40700 dport=1985 [UNREPLIED] src=224.0.0.2 dst=${WAN} sport=1985 dport=40700`,
   ipv6: `    [NEW] ipv6     10 tcp      6 120 SYN_SENT src=2409:871e:d00:40::1 dst=2620:2D:4000:1::1123 sport=50002 dport=443 [UNREPLIED] src=2620:2d:4000:1::1123 dst=2409:871e:d00:40::1 sport=443 dport=50002`,
 };
 
@@ -69,6 +75,9 @@ describe('BoxEgressSensor', function () {
     };
     rclient.expireAsync = async () => 1;
     originals.getMACEntry = HostTool.prototype.getMACEntry;
+    originals.isLocalIP = sysManager.isLocalIP;
+    // the box's own networks here: one LAN with private addresses and one with public ones, and multicast as the real check counts it
+    sysManager.isLocalIP = (ip) => ip.startsWith('192.168.135.') || ip.startsWith('2409:871e:d00:41:') || ip.startsWith('224.');
     // wg0 comes first and has only a placeholder MAC with no host record, as on a real box
     sysManager.getMonitoringInterfaces = () => [
       { name: 'wg0', ip_address: '10.82.170.1', mac_address: '02:01:22:22:22:22' },
@@ -86,6 +95,7 @@ describe('BoxEgressSensor', function () {
     pclient.publishAsync = originals.publishAsync;
     sysManager.getMonitoringInterfaces = originals.getMonitoringInterfaces;
     HostTool.prototype.getMACEntry = originals.getMACEntry;
+    sysManager.isLocalIP = originals.isLocalIP;
     rclient.hgetAsync = originals.hgetAsync;
     rclient.hsetAsync = originals.hsetAsync;
     rclient.expireAsync = originals.expireAsync;
@@ -213,5 +223,15 @@ describe('BoxEgressSensor', function () {
     }
     expect(published).to.have.lengthOf(0);
     expect(seen.size).to.equal(0);
+  });
+
+  it('stays quiet about destinations that are not on the internet', async () => {
+    for (const name of ['ownLan', 'ownLan6', 'wanSide', 'otherPrivate', 'multicast']) {
+      await sensor.processLine(LINES[name]);
+    }
+    expect(published).to.have.lengthOf(0);
+    expect(seen.size).to.equal(0);
+    expect(sensor.isOnInternet('120.48.56.97')).to.be.true;
+    expect(sensor.isOnInternet('2620:2d:4000:1::1123')).to.be.true;
   });
 });
