@@ -520,7 +520,8 @@ class netBot extends ControllerBot {
     const script = `${f.getFirewallaHome()}/scripts/encrypt-upload-s3.sh`;
     // reply before the upload: building the bundle outlasts the API request timeout.
     // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 40s
-    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename, password, url.url])
+    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename],
+      { env: Object.assign({}, process.env, { SENDLOG_PASSWORD: password, SENDLOG_URL: url.url }) })
     job
       .then(() => {
         log.info("sendLog: uploaded", path)

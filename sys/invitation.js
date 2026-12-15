@@ -173,7 +173,7 @@ class FWInvitation {
         return null;
       }
     } catch(err) {
-      log.forceInfo("Invalid local payload:", payload)
+      log.forceInfo("Invalid local payload")
       await rclient.setAsync("firereset:error", "invalid_license");
       await rclient.delAsync(key); // this should always be used only once
       return null
@@ -305,7 +305,7 @@ class FWInvitation {
         try {
           userInfo = JSON.parse(userInfoString);
         } catch(err) {
-          log.error(`Failed to parse userInfo ${userInfoString} from app side: ${err}`);
+          log.error("Failed to parse userInfo from app side");
         }
       }
 
@@ -342,7 +342,7 @@ class FWInvitation {
             }
           }
         } catch (err) {
-          log.error("Invalid license", err);
+          log.error("Invalid license", String(err && err.message).split(userInfo.license).join("***"));
 
           await this.cleanupTempLicenseInfo();
 
