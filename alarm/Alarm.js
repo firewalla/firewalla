@@ -418,7 +418,15 @@ class NewDeviceAlarm extends Alarm {
   keysToCompareForDedup() {
     return ["p.device.mac"];
   }
-  
+
+  // a quarantine alarm is not a repeat of the discovery alarm, and a device put back into quarantine
+  // after a move is reported every time. p.quarantine is a number when new and a string out of redis
+  isDup(alarm) {
+    if (this["p.quarantine.move"] == "1")
+      return false;
+    return super.isDup(alarm) && (alarm["p.quarantine"] == "1") == (this["p.quarantine"] == "1");
+  }
+
   localizedNotificationContentKey() {
     //default key: newalarm.message.ALARM_NEW_DEVICE
     //in case added to the Quarantine Group: newalarm.message.ALARM_NEW_DEVICE.block

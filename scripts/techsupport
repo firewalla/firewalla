@@ -21,7 +21,7 @@
 : ${FIREWALLA_TMP:='/home/pi/tmp'}
 
 # one list for every key-name rule below, matched case-insensitively
-SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer'
+SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer|mfaSeed'
 
 # a new file or dir takes its intended name only if nothing (file, dir or link) holds it yet
 takeName() {
@@ -190,7 +190,7 @@ if [[ $1 == 'reset' ]]; then
 else
   top -n 3 -d 1 -b > top-output.txt
   # radius certs hold private keys and their passphrases
-  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/
+  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/ --exclude license
   rsync -rlpt /home/pi/.router ./ --exclude run/ --exclude tmp/ --exclude config/sshd/keys
   # remove unnecessary files
   rm -f ./.sshpasswd
@@ -237,4 +237,5 @@ scrubLogs
 sudo chmod a+r *
 cd ..
 tar -zcvf support.tar.gz techsupport
-rm -r -f techsupport
+# some files are owned by root, need to use sudo to remove
+sudo rm -r -f techsupport
