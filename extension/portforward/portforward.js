@@ -93,6 +93,7 @@ class PortForward {
       this.config = { maps: [] }
       this.scheduleCheckTimer = null;
       if (f.isMain()) {
+        this.reloadGate = new scheduler.ChangeGate("portforward", () => this.reloadInputs(), () => sysManager.isInputGateOn());
         this.requestQueue = [];
         // this job will be scheduled each time a new portforward request is received, or the firemain is restarted
         this.applyRequestJob = new scheduler.UpdateJob(async () => {
@@ -175,7 +176,8 @@ class PortForward {
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
             if (!this._started)
               return;
-            await lock.acquire(LOCK_SHARED, async () => {
+            this.reloadGate.touch();
+            await lock.acquire(LOCK_SHARED, () => this.reloadGate.run(async () => {
               const myWanIps = sysManager.myWanIps().v4
               if (this._wanIPs && (myWanIps.length !== this._wanIPs.length || myWanIps.some(i => !this._wanIPs.includes(i)))) {
                 this._wanIPs = myWanIps;
@@ -197,7 +199,7 @@ class PortForward {
               await this.refreshConfig();
               await this.applySchedules();
               this._scheduleNextCheck();
-            }).catch((err) => {
+            })).catch((err) => {
               log.error("Failed to refresh port forward rules", err);
             });
           })
@@ -207,6 +209,14 @@ class PortForward {
     }
 
     return instance;
+  }
+
+  // the external IPs FW_PREROUTING_EXT_IP matches, and the LAN subnets _isLANInterfaceIP checks
+  async reloadInputs() {
+    return {
+      wanIPs: sysManager.myWanIps().v4.sort(),
+      monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'uuid', 'type', 'subnet', 'rt4_subnets'])
+    };
   }
 
   async updateExtIPChain(extIPs) {
@@ -739,13 +749,26 @@ class PortForward {
         if (!suspendedByThis || !currentlyDisabled) continue;
         const newRule = new Policy(Object.assign({}, rule, { disabled: "0", dmzModeSuspended: "", updatedTime: Date.now() / 1000 }));
         const oldRule = new Policy(rule);
-        await pm2.updatePolicyAsync(newRule);
+        try {
+          await pm2.updatePolicyAsync(newRule);
+        } catch (err) {
+          // deleted meanwhile (e.g. from the app), keep syncing the rest
+          if (err.message !== "Policy not exist") throw err;
+          log.info(`DMZ allow rule ${rule.pid} no longer exists, skip`);
+          continue;
+        }
         pm2.tryPolicyEnforcement(newRule, "reenforce", oldRule);
       } else {
         if (currentlyDisabled) continue;
         const newRule = new Policy(Object.assign({}, rule, { disabled: "1", dmzModeSuspended: "1", updatedTime: Date.now() / 1000 }));
         const oldRule = new Policy(rule);
-        await pm2.updatePolicyAsync(newRule);
+        try {
+          await pm2.updatePolicyAsync(newRule);
+        } catch (err) {
+          if (err.message !== "Policy not exist") throw err;
+          log.info(`DMZ allow rule ${rule.pid} no longer exists, skip`);
+          continue;
+        }
         pm2.tryPolicyEnforcement(newRule, "reenforce", oldRule);
       }
     }

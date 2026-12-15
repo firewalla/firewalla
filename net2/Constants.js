@@ -46,8 +46,6 @@ module.exports = {
   TRUST_IP_SET: "trust:ip",
   TRUST_DOMAIN_SET: "trust:domain",
 
-  PORT_DNS_TEST_SRC: 8855,
-
   REDIS_KEY_EID_REVOKE_SET: "sys:ept:members:revoked",
   REDIS_KEY_EPT_MEMBER_EMAILS: "sys:ept:memberEmails",
   REDIS_KEY_EPT_PAIRED_PENDING: "sys:ept:pairedPending",
@@ -84,6 +82,7 @@ module.exports = {
   REDIS_KEY_HOST_DHCPCONF: 'host:dhcpconf:mac',
   REDIS_KEY_WIRELESS_TAG_CANDIDATE: "wireless_tag_candidate:", // wireless_tag_candidate:${mac}
   REDIS_KEY_WIRELESS_AUTO_GROUP: "wireless_auto_group:", // wireless_auto_group:${mac}
+  REDIS_KEY_NEW_DEVICE_TAG_UNDECIDED: "new_device_tag:undecided", // hash, MAC of a device its user has not decided about -> "<network>,<group>" it was quarantined on and into, "<network>," with the quarantine-off network it arrived on
   REDIS_KEY_RADIUS_EVENTS: "event:radius", // zset of radius event json, score is ts in seconds
   REDIS_KEY_POLICY_DISTURB_CLOUD_CONFIG: "policy_disturb_cloud_config",
   REDIS_KEY_POLICY_DISTURB_CONFIG: "policy_disturb_config",
@@ -173,6 +172,7 @@ module.exports = {
   NOTIF_CATEGORY_WEAK_PASSWORD_SCAN: "com.firewalla.category.weak_password_scan",
   NOTIF_CATEGORY_TIME_LIMITS: "com.firewalla.category.time_limits",
   NOTIF_CATEGORY_PHONE_PAIRED: "com.firewalla.category.phone_paired",
+  NOTIF_CATEGORY_CAPTIVE_PORTAL_LOGIN: "com.firewalla.category.captive_portal_login",
 
   STATE_EVENT_DNS_SERVICE: "dns_service",
   STATE_EVENT_NIC_SPEED: "nic_speed",

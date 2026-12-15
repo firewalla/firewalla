@@ -25,6 +25,7 @@ const cp = require('child_process');
 const { exec, execFile } = require('child-process-promise');
 const _ = require('lodash');
 const Constants = require('../net2/Constants.js');
+const { getIfIndex } = require('../util/linux.js');
 let kernelCrashMonitor = null;
 let reportUdpTlsDisabled = true;
 
@@ -47,6 +48,11 @@ class Platform {
   // so that they are not reported as a plugged in USB device
   getNativeUsbDeviceIds() {
     return [];
+  }
+
+  // whether USB accessories (bluetooth/wifi dongles) are supported, gates the USB listing
+  isUsbAccessorySupported() {
+    return true;
   }
 
   async getNicStates() {
@@ -77,7 +83,7 @@ class Platform {
     if (!this._permanentMacCache)
       this._permanentMacCache = {};
 
-    const ifindex = await fsp.readFile(`/sys/class/net/${nic}/ifindex`, {encoding: 'utf8'}).then(result => result.trim()).catch(() => null);
+    const ifindex = await getIfIndex(nic);
     const cached = this._permanentMacCache[nic];
     if (cached !== undefined && ifindex !== null && cached.ifindex === ifindex)
       return cached.mac;
@@ -104,7 +110,7 @@ class Platform {
     if (!this._maxLinkSpeedCache)
       this._maxLinkSpeedCache = {};
 
-    const ifindex = await fsp.readFile(`/sys/class/net/${iface}/ifindex`, {encoding: 'utf8'}).then(result => result.trim()).catch(() => null);
+    const ifindex = await getIfIndex(iface);
     const cached = this._maxLinkSpeedCache[iface];
     if (cached !== undefined && ifindex !== null && cached.ifindex === ifindex)
       return cached.max;
@@ -778,7 +784,7 @@ class Platform {
     return !_.isEmpty(integratedAssets);
   }
 
-  getInterfacesRedirectedToPcapTap(intfNameMap) {
+  getInterfacesRedirectedToPcapTap(intfNameMap, quiet = false, monitoringIntfNames = null) {
     return {};
   }
 

@@ -118,7 +118,12 @@ class CrystalPlatform extends Platform {
   }
 
   getLSBCodeName() {
-    return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    try {
+      return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
   }
 
   getSubnetCapacity() {
@@ -184,6 +189,11 @@ class CrystalPlatform extends Platform {
 
   isDockerSupported() {
     return true;
+  }
+
+  // the USB bus belongs to the x86 host, e.g. its built-in bluetooth, not to accessories
+  isUsbAccessorySupported() {
+    return false;
   }
 
   getDNSFlowRetentionTimeMultiplier() {

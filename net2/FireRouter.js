@@ -61,6 +61,7 @@ const { exec, execFile } = require('child-process-promise');
 const era = require('../event/EventRequestApi.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 const Constants = require("./Constants.js");
+const scheduler = require('../util/scheduler.js');
 const lock = new AsyncLock();
 const LOCK_INIT = "LOCK_INIT";
 
@@ -409,6 +410,11 @@ class FireRouter {
   constructor() {
     log.info(`platform is: ${platform.constructor.name}`);
 
+    // triggers during a running init collapse into one follow-up init
+    this.reloadJob = new scheduler.UpdateJob(this.reloadInit.bind(this));
+    // tc, pcap tap and RSPAN redirects are lost only when their devices are recreated or a LAN is added
+    this.tcGate = new scheduler.ChangeGate("tc", () => this.tcInputs(), () => require('./SysManager.js').isInputGateOn());
+
     const fwConfig = Config.getConfig();
 
     if (!fwConfig.firerouter || !fwConfig.firerouter.interface) return null
@@ -442,10 +448,11 @@ class FireRouter {
           break;
         }
         case Message.MSG_FR_IFACE_CHANGE_APPLIED : {
-          log.info("Interface config is changed, schedule reload from FireRouter and restart Pcap tool ...");
+          log.info("Interface config is changed, schedule reload from FireRouter and check Pcap tool and tc filters ...");
           reloadNeeded = true;
-          this.pcapRestartNeeded = true;
-          this.tcFilterRefreshNeeded = true;
+          // a hint only: pcap and tc rebuild when what they are built on changed
+          this.ifaceChangeHint = true;
+          this.tcGate.touch();
           break;
         }
         case Message.MSG_SECONDARY_IFACE_UP: {
@@ -520,14 +527,21 @@ class FireRouter {
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
-    this.reloadTaskOngoing = true;
     this.reloadTask = setTimeout(() => {
-      this.init().catch((err) => {
-        log.error("Failed to reload init", err.message);
-      }).finally(() => {
-        this.reloadTaskOngoing = false;
-      });
+      this.reloadTask = null;
+      this.reloadJob.exec();
     }, 3000);
+  }
+
+  async reloadInit() {
+    await this.init().catch((err) => {
+      log.error("Failed to reload init", err.message);
+    });
+  }
+
+  // a reload is scheduled, running or queued
+  get reloadTaskOngoing() {
+    return !!this.reloadTask || this.reloadJob.isRunning();
   }
 
   async init(first = false) {
@@ -540,6 +554,8 @@ class FireRouter {
       this.tcFilterRefreshNeeded = false;
       const pcapRestartNeeded = this.pcapRestartNeeded;
       this.pcapRestartNeeded = false;
+      const ifaceChangeHint = this.ifaceChangeHint;
+      this.ifaceChangeHint = false;
 
       if (platform.isFireRouterManaged()) {
         // fireroute
@@ -828,23 +844,28 @@ class FireRouter {
         }
         if (pcapRestartNeeded || !platform.isFireRouterManaged() && first || !_.isEqual(monitoringIntfNames, lastMonitoringIntfNames) || !_.isEqual(rspanIntfNames, lastRspanIntfNames)) {
           sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED });
+        } else if (ifaceChangeHint) {
+          // the pcap plugins restart only if their own listen inputs changed
+          sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED, reason: Message.PCAP_RESTART_REASON_IFACE_CHANGE });
         }
-        if (first || tcFilterRefreshNeeded || !_.isEqual(rspanIntfNames, lastRspanIntfNames)) {
+        const tcForced = first || tcFilterRefreshNeeded || !_.isEqual(rspanIntfNames, lastRspanIntfNames);
+        if (tcForced || ifaceChangeHint) {
+          await this.tcGate.run(async () => {
+            const model = platform.getName();
+            let qosNetworkType = 'lan';
 
-          const model = platform.getName();
-          let qosNetworkType = 'lan';
+            const lanIntfs = this.getMonitoringLanIntfNames();
+            const wanIntfs = this.getWanIntfNames();
+            log.info(`Resetting tc filters on ${qosNetworkType} lanIntfs: ${lanIntfs} wanIntfs: ${wanIntfs}`);
 
-          const lanIntfs = monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
-          const wanIntfs = this.getWanIntfNames();
-          log.info(`Resetting tc filters on ${qosNetworkType} lanIntfs: ${lanIntfs} wanIntfs: ${wanIntfs}`);
-
-          const localIntfs = monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
-          let ret = await this.resetTCFilters(lanIntfs, wanIntfs, qosNetworkType);
-          if (!ret) {
-            this.tcFilterRefreshNeeded = true;
-          }
-          this.scheduleResetPcapTap();
-          this.scheduleResetPcapRspan();
+            let ret = await this.resetTCFilters(lanIntfs, wanIntfs, qosNetworkType);
+            if (!ret) {
+              this.tcFilterRefreshNeeded = true;
+            }
+            this.scheduleResetPcapTap();
+            this.scheduleResetPcapRspan();
+            return ret;
+          }, tcForced);
         }
         if (platform.isFireRouterManaged()) {
           // overall_wan_state event
@@ -883,6 +904,21 @@ class FireRouter {
     });
   }
 
+  async tcInputs() {
+    const sysManager = require('./SysManager.js');
+    const named = (names) => sysManager.interfaceInputs(names.map(name => ({name})), ['name'], true);
+    // our own names: SysManager's copy is unset before its first load and lags an init by 1.5 s
+    const pcapTapIntfs = platform.isIFBSupported() ? platform.getInterfacesRedirectedToPcapTap(await this.getInterfaceAll(), true, this.getMonitoringIntfNames()) : {};
+    const pcapTap = await named(Object.keys(pcapTapIntfs));
+    for (const entry of pcapTap)
+      entry.redirected = !!pcapTapIntfs[entry.name];
+    return {
+      lan: await named(this.getMonitoringLanIntfNames()),
+      pcapTap,
+      rspan: await named(rspanIntfNames)
+    };
+  }
+
   scheduleResetPcapTap() {
     if (this.resetPcapTapTask) {
       clearTimeout(this.resetPcapTapTask);
@@ -902,6 +938,7 @@ class FireRouter {
     if (_.isEmpty(pcapTapIntfs)) {
       return;
     }
+    let ok = true;
     for (const intf of Object.keys(pcapTapIntfs)) {
       // clear previous tc filters
       await execFile("sudo", ["tc", "qdisc", "del", "dev", intf, "root"]).catch(() => {});
@@ -911,14 +948,20 @@ class FireRouter {
       // add tc filters to redirect traffic to the pcap tap ifb
       await execFile("sudo", ["tc", "qdisc", "replace", "dev", intf, "clsact"]).catch((err) => {
         log.error(`Failed to create clsact qdisc on ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "ingress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_TAP]).catch((err) => {
         log.error(`Failed to add pcap tap tc ingress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "egress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_TAP]).catch((err) => {
         log.error(`Failed to add pcap tap tc egress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
     }
+    // the tc gate recorded its baseline before this ran, so the next interface change redoes tc
+    if (!ok)
+      this.tcGate.reset();
   }
 
   scheduleResetPcapRspan() {
@@ -947,15 +990,21 @@ class FireRouter {
     if (_.isEmpty(rspanIntfNames)) {
       return;
     }
+    let ok = true;
     for (const intf of rspanIntfNames) {
       // add tc filter to redirect ingress traffic to the rspan ifb (RSPAN is receive-only, no egress redirect)
       await execFile("sudo", ["tc", "qdisc", "replace", "dev", intf, "clsact"]).catch((err) => {
         log.error(`Failed to create clsact qdisc on ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "ingress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_RSPAN]).catch((err) => {
         log.error(`Failed to add rspan tc ingress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
     }
+    // the tc gate recorded its baseline before this ran, so the next interface change redoes tc
+    if (!ok)
+      this.tcGate.reset();
   }
 
   async resetTCFilters(lanIntfs, wanIntfs, qosNetworkType) {
@@ -1100,6 +1149,11 @@ class FireRouter {
   // should always be an array
   getMonitoringIntfNames() {
     return JSON.parse(JSON.stringify(monitoringIntfNames))
+  }
+
+  // the monitored LANs that get the tc filters
+  getMonitoringLanIntfNames() {
+    return monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
   }
 
   getRspanIntfNames() {

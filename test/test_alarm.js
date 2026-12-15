@@ -25,6 +25,7 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const intelLoader = require('../intel/IntelLoader.js');
 const { getPreferredName } = require('../util/util.js')
+const _ = require('lodash');
 
 
 describe('Test localization', function(){
@@ -114,6 +115,25 @@ describe('Test dedup keys', () => {
     expect(sys1.isDup(wan1)).to.be.false;
     expect(wan1.isDup(sys1)).to.be.false;
   })
+
+  it('test new device alarm dedup on quarantine', async() => {
+    const device = { 'p.device.mac': '00:00:5E:00:53:0A' };
+    const found = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 0 }, device));
+    const quarantined = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 1 }, device));
+    // the quarantine alarm of a device first seen on a quarantine-off network follows its discovery alarm
+    expect(quarantined.isDup(found)).to.be.false;
+    expect(found.isDup(quarantined)).to.be.false;
+    // the same alarm again, and as it comes back out of redis, where the number became a string
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 0 }, device)))).to.be.true;
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '0' }, device)))).to.be.true;
+    expect(quarantined.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '1' }, device)))).to.be.true;
+    // a device put back into quarantine after a move is reported every time
+    const moved = new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': 1, 'p.quarantine.move': '1' }, device));
+    expect(moved.isDup(quarantined)).to.be.false;
+    expect(moved.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', Object.assign({ 'p.quarantine': '1', 'p.quarantine.move': '1' }, device)))).to.be.false;
+    // another device is never a repeat
+    expect(found.isDup(new Alarm.NewDeviceAlarm(Date.now()/1000, 'Printer', { 'p.device.mac': '00:00:5E:00:53:0B', 'p.quarantine': 0 }))).to.be.false;
+  })
 });
 
 describe('Test generation', () => {
@@ -169,3 +189,69 @@ describe('Test generation', () => {
      expect(alarm['p.device.name']).to.be.equal(getPreferredName(host.o))
    })
 })
+
+describe('Test msp alarm', () => {
+  const payload = {
+    "type": "customized_msp", "p.notif.title": "Suspicious login", "p.notif.message": "3 failed admin logins in 5 minutes",
+    "p.msp.ext.type": "nas_login", "p.msp.ext.id": "evt-1", "p.msp.ext.rule": "r-12", "p.device.ip": "192.168.1.20"
+  };
+
+  it('pushes the title and message as is', () => {
+    const alarm = am2._genAlarm(payload);
+    expect(alarm.type).to.be.equal('ALARM_CUSTOMIZED_MSP');
+    expect(alarm.plainNotification()).to.be.eql({ title: 'Suspicious login', body: '3 failed admin logins in 5 minutes' });
+    expect(am2.jsonToAlarm(JSON.parse(JSON.stringify(alarm))).message).to.be.equal('3 failed admin logins in 5 minutes');
+    expect(new Alarm.CustomizedAlarm(Date.now()/1000, null, {}).plainNotification()).to.be.null;
+  });
+
+  it('keeps MSP text that looks like JSON as a string', () => {
+    const raw = JSON.parse(JSON.stringify(am2._genAlarm(Object.assign({}, payload, {
+      "p.notif.message": '{"error":"permission denied"}', "p.msp.ext.rule": '["r-12"]', "p.msp.ext.note": "undefined"
+    }))));
+    const alarm = am2.jsonToAlarm(raw);
+    expect(alarm.plainNotification().body).to.be.equal('{"error":"permission denied"}');
+    expect(alarm.message).to.be.equal('{"error":"permission denied"}');
+    expect(alarm["p.msp.ext.rule"]).to.be.equal('["r-12"]');
+    expect(alarm["p.msp.ext.note"]).to.be.equal('undefined');
+  });
+
+  it('is a duplicate by type and id alone, whatever the device', () => {
+    const alarm = am2._genAlarm(payload);
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.rule": "r-13" })))).to.be.true;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.device.ip": "192.168.1.21" })))).to.be.true;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.id": "evt-2" })))).to.be.false;
+    expect(alarm.isDup(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.type": "vpn_down" })))).to.be.false;
+  });
+
+  it('pushes only the short msp fields, at most 512 bytes of them', () => {
+    const big = Object.assign({}, payload, {
+      "p.msp.ext.facts": JSON.stringify(Array(80).fill('x'.repeat(50))), "p.msp.ext.priority": "high",
+      "p.msp.ext.why": "y".repeat(65)
+    });
+    for (let i = 0; i < 20; i++) big[`p.msp.ext.k${String(i).padStart(2, '0')}`] = 'v'.repeat(60);
+    const alarm = am2._genAlarm(big);
+    const pushed = alarm.mspExtForPush();
+    expect(pushed).to.include({ "p.msp.ext.type": "nas_login", "p.msp.ext.id": "evt-1", "p.msp.ext.priority": "high" });
+    expect(pushed).to.not.have.property("p.msp.ext.facts");
+    expect(pushed).to.not.have.property("p.msp.ext.why");
+    const bytes = Object.entries(pushed).reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v), 0);
+    expect(bytes).to.be.at.most(512);
+    // the stored alarm keeps every field
+    expect(am2.jsonToAlarm(JSON.parse(JSON.stringify(alarm)))["p.msp.ext.facts"]).to.be.equal(big["p.msp.ext.facts"]);
+  });
+
+  it('needs no device', async () => {
+    const alarm = am2._genAlarm(_.omit(payload, ['p.device.ip']));
+    await am2.enrichDeviceInfo(alarm);
+    expect(am2.validateAlarm(alarm)).to.be.true;
+  });
+
+  it('is muted by its msp type from the ignore action', async () => {
+    const alarm = am2._genAlarm(payload);
+    const e = await am2.createException(alarm, { type: "mspExtType" });
+    expect(e["p.msp.ext.type"]).to.be.equal('nas_login');
+    expect(e["p.msp.ext.id"]).to.be.undefined;
+    expect(e.match(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.id": "evt-2" })))).to.be.true;
+    expect(e.match(am2._genAlarm(Object.assign({}, payload, { "p.msp.ext.type": "vpn_down" })))).to.be.false;
+  });
+});

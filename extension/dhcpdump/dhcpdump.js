@@ -128,8 +128,9 @@ module.exports = class {
     }
   }
 
-  async rawStart(callback) {
+  async rawStart(callback, onChildExit) {
     callback = callback || function () { }
+    const runId = this.runId;
     const interfaces = sysManager.getMonitoringInterfaces();
     const textDecoder = new util.TextDecoder('utf8',{
       fatal:true, // decoding failures are fatal
@@ -174,6 +175,8 @@ module.exports = class {
 
       dhcpdumpSpawn.on('close', (code) => {
         if (code) log.warn("DHCPDump exited with error code: ", code);
+        if (runId === this.runId && onChildExit)
+          onChildExit();
       });
     }
   }
@@ -186,13 +189,18 @@ module.exports = class {
     });
   }
 
-  start(force, callback) {
+  // resolves once the new dhcpdumps are spawned; onChildExit is called when one of them exits
+  start(force, callback, onChildExit) {
+    // the dhcpdumps killed below belong to earlier runs, their exit does not count
+    this.runId = (this.runId || 0) + 1;
     let cmdline = 'sudo pkill -x dhcpdump';
-    let p = require('child_process').exec(cmdline, (err, stdout, stderr) => {
-      // if(err) {
-      //   log.error("Failed to clean up spoofing army: " + err);
-      // }
-      this.rawStart(callback);
+    return new Promise((resolve, reject) => {
+      require('child_process').exec(cmdline, (err, stdout, stderr) => {
+        // if(err) {
+        //   log.error("Failed to clean up spoofing army: " + err);
+        // }
+        this.rawStart(callback, onChildExit).then(resolve, reject);
+      });
     });
   }
 

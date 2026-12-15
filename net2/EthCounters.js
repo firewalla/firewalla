@@ -18,6 +18,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const { execFile } = require('child-process-promise');
+const { getIfIndex } = require('../util/linux.js');
 
 // Every per-port counter the box keeps, in one table. NicStateSensor walks it once a minute and
 // keeps a lifetime total of each one in redis sys:ethInfo, HostManager puts the ones marked
@@ -266,7 +267,7 @@ function ruleFor(metric, driver) {
 const driverCache = {};
 
 async function getDriver(nic) {
-  const ifindex = await fsp.readFile(`/sys/class/net/${nic}/ifindex`, {encoding: 'utf8'}).then(result => result.trim()).catch(() => null);
+  const ifindex = await getIfIndex(nic);
   const cached = driverCache[nic];
   if (cached !== undefined && ifindex !== null && cached.ifindex === ifindex)
     return cached.driver;

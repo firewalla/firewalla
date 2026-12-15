@@ -36,6 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
+const { omitSecrets } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -142,6 +143,7 @@ const TimeUsageTool = require('../flow/TimeUsageTool.js');
 const NetworkProfile = require('./NetworkProfile.js');
 const KernelCrashMonitor = require('./KernelCrashMonitor.js');
 const lock = new AsyncLock();
+const scheduler = require('../util/scheduler.js');
 // one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
@@ -188,6 +190,7 @@ module.exports = class HostManager extends Monitorable {
 
       // ONLY register for these events in FireMain process
       if(f.isMain()) {
+        this.qosGate = new scheduler.ChangeGate("HostManager", () => this.qosInputs(), () => sysManager.isInputGateOn());
         sem.once('IPTABLES_READY', async () => {
           try {
             await this.getHostsAsync()
@@ -197,12 +200,15 @@ module.exports = class HostManager extends Monitorable {
           }
 
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
-            // global qos config will be applied to default WAN, need to re-apply in case of network change
-            if (this.policy && _.has(this.policy, "qos"))
-              await this.qos(this.policy.qos);
+            this.qosGate.touch();
+            await this.qosGate.run(async () => {
+              // global qos config will be applied to default WAN, need to re-apply in case of network change
+              if (this.policy && _.has(this.policy, "qos"))
+                await this.qos(this.policy.qos);
 
-            if (this.policy && _.has(this.policy, "app"))
-              await this.app(this.policy.app);
+              if (this.policy && _.has(this.policy, "app"))
+                await this.app(this.policy.app);
+            });
           })
 
           setInterval(() => this.validateSpoofs(), 5 * 60 * 1000)
@@ -826,6 +832,9 @@ module.exports = class HostManager extends Monitorable {
     const beginTs = alarmManager2.getAlarmWindowBeginTs();
     json.activeAlarmCount = await alarmManager2.getActiveAlarmCount(beginTs);
     json.newAlarms = await alarmManager2.loadActiveAlarmsAsync({ ts2: beginTs });
+    const eventBeginTs = alarmManager2.getEventAlarmWindowBeginTs();
+    json.eventAlarmCount = await alarmManager2.getEventAlarmCount(eventBeginTs);
+    json.eventAlarms = await alarmManager2.loadActiveAlarmsAsync({ type: 'event', ts2: eventBeginTs });
   }
 
   async pendingAlarmNumberForInit(json) {
@@ -1286,13 +1295,10 @@ module.exports = class HostManager extends Monitorable {
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
-    if (json.policy && json.policy.freeradius_server && json.policy.freeradius_server.radius && json.policy.freeradius_server.radius.clients) {
-      for (const client of json.policy.freeradius_server.radius.clients) {
-        if (client.secret) {
-          delete client.secret;
-        }
-      }
-    }
+    // freeradius server, client and user secrets; the mspd token saved at onboarding
+    for (const section of ['freeradius_server', 'mspd'])
+      if (json.policy && json.policy[section])
+        json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
     return json;
   }
 
@@ -1571,24 +1577,20 @@ module.exports = class HostManager extends Monitorable {
   async networkConfig(json, filterSensitive = false) {
     if (!platform.isFireRouterManaged())
       return;
-    const config = await FireRouter.getConfig(true);
+    let config = await FireRouter.getConfig(true);
     if (filterSensitive) {
+      // keys and passwords sit in many sections (VPN peers, AP profiles, mesh), strip them at every depth
+      config = omitSecrets(config);
       if (config && config.interface && config.interface.pppoe) {
         for (const key in config.interface.pppoe) {
-          const temp = _.omit(config.interface.pppoe[key], ['password', 'username']);
+          const temp = _.omit(config.interface.pppoe[key], ['username']);
           config.interface.pppoe[key] = temp;
-        }
-      }
-      if (config && config.interface && config.interface.wireguard) {
-        for (const key in config.interface.wireguard) {
-          const temp = _.omit(config.interface.wireguard[key], ['privateKey']);
-          config.interface.wireguard[key] = temp;
         }
       }
       if (config && config.hostapd) {
         for (const key of Object.keys(config.hostapd)) {
           if (config.hostapd[key].params) {
-            const temp = _.omit(config.hostapd[key].params, ['ssid', 'wpa_passphrase']);
+            const temp = _.omit(config.hostapd[key].params, ['ssid']);
             config.hostapd[key].params = temp;
           }
         }
@@ -1824,8 +1826,6 @@ module.exports = class HostManager extends Monitorable {
       execFile("sudo", ["systemctl", "is-active", "firekick"]).then(() => json.isBindingOpen = 1).catch(() => json.isBindingOpen = 0),
     ];
 
-    if (options.legacySystemFlows)
-      requiredPromises.push(this.loadStats(json))
     if (platform.isAuditLogSupported())
       requiredPromises.push(this.dailyInboundBlockStatsForInit(json))
 
@@ -2480,8 +2480,7 @@ module.exports = class HostManager extends Monitorable {
       for (const mac of await this.getAlwaysVisibleMACs(portforwardConfig, includePinnedHosts))
         visibleMACs.add(mac)
 
-      // TODO: replace getAllMACs with getMACsByTime(0) after a year of 1.981
-      const MACs = includeInactiveHosts ? new Set(await hostTool.getAllMACs()) : visibleMACs
+      const MACs = includeInactiveHosts ? new Set(await hostTool.getMACsByTime(0)) : visibleMACs
       this._totalHosts = MACs.size;
       let multiarray = [];
       for (const mac of MACs) {
@@ -2666,6 +2665,27 @@ module.exports = class HostManager extends Monitorable {
       log.error('Error reading policy:system => app', err)
       return null
     }
+  }
+
+  // what qos() and app() read from the network: the WAN roles, and readiness where it counts
+  async qosInputs() {
+    const wans = sysManager.getWanInterfaces();
+    const wanConfUUIDs = Object.keys(_.get(this.policy, "app.bandwidth.wanConfs") || {});
+    const uuids = _.uniq(wans.map(w => w.uuid).concat(wanConfUUIDs)).sort();
+    const primaryWan = sysManager.getPrimaryWanInterface();
+    const uuidViews = await sysManager.interfaceInputs(uuids.map(uuid => sysManager.getInterfaceViaUUID(uuid)), ['uuid', 'type', 'backup', 'ready']);
+    // app() skips backups whatever their readiness
+    for (const view of uuidViews)
+      if (view.backup === true)
+        delete view.ready;
+    return {
+      policy: _.cloneDeep({ qos: this.policy && this.policy.qos, app: this.policy && this.policy.app }),
+      wanType: sysManager.getWanType(),
+      primaryWan: primaryWan && primaryWan.uuid,
+      wans: await sysManager.interfaceInputs(wans, ['name', 'uuid', 'type', 'backup']),
+      uuidViews,
+      defaultWan: await sysManager.interfaceInputs([sysManager.getDefaultWanInterface()], ['uuid', 'backup'])
+    };
   }
 
   async qos(policy, wanUUID) {
@@ -3187,6 +3207,31 @@ module.exports = class HostManager extends Monitorable {
     return this.policy;
   }
 
+  // where new-device quarantine applies: the quarantine groups, and for each quarantine-on network
+  // its group (the network switch wins over the system switch). Empty while the feature is off.
+  // Only networks whose devices the box discovers are covered (o.monitoring, which is not the
+  // Monitoring switch): elsewhere no check ever runs, so a device would stay blocked. VPN networks
+  // are left out because their clients have no MAC. The Monitoring switch is not read: as for a
+  // group's own rules, acl_off_set stops enforcement where it is off
+  getNewDeviceTagConfig() {
+    const tagUids = new Set();
+    const networks = {};
+    if (!fc.isFeatureOn('new_device_tag'))
+      return { tagUids, networks };
+    const systemPolicy = this.policy && this.policy.newDeviceTag || {};
+    for (const network of Object.values(NetworkProfileManager.networkProfiles)) {
+      if (network.o.monitoring !== true || network.isVPNInterface())
+        continue;
+      const networkPolicy = network.policy && network.policy.newDeviceTag || {};
+      const policy = networkPolicy.state && networkPolicy || systemPolicy.state && systemPolicy || null;
+      if (!policy || !policy.tag)
+        continue;
+      tagUids.add(String(policy.tag));
+      networks[network.getUniqueId()] = String(policy.tag);
+    }
+    return { tagUids, networks };
+  }
+
   getActiveHosts() {
     const activeTimestampThreshold = Date.now() / 1000 - 7 * 86400;
     return this.hosts.all.filter(host => host.o && host.o.lastActiveTimestamp > activeTimestampThreshold)
@@ -3362,79 +3407,6 @@ module.exports = class HostManager extends Monitorable {
     stats.ipB = Object.entries(tsMap).map(([ts, v]) => [Number(ts), v]).sort(([a], [b]) => a - b)
   }
 
-  // Deprecating, MSP no longer needs this after 2.7.0
-  async loadStats(json={}, target='', count=50) {
-    target = target == '0.0.0.0' ? '' : target;
-    const systemFlows = {};
-
-    const keys = ['upload', 'download', 'ipB', 'dnsB'];
-
-    for (const key of keys) {
-      const lastSumKey = target ? `lastsumflow:${target}:${key}` : `lastsyssumflow:${key}`;
-      const realSumKey = await rclient.getAsync(lastSumKey);
-      if (!realSumKey) {
-        continue;
-      }
-
-      const elements = target ? realSumKey.replace(`${target}:`,'').split(":") : realSumKey.split(":");
-      if (elements.length !== 4) {
-        continue;
-      }
-
-      const begin = elements[2];
-      const end = elements[3];
-
-      const traffic = await flowAggrTool.getTopSumFlowByKeyAndDestination(realSumKey, key, count);
-
-      const enriched = (await asyncNative.mapLimit(traffic, 50, (flow) => {
-        if (key != 'dnsB')
-          flow.country = country.getCountry(flow.ip);
-        return flow
-      })).sort((a, b) => {
-        return b.count - a.count;
-      });
-
-      systemFlows[key] = {
-        begin,
-        end,
-        flows: enriched
-      }
-    }
-
-    const actitivityKeys = ['app', 'category'];
-
-    for (const key of actitivityKeys) {
-
-      const lastSumKey = target ? `lastsumflow:${target}:${key}` : `lastsumflow:${key}`;
-      const realSumKey = await rclient.getAsync(lastSumKey);
-      if (!realSumKey) {
-        continue;
-      }
-
-      const elements = target ? realSumKey.replace(`${target}:`,'').split(":") : realSumKey.split(":");
-      if (elements.length !== 4) {
-        continue;
-      }
-
-      const begin = elements[2];
-      const end = elements[3];
-
-      const traffic = await flowAggrTool.getXYActivitySumFlowByKey(realSumKey, key, count);
-
-      traffic.sort((a, b) => {
-        return b.count - a.count;
-      });
-
-      systemFlows[key] = {
-        begin,
-        end,
-        activities: traffic
-      }
-    }
-
-    json.systemFlows = systemFlows;
-    return systemFlows;
-  }
   async getCpuProfile() {
     try {
       const name = await rclient.getAsync('platform:profile:active');

@@ -50,6 +50,7 @@ const systemLevelMac = "FF:FF:FF:FF:FF:FF";
 
 const UPSTREAM_SERVER_FILE = FILTER_DIR + "/upstream_server.conf";
 const { isHashDomain } = require('../../util/util.js');
+const dnsHealth = require('../../util/DNSUpstreamHealthCheck.js');
 
 const FILTER_FILE = {
   adblock: FILTER_DIR + "/adblock_filter.conf",
@@ -153,6 +154,8 @@ module.exports = class DNSMASQ {
       // in progress: a slow start on a busy box no longer queues one more start per reload event
       this.startNeedsIptablesUpdate = false
       this.startJob = new scheduler.UpdateJob(this._startJob.bind(this), 5000)
+      // only a start from a network info reload can be skipped, every other caller requests a force
+      this.startGate = new scheduler.ChangeGate("dnsmasq", () => this.startInputs(), () => sysManager.isInputGateOn())
       // dnsmasq reads its lease file only at startup, so a lease record deleted from the file takes
       // effect at the next DHCP restart. Starts true, so the first DHCP check after every FireMain start
       // restarts DHCP whatever the hashes say: dnsmasq then reloads everything from disk, and nothing a
@@ -206,10 +209,11 @@ module.exports = class DNSMASQ {
           });
 
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
+            this.startGate.touch();
             const started = await this.isDNSServiceActive();
             if (started) {
               log.info("sys:network:info is reloaded, schedule refreshing dnsmasq and DNS redirect rules ...");
-              this.scheduleStart();
+              this.startOnNetworkReload();
             }
           })
 
@@ -251,6 +255,28 @@ module.exports = class DNSMASQ {
     this.start(false).catch((err) => {
       log.error("Failed to start dnsmasq", err.message);
     });
+  }
+
+  // like scheduleStart(), but skipped when nothing the start is built on has changed
+  startOnNetworkReload() {
+    this._queueStart(false).catch((err) => {
+      log.error("Failed to start dnsmasq", err.message);
+    });
+  }
+
+  async startInputs() {
+    const macs = sysManager.getLogicInterfaces().concat(Object.values(sysManager.nicinfo || {}))
+      .map(i => i && i.mac_address && i.mac_address.toUpperCase()).filter(Boolean);
+    const defaultWan = sysManager.getDefaultWanInterface();
+    return {
+      mode: this.mode,
+      // ip4_subnets: writeHostsFile() keeps a reservation only if it is inside one of them
+      monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'uuid', 'ip_address', 'ip4_subnets', 'ip6_addresses', 'resolver', 'mac_address']),
+      macs: _.uniq(macs).sort(),
+      defaultWan: { name: defaultWan && defaultWan.name, dns: sysManager.myDefaultDns(), dns6: sysManager.myDefaultDns6() },
+      nameServers: this.getAllDefaultNameServers(),
+      interfaceNameServers: _.cloneDeep(interfaceNameServers)
+    };
   }
 
   async install() {
@@ -557,6 +583,24 @@ module.exports = class DNSMASQ {
     return `rg_${uuid}`;
   }
 
+  _policyDirectiveLine(directive, domain, options, tag) {
+    const line = (d, value) => `${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${d}/${value}$${tag}`;
+    // an empty domain is dnsmasq's no-dots server, which skips block/allow arbitration for single-label names; "#" matches all names
+    const filterDomain = domain === "" ? "#" : domain;
+    switch (options.action) {
+      case "block":
+        return line(filterDomain, BLACK_HOLE_IP);
+      case "allow":
+        return line(filterDomain, "#");
+      case "resolve":
+      case "address":
+        // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
+        return line(domain, options.resolver);
+      default:
+        return null;
+    }
+  }
+
   async cleanUpFilter(type) {
     const file = FILTER_FILE[type];
     log.info("Clean up filter file:", file);
@@ -643,20 +687,9 @@ module.exports = class DNSMASQ {
       for (const domain of domains) {
         if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
           const commonEntries = [];
-          switch (options.action) {
-            case "block":
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$policy_${options.pid}`);
-              break;
-            case "allow":
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$policy_${options.pid}`);
-              break;
-            case "resolve":
-            case "address":
-              // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
-              commonEntries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$policy_${options.pid}`);
-              break;
-            default:
-          }
+          const directiveLine = this._policyDirectiveLine(directive, domain, options, `policy_${options.pid}`);
+          if (directiveLine)
+            commonEntries.push(directiveLine);
           if (!_.isEmpty(options.scope)) {
             // use single config file for all devices configuration
             const entries = [];
@@ -746,20 +779,10 @@ module.exports = class DNSMASQ {
           if (!_.isEmpty(options.parentRgId)) {
             const uuid = options.parentRgId;
             const entries = [];
-            switch (options.action) {
-              case "block":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              case "allow":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              case "resolve":
-              case "address":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$${this._getRuleGroupPolicyTag(uuid)}`);
-                break;
-              // TODO: support "route" for rules in rule group in dnsmasq
-              default:
-            }
+            // TODO: support "route" for rules in rule group in dnsmasq
+            const directiveLine = this._policyDirectiveLine(directive, domain, options, this._getRuleGroupPolicyTag(uuid));
+            if (directiveLine)
+              entries.push(directiveLine);
             const filePath = this._getRuleGroupConfigPath(options.pid, uuid);
             await this.writeConfig(filePath, entries,  options.append);
           }
@@ -775,20 +798,9 @@ module.exports = class DNSMASQ {
             } else {
               entries.push(`mac-address-tag=%FF:FF:FF:FF:FF:FF$policy_${options.pid}&${options.pid}`);
             }
-            switch (options.action) {
-              case "block":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${BLACK_HOLE_IP}$policy_${options.pid}`);
-                break;
-              case "allow":
-              case "bypass":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/#$policy_${options.pid}`);
-                break;
-              case "resolve":
-              case "address":
-                entries.push(`${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${domain}/${options.resolver}$policy_${options.pid}`);
-                break;
-              default:
-            }
+            const directiveLine = this._policyDirectiveLine(directive, domain, options, `policy_${options.pid}`);
+            if (directiveLine)
+              entries.push(directiveLine);
             const filePath = `${FILTER_DIR}/policy_${options.pid}.conf`;
             await this.writeConfig(filePath, entries, options.append);
           } else { // a new way to block without restarting dnsmasq, only for non-scheduling
@@ -2327,16 +2339,26 @@ module.exports = class DNSMASQ {
 
   // a call that finds a run already pending is merged into it and returns without waiting for it
   async start(skipIptablesUpdate) {
+    this.startGate.requestForce();
+    await this._queueStart(skipIptablesUpdate);
+  }
+
+  _queueStart(skipIptablesUpdate) {
     if (!skipIptablesUpdate)
       this.startNeedsIptablesUpdate = true;
-    await this.startJob.exec();
+    return this.startJob.exec();
   }
 
   async _startJob() {
     // read and cleared before the run, so a request that comes in during it is kept for the next one
     const skipIptablesUpdate = !this.startNeedsIptablesUpdate;
     this.startNeedsIptablesUpdate = false;
-    await lock.acquire("LOCK_DNSMASQ_START", async () => {
+    return this.startGate.run(() => this._start(skipIptablesUpdate));
+  }
+
+  // resolves false when the start failed, or left the iptables rules built on older inputs
+  async _start(skipIptablesUpdate) {
+    const ok = await lock.acquire("LOCK_DNSMASQ_START", async () => {
       // 0. update resolv.conf
       // 1. update filter (by default only update filter once per configured interval, unless force is true)
       // 2. start dnsmasq service
@@ -2348,7 +2370,7 @@ module.exports = class DNSMASQ {
         await this.rawStart();
       } catch (err) {
         log.error('Error when raw start dnsmasq', err);
-        return;
+        return false;
       }
 
       if (!skipIptablesUpdate) {
@@ -2361,14 +2383,17 @@ module.exports = class DNSMASQ {
           log.error('Error when add iptables rules', err);
           await this._remove_all_iptables_rules();
           log.error("Dnsmasq start is aborted due to failed to add iptables rules");
-          return;
+          return false;
         }
       }
 
       log.info("DNSMASQ is started successfully");
+      return true;
     }).catch((err) => {
       log.error(`Failed to start dnsmasq`, err.message);
+      return false;
     });
+    return ok && !skipIptablesUpdate;
   }
 
   async stop() {
@@ -2408,36 +2433,13 @@ module.exports = class DNSMASQ {
         return { uuid: intf.uuid || '', resolved: false };
       const intfIP = intf.ip_address;
       const uuid = intf.uuid;
-      let resolved = false;
-      for (const domain of VERIFICATION_DOMAINS) {
-        // if there are 3 verification domains and each takes at most 6 seconds to fail the test, it will take 18 seconds to fail the test on one network interface
-        const digArgs = ['-4', 'A', '+short', '+time=3', '+tries=2', '-p', String(MASQ_PORT), '-b', `${intfIP}#${Constants.PORT_DNS_TEST_SRC}`, `@${intfIP}`, domain];
-        log.debug(`Verifying DNS resolution to ${domain} on ${intfIP} ...`);
-        try {
-          let { stdout, stderr } = await execFile('dig', digArgs);
-          if (!stdout || !stdout.trim().split('\n').some(line => new Address4(line).isValid())) {
-            log.warn(`Error verifying dns resolution to ${domain} on ${intfIP}`, stderr, stdout);
-          } else {
-            log.debug(`DNS resolution succeeds to ${domain} on ${intfIP}`);
-            resolved = true;
-            break;
-          }
-        } catch (err) {
-          // usually fall into catch clause if dns resolution is failed
-          log.error(`Failed to resolve ${domain} on ${intfIP}`, err.stdout, err.stderr);
-          if ((err.stdout && err.stdout.includes('address in use')) 
-            || (err.stderr && err.stderr.includes('address in use'))) {
-            let { stdout: netstatResult } = await execFile("sudo", ["netstat", "-4uanp"]).catch(err => {
-              return { stdout: '' };
-            });
-            netstatResult = netstatResult.split('\n').filter(line => line.includes(`${intfIP}:${Constants.PORT_DNS_TEST_SRC}`)).join('\n');
-            log.error(`Address in use on ${intfIP}. Diagnostic info: netstat=${netstatResult}`);
-          }
-        }
-      }
-      if (!resolved)
-        log.error(`Failed to resolve all domains on ${intfIP}.`);
-      return { uuid, resolved };
+      // if there are 3 verification domains and each takes at most 6 seconds to fail the test, it will take 18 seconds to fail the test on one network interface
+      const result = await dnsHealth.probeServerOverUDP(intfIP, MASQ_PORT, { srcIP: intfIP, domains: VERIFICATION_DOMAINS });
+      if (!result.healthy)
+        log.error(`Failed to resolve all domains on ${intfIP}.`, result.error);
+      else
+        log.debug(`DNS resolution succeeds to ${result.domain} on ${intfIP}`);
+      return { uuid, resolved: result.healthy };
     }));
 
     const result = {};

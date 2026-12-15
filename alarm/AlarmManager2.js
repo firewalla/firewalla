@@ -52,6 +52,10 @@ let instance = null;
 const alarmPendingKey = "alarm_pending";
 const alarmActiveKey = "alarm_active";
 const alarmArchiveKey = "alarm_archive";
+// activated event-only alarms, never archived
+const eventAlarmActiveKey = "event_alarm_active";
+// the zset a query type of loadActiveAlarmsAsync reads, any other type reads the archive
+const queryTypeKeys = { active: alarmActiveKey, event: eventAlarmActiveKey };
 // alarms of the last 30 calendar days are kept on box, today included, same as MSP, i.e. the
 // window begins at midnight of (today - 29 days)
 const ALARM_WINDOW_DAYS = 30;
@@ -59,6 +63,7 @@ const ALARM_WINDOW_DAYS = 30;
 // keys have to outlive that, otherwise a counted alarm would have no data behind it. 2 hours is
 // the largest DST offset in the timezone database
 const ALARM_EXPIRE_SLACK = 2 * 60 * 60;
+const EVENT_WINDOW_DAYS = 14;
 const ExceptionManager = require('./ExceptionManager.js');
 const exceptionManager = new ExceptionManager();
 
@@ -369,6 +374,10 @@ module.exports = class {
   }
 
   async __updateCache(aid) {
+    if (await this.isEventAlarm(aid)) {
+      await this.indexCache.remove(aid);
+      return;
+    }
     const r = await rclient.hmgetAsync(alarmPrefix + aid, 'type', 'aid', 'state', 'alarmTimestamp');
     const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
     if (await rclient.zscoreAsync(alarmArchiveKey, aid) !== null) a.archived = 1;
@@ -416,6 +425,14 @@ module.exports = class {
     return false;
   }
 
+  // a pending alarm can be activated as an event while a cache fill runs, after __updateCache
+  // already removed it. Nothing is awaited between the check and the add, so a later activation's
+  // removal still lands after this add
+  async _addLoadedToCache(a, data) {
+    if (data.pendingAlarmIDs.includes(a.aid) && await this.isEventAlarm(a.aid)) return;
+    await this.indexCache.add(a);
+  }
+
   async _syncUnseenAlarmCache() {
     // only check alarms not been cached
     const data = await this.loadAlarmIDs();
@@ -434,7 +451,7 @@ module.exports = class {
       }
       const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
       if (data.archivedAlarmIDs.indexOf(r[1]) >= 0) a.archived = 1;
-      await this.indexCache.add(a);
+      await this._addLoadedToCache(a, data);
     }
   }
 
@@ -471,7 +488,7 @@ module.exports = class {
           const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
           // archived alarms need additional mark
           if (data.archivedAlarmIDs.indexOf(r[1]) >= 0) a.archived = 1;
-          await this.indexCache.add(a);
+          await this._addLoadedToCache(a, data);
         }
         this.indexCache._disabled = 0;
         log.info(`Refresh alarm index ${this.indexCache.length()} items finished in ${Math.floor(Date.now()-start)/1000} (io ${rs_rt}) seconds (approximate size ${this.indexCache.size()} bytes)`)
@@ -746,7 +763,7 @@ module.exports = class {
     if (!alarm) {
       throw new Error(`Invalid alarm id: ${alarmID}`)
     }
-    if (matchAll) {
+    if (matchAll && !await this.isEventAlarm(alarm.aid)) {
       const relatedAlarmIds = await this.loadRelatedAlarms(alarm, userInput);
       for (const aid of relatedAlarmIds) {
         await this.archiveAlarm(aid)
@@ -797,9 +814,11 @@ module.exports = class {
     return { basic: alarmCopy, extended: extendedInfo };
   }
 
-  async saveAlarm(alarm) {
+  // eventOnly: whether the alarm gets the event TTL, decided from the alarm itself by default
+  async saveAlarm(alarm, eventOnly, keepExpiry) {
     if (!(alarm instanceof Alarm.Alarm)) alarm = this.jsonToAlarm(alarm)
     if (!alarm) return
+    if (eventOnly === undefined) eventOnly = alarm.isEventOnly()
     // covnert to string to make it consistent
     if (!alarm.aid) alarm.aid = await this.getNextID() + ""
 
@@ -827,8 +846,9 @@ module.exports = class {
 
     await rclient.hmsetAsync(alarmKey, basic)
 
-    let expiring = (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS) + ALARM_EXPIRE_SLACK;  // a month
-    await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
+    let expiring = (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;  // a month, 14 days for an event
+    if (!keepExpiry)
+      await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
 
     // add extended info, extended info are optional
     (async () => {
@@ -836,7 +856,8 @@ module.exports = class {
       // if there is any extended info
       if (Object.keys(extended).length !== 0 && extended.constructor === Object) {
         await rclient.hmsetAsync(extendedAlarmKey, extended);
-        await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
+        if (!keepExpiry)
+          await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
       }
 
     })().catch((err) => {
@@ -857,6 +878,7 @@ module.exports = class {
   async removeAlarmAsync(alarmID) {
     await rclient.zremAsync(alarmPendingKey, alarmID);
     await rclient.zremAsync(alarmArchiveKey, alarmID);
+    await rclient.zremAsync(eventAlarmActiveKey, alarmID);
     await this.removeFromActiveQueueAsync(alarmID);
     await this.deleteExtendedAlarm(alarmID);
     await rclient.unlinkAsync(alarmPrefix + alarmID);
@@ -866,7 +888,7 @@ module.exports = class {
   // macs: a mac or guid, or an array of them
   async deleteMacRelatedAlarms(macs) {
     const macSet = new Set([].concat(macs).map(mac => mac.toUpperCase()))
-    let alarms = await this.loadRecentAlarmsAsync(60 * 60 * 24 * 7);
+    let alarms = await this.loadRecentAlarmsAsync(60 * 60 * 24 * 7, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey]);
     let related = alarms
       .filter(alarm => _.isString(alarm['p.device.mac']) &&
         macSet.has(alarm['p.device.mac'].toUpperCase()))
@@ -874,6 +896,7 @@ module.exports = class {
 
     if (related.length) {
       await rclient.zremAsync(alarmActiveKey, related);
+      await rclient.zremAsync(eventAlarmActiveKey, related);
       await rclient.unlinkAsync(related.map(id => alarmDetailPrefix + id));
       await rclient.unlinkAsync(related.map(id => alarmPrefix + id));
       pclient.publishAsync("alarm:removeCache", JSON.stringify({aids:related}));
@@ -885,7 +908,7 @@ module.exports = class {
     let duration = profile && profile.cooldown || alarm.getExpirationTime() || 15 * 60; // 15 minutes
     log.debug('dedup', duration, profile)
 
-    const existingAlarms = await this.loadRecentAlarmsAsync(duration)
+    const existingAlarms = await this.loadRecentAlarmsAsync(duration, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey])
 
     let dups = existingAlarms
       .filter((a) => a != null && alarm.isDup(a));
@@ -1042,7 +1065,8 @@ module.exports = class {
     try {
       alarm['applyTimestamp'] = Date.now()/1000;
       alarm['type'] = orig_alarm.type;
-      await this.saveAlarm(alarm);
+      // a partial update, so the stored alarm decides the TTL
+      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly(), true);
     } catch (err) {
       log.warn('fail to save alarm changes', alarm, err.message);
     }
@@ -1230,14 +1254,14 @@ module.exports = class {
     return alarmID
   }
 
-  async _activateAlarm(alarm, unarchive = false) {
+  async _activateAlarm(alarm, unarchive = false, key = alarmActiveKey) {
     let score = parseFloat(alarm.alarmTimestamp) || new Date() / 1000;
     if (unarchive) {
       await rclient.zremAsync(alarmArchiveKey, alarm.aid);
     }
     return await rclient.multi()
       .zrem(alarmPendingKey, alarm.aid)
-      .zadd(alarmActiveKey, 'NX', score, alarm.aid)
+      .zadd(key, 'NX', score, alarm.aid)
       .execAsync();
   }
 
@@ -1270,9 +1294,11 @@ module.exports = class {
 
     const orig_alarm = await rclient.hgetallAsync(alarmKey);
     alarm = Object.assign({}, orig_alarm, alarm);
-    const result  = await this._activateAlarm(alarm, unarchive);
+    const alarmObj = this.jsonToAlarm(alarm);
+    const eventOnly = alarmObj.isEventOnly();
+    const result  = await this._activateAlarm(alarm, unarchive, eventOnly ? eventAlarmActiveKey : alarmActiveKey);
     pclient.publishAsync("alarm:updateCache", JSON.stringify({aid:alarm.aid}));
-    // result[1] is the reply of `zadd alarm_active NX`, 1 only when the alarm actually entered the active queue.
+    // result[1] is the reply of `zadd NX`, 1 only when the alarm actually entered the active or event queue.
     const activated = result && result[1] == 1;
     const mspDecided = _.get(options, 'origin.state') == Constants.ST_PENDING && options['p.msp.decision'] != 'timeout';
     if (activated && !mspDecided) {
@@ -1295,7 +1321,7 @@ module.exports = class {
       }
     }
     // record security alarm count on hostInfo
-    if (alarm['p.device.mac'] && Alarm.isSecurityAlarm(alarm.type)) {
+    if (!eventOnly && alarm['p.device.mac'] && Alarm.isSecurityAlarm(alarm.type)) {
       const mac = alarm['p.device.mac'].toUpperCase();
       try {
         await hostTool.incrFieldInMAC(mac, 'security_alarm', 1);
@@ -1332,17 +1358,16 @@ module.exports = class {
     } catch (err) {
       log.error('Failed on alarm autoblock', err)
     } finally {
-      this.notifAlarm(alarm.aid);
+      if (alarmObj.shouldNotify())
+        this.notifAlarm(alarm.aid);
     }
   }
 
   async _addActionEvent(alarm) {
-    const proto = Alarm.mapping[alarm.type];
-    if (!proto || proto.toActionEvent === Alarm.Alarm.prototype.toActionEvent)
+    const a = this.jsonToAlarm(alarm);
+    if (!a || !a.shouldGenerateEvent())
       return;
-    const event = this.jsonToAlarm(alarm).toActionEvent();
-    if (!event)
-      return;
+    const event = a.toActionEvent();
     // one event per alarm, an MSP re-decision re-activates the same aid
     if (await rclient.hsetnxAsync(alarmPrefix + alarm.aid, 'eventLogged', 1) != 1)
       return;
@@ -1429,6 +1454,7 @@ module.exports = class {
       }
 
       for (const key of Object.keys(obj)) {
+        if (obj.isRawStringKey(key)) continue;
         const value = obj[key];
         // try to convert string of JSON object/array to JSON format
         if (_.isString(value) && (validator.isJSON(value) || value === "undefined")) {
@@ -1438,6 +1464,8 @@ module.exports = class {
             else
               obj[key] = JSON.parse(value);
           } catch (err) { log.warn("fail to convert to alarm, key", key, err.message) }
+        } else if (_.isString(value) && Alarm.numberKeys.has(key)) {
+          obj[key] = Number(value);
         }
       }
       return obj;
@@ -1577,7 +1605,7 @@ module.exports = class {
     return alarms;
   }
 
-  async loadRecentAlarmsAsync(duration) {
+  async loadRecentAlarmsAsync(duration, keys = [alarmPendingKey, alarmActiveKey]) {
     duration = duration || 10 * 60;
 
     let scoreMax = new Date() / 1000 + 1;
@@ -1589,28 +1617,17 @@ module.exports = class {
     }
 
     let recentResults = [];
-    let alarmIDs, results;
 
-    try {
-      alarmIDs = await rclient.zrevrangebyscoreAsync(alarmPendingKey, scoreMax, scoreMin);
-      results = await this.idsToAlarmsAsync(alarmIDs);
-      if (results) {
-        results = results.filter((a) => a != null);
-        recentResults = recentResults.concat(results);
+    for (const key of keys) {
+      try {
+        const alarmIDs = await rclient.zrevrangebyscoreAsync(key, scoreMax, scoreMin);
+        const results = await this.idsToAlarmsAsync(alarmIDs);
+        if (results) {
+          recentResults = recentResults.concat(results.filter((a) => a != null));
+        }
+      } catch (err) {
+        log.warn(`cannot get alarms from ${key}`, err.message);
       }
-    } catch (err) {
-      log.warn("cannot get pending alarms", err.message);
-    }
-
-    try {
-      alarmIDs = await rclient.zrevrangebyscoreAsync(alarmActiveKey, scoreMax, scoreMin);
-      results = await this.idsToAlarmsAsync(alarmIDs);
-      if (results) {
-        results = results.filter((a) => a != null);
-        recentResults = recentResults.concat(results);
-      }
-    } catch (err) {
-      log.warn("cannot get active alarms", err.message);
     }
     return recentResults;
   }
@@ -1651,7 +1668,14 @@ module.exports = class {
     return alarms
   }
 
+  // membership rather than the class decides, so an alarm activated before it became event-only still archives
+  async isEventAlarm(alarmID) {
+    return await rclient.zscoreAsync(eventAlarmActiveKey, alarmID) !== null;
+  }
+
+  // an event stays in its own zset, results set on it included
   async archiveAlarm(alarmID) {
+    if (await this.isEventAlarm(alarmID)) return;
     const result = await rclient.multi()
       .zrem(alarmActiveKey, alarmID)
       .zadd(alarmArchiveKey, 'nx', new Date() / 1000, alarmID)
@@ -1662,7 +1686,8 @@ module.exports = class {
 
   async archiveAlarmByExceptionAsync(exceptionID) {
     const exception = await exceptionManager.getException(exceptionID);
-    const alarms = await this.findSimilarAlarmsByException(exception);
+    // only archives, which an event never is, so a result there would only keep it from a later block or mute
+    const alarms = await this.findSimilarAlarmsByException(exception, undefined, false);
     for (const alarm of alarms) {
       // not a block or an allow, so resultRefOf leaves it alone
       await this.resolveAlarm(alarm, { result: 'archiveByException', ref: 'result_exception', refId: exception.eid });
@@ -1720,6 +1745,19 @@ module.exports = class {
 
   async getActiveAlarmCount(beginTs = this.getAlarmWindowBeginTs()) {
     return rclient.zcountAsync(alarmActiveKey, beginTs, '+inf');
+  }
+
+  getEventExpires() {
+    return fConfig.sensors.OldDataCleanSensor.alarm.eventExpires || 24 * 60 * 60 * EVENT_WINDOW_DAYS;
+  }
+
+  // the calendar days an event is kept, same as its TTL
+  getEventAlarmWindowBeginTs() {
+    return this.getAlarmWindowBeginTs(Math.round(this.getEventExpires() / 86400));
+  }
+
+  async getEventAlarmCount(beginTs = this.getEventAlarmWindowBeginTs()) {
+    return rclient.zcountAsync(eventAlarmActiveKey, beginTs, '+inf');
   }
 
   async getPendingAlarmCount(beginTs = this.getAlarmWindowBeginTs()) {
@@ -1796,17 +1834,20 @@ module.exports = class {
     ({ count = 50, ts = Date.now() / 1000, ts2, asc = false, type = 'active', filters, withDetails = false } = options);
 
     // ts2 is the other end of the query window, default to the begin of the last 30 days in
-    // calendar date, so that alarms returned are consistent with alarm counts in init data
-    ts2 = !_.isNil(ts2) && !isNaN(ts2) ? Number(ts2) : (asc ? Infinity : this.getAlarmWindowBeginTs());
+    // calendar date (the event window for events), so that alarms returned are consistent
+    // with alarm counts in init data
+    const windowBeginTs = type == 'event' ? this.getEventAlarmWindowBeginTs() : this.getAlarmWindowBeginTs();
+    ts2 = !_.isNil(ts2) && !isNaN(ts2) ? Number(ts2) : (asc ? Infinity : windowBeginTs);
     const scoreBound = _.isFinite(ts2) ? ts2 : (asc ? '+inf' : '-inf');
 
     let ids;
-    if (filters && this.indexCache._disabled != 1 && !await this._fallbackAlarmCache(filters.types)) {
+    // the index cache never holds events
+    if (filters && type != 'event' && this.indexCache._disabled != 1 && !await this._fallbackAlarmCache(filters.types)) {
       log.debug("query from cache, cached keys", this.indexCache.keys());
       ids = this._queryCachedAlarmIds(count, ts, asc, type, filters, ts2);
     } else {
       log.debug(`query from redis, cache fallback ${this.indexCache.keys()} disabled ${this.indexCache._disabled}` );
-      let key = type == 'active' ? alarmActiveKey : alarmArchiveKey;
+      const key = queryTypeKeys[type] || alarmArchiveKey;
       let query = asc ?
         rclient.zrangebyscoreAsync(key, '(' + ts, scoreBound, 'limit', 0, count) :
         rclient.zrevrangebyscoreAsync(key, '(' + ts, scoreBound, 'limit', 0, count);
@@ -1846,8 +1887,17 @@ module.exports = class {
 
   // }
 
+  // the alarms a rule is compared against: the latest active alarms and events. Resolving one archives
+  // a regular alarm, archiveAlarm leaves an event in place
+  async loadSimilarCandidates(withEvents = true) {
+    const active = await this.loadActiveAlarmsAsync(200);
+    if (!withEvents) return active;
+    const events = await this.loadActiveAlarmsAsync({ count: 200, type: 'event' });
+    return active.concat(events);
+  }
+
   async findSimilarAlarmsByPolicy(policy) {
-    let alarms = await this.loadActiveAlarmsAsync(200); // load 200 alarms for comparison
+    let alarms = await this.loadSimilarCandidates();
     return alarms.filter((alarm) => {
       if (alarm.result && alarm.result !== "") {
         return false
@@ -1908,8 +1958,8 @@ module.exports = class {
     return { policy, alreadyExists }
   }
 
-  async findSimilarAlarmsByException(exception, curAlarmID) {
-    let alarms = await this.loadActiveAlarmsAsync(200);
+  async findSimilarAlarmsByException(exception, curAlarmID, withEvents = true) {
+    let alarms = await this.loadSimilarCandidates(withEvents);
     return alarms.filter((alarm) => {
       if (alarm.aid === curAlarmID) {
         return false // ignore current alarm id, since it's already blocked
@@ -2385,6 +2435,8 @@ module.exports = class {
     const ignoreAlarmTypes = ['ALARM_SCREEN_TIME', 'ALARM_DUAL_WAN', 'ALARM_VPN_CLIENT_CONNECTION'];
     if (ignoreAlarmTypes.includes(alarm.type)) return alarm;
     let deviceIP = alarm["p.device.ip"];
+    // a box-level MSP alarm has no device
+    if (alarm.type === "ALARM_CUSTOMIZED_MSP" && !deviceIP) return alarm;
     if (!deviceIP) {
       throw new Error("requiring p.device.ip");
     }
@@ -2663,6 +2715,10 @@ module.exports = class {
               i_type = userInput.type;
               i_target = userInput.target;
               break;
+            case "mspExtType":
+              i_type = "mspExtType";
+              i_target = alarm["p.msp.ext.type"];
+              break;
             default:
               break
           }
@@ -2694,6 +2750,10 @@ module.exports = class {
         e["p.device.mac"] = alarm["p.device.mac"];
         e["target_name"] = alarm["p.device.name"];
         e["target_ip"] = alarm["p.device.ip"];
+        break;
+      case "mspExtType":
+        e["p.msp.ext.type"] = i_target;
+        e["target_name"] = i_target;
         break;
       case "acaType":
         e["p.aca.type"] = alarm["p.aca.type"];

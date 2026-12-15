@@ -33,6 +33,7 @@ const { apIpInDeviceSubnet } = require('./apAddr.js');
 const { execFile } = require('child-process-promise');
 const net = require('net');
 const LRU = require('lru-cache');
+const { getPeerIP } = require('../lib/clientIP.js');
 
 
 const hostManager = new HostManager();
@@ -80,14 +81,6 @@ async function getBondInfo() {
 
 // cache of topology info (device + hops + topologyError) keyed by device IP, latency excluded
 const topologyCache = new LRU({ max: 20, maxAge: 60 * 1000 }); // 1 minute
-
-function getClientIP(req) {
-  let ip = req.connection && req.connection.remoteAddress;
-  if (ip && ip.startsWith('::ffff:')) {
-    ip = ip.substring(7);
-  }
-  return ip;
-}
 
 // "1.2.3.4:5678" -> "1.2.3.4", "[::1]:5678" -> "::1" (endpoint format used by both
 // `wg/awg show <intf> endpoints` and the OpenVPN management interface's "Real Address").
@@ -288,7 +281,7 @@ async function buildTopology(target) {
 }
 
 router.get('/', async (req, res) => {
-  let target = getClientIP(req);
+  let target = getPeerIP(req);
 
   if (req.query && req.query.ip) {
     if (firewalla.isDevelopmentVersion()) {
