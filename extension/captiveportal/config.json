@@ -1,6 +1,6 @@
 {
   "port": 8890,
-  "fwapc": "http://127.0.0.1:8841",
+  "api": "http://127.0.0.1:8834",
   "successSeconds": 5,
   "page": {
     "title": "Wi-Fi access",

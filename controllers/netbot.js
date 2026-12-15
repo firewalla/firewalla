@@ -4497,7 +4497,9 @@ class netBot extends ControllerBot {
                 let syncToMspDefaultVal = aplt != "web" && aplt != "msp";
                 if (msg.data.item == "ping")
                   syncToMspDefaultVal = false;
-                const syncToMsp = _.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal;
+                // a guest login the captive portal page server reports on the box is no app operation,
+                // and carries the guest's MAC and IP: never synced, whatever the caller asks
+                const syncToMsp = msg.data.item != "captivePortal:login" && (_.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal);
                 if (syncToMsp) {
                   const gs = sl.getSensor('GuardianSensor');
                   if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {
