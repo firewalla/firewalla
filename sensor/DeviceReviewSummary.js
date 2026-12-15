@@ -69,8 +69,8 @@ class DeviceReviewSummary {
     const listed = this.pickDestinations(rows, namedDestinations, settings.topCount);
     this.hideOwnRouter(listed.destinations);
 
-    // 4. Every line the LLM may give a verdict on gets an id
-    const signals = this.numberSignals(findingPick.findings, alarms, heldBack, listed.destinations, deviceType);
+    // 4. Every line the LLM may give a verdict on gets an id; the rest is context
+    const signals = await this.numberSignals(findingPick.findings, alarms, heldBack, listed.destinations, deviceType);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -236,32 +236,43 @@ class DeviceReviewSummary {
     return rows;
   }
 
-  // gives every signal an id the LLM answers by, and returns what the box knows behind each id:
-  // the pattern its verdict is kept under, what kind of line it is, and the destination it is about, if any
-  numberSignals(findings, alarms, heldBack, destinations, deviceType) {
+  // gives an id to every line the LLM may give a verdict on, and returns what the box knows behind each id:
+  // the pattern its verdict is kept under, what kind of line it is, and the destination it is about, if any.
+  // A finding or an alarm without an id is only context for the LLM.
+  async numberSignals(findings, alarms, heldBack, destinations, deviceType) {
     const signals = new Map();
     let count = 0;
     for (const finding of findings) {
+      const pattern = aiVerdictStore.patternOfFinding(finding, deviceType);
+      const judged = await aiVerdictStore.peek(pattern);
+      if (judged) {
+        finding.judged = judged;
+      }
+      // a verdict is only looked up before an alarm, so one on a finding the rules record or drop would never be used;
+      // and a real verdict stands, noise cannot replace it
+      if (finding.action !== 'alarm' || judged === 'real') {
+        continue;
+      }
       count++;
       finding.id = `s${count}`;
-      signals.set(finding.id, {
-        kind: 'finding',
-        pattern: aiVerdictStore.patternOfFinding(finding, deviceType),
-        dest: finding.domain || finding.dst || null,
-      });
+      signals.set(finding.id, { kind: 'finding', pattern: pattern, dest: finding.domain || finding.dst || null });
     }
     for (const alarm of alarms) {
-      // an ACA alarm is one of the findings above, which already has an id
+      // an ACA alarm is one of the findings above
       if (alarm.type === 'ALARM_ACA') {
+        continue;
+      }
+      const pattern = aiVerdictStore.patternOfAlarm(alarm, deviceType);
+      const judged = await aiVerdictStore.peek(pattern);
+      if (judged) {
+        alarm.judged = judged;
+      }
+      if (judged === 'real') {
         continue;
       }
       count++;
       alarm.id = `s${count}`;
-      signals.set(alarm.id, {
-        kind: 'alarm',
-        pattern: aiVerdictStore.patternOfAlarm(alarm, deviceType),
-        dest: alarm['p.dest.name'] || alarm['p.dest.ip'] || null,
-      });
+      signals.set(alarm.id, { kind: 'alarm', pattern: pattern, dest: alarm['p.dest.name'] || alarm['p.dest.ip'] || null });
     }
     for (const row of heldBack) {
       count++;

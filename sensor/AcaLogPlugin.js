@@ -99,11 +99,12 @@ class AcaLogPlugin extends Sensor {
     await this.addLearnedInfo(context);
     await this.addCloudInfo(context);
 
-    // 2. Update device summary
-    await this.updateDeviceSummary(context);
-
-    // 3. Decide by rules
+    // 2. Decide by rules
     const rule = this.findRule(context);
+
+    // 3. Update device summary
+    await this.updateDeviceSummary(context, rule);
+
     if (!rule || rule.action === 'drop') {
       return;
     }
@@ -255,12 +256,18 @@ class AcaLogPlugin extends Sensor {
   }
 
   // Keeps every finding of the device for a day, whatever the rules decide, and puts the recent kinds in context.summary
-  async updateDeviceSummary(context) {
+  async updateDeviceSummary(context, rule) {
     const finding = context.finding;
     const key = `${RECENT_FINDINGS_KEY_PREFIX}${context.device.id}`;
+    // what the rules do with a finding of this kind, so the device review knows which ones the LLM is asked about before an alarm
+    let action = 'drop';
+    if (rule) {
+      action = rule.action;
+    }
     const entry = _.omitBy({
       ts: finding.ts,
       type: finding.type,
+      action: action,
       msg: finding.msg,
       dst: finding.dst,
       dst_p: finding.dst_p,

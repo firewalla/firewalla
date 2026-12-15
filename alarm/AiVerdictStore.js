@@ -82,6 +82,11 @@ class AiVerdictStore {
     return { value: saved.verdict, reason: saved.reason, hits: hits };
   }
 
+  // 'real', 'noise' or null, without counting it as used
+  async peek(pattern) {
+    return rclient.hgetAsync(`${VERDICT_KEY_PREFIX}${pattern}`, 'verdict');
+  }
+
   // returns the verdict that now stands for the pattern; askedBy is the kind of question that gave it
   async save(pattern, verdict, askedBy) {
     if (verdict.value === 'noise' && !this.canKeepNoise(pattern)) {

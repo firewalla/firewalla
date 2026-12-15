@@ -54,6 +54,10 @@ function alarmInput() {
 const memoryStore = { hashes: new Map(), suppressed: [], originals: {} };
 const memoryMethods = {
   hgetallAsync: async (key) => memoryStore.hashes.get(key) || null,
+  hgetAsync: async (key, field) => {
+    const hash = memoryStore.hashes.get(key);
+    return hash && hash[field] !== undefined ? hash[field] : null;
+  },
   hmsetAsync: async (key, ...pairs) => {
     const hash = memoryStore.hashes.get(key) || {};
     for (let i = 0; i < pairs.length; i += 2) {
@@ -460,8 +464,8 @@ describe('AiAdvisor', function () {
     // what the box knows behind the ids of one NAS's signals, as the summary builder numbers them
     function reviewSignals() {
       const findings = [
-        { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
-        { type: 'fan_out' },
+        { type: 'c2_destination', action: 'alarm', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
+        { type: 'fan_out', action: 'alarm' },
       ];
       const alarms = [
         { type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.ip': '198.51.100.7', 'p.dest.port': 443 },
@@ -502,7 +506,7 @@ describe('AiAdvisor', function () {
         { id: 's9', verdict: 'real', reason: 'no such signal' },
         { id: 's1', verdict: 'harmless' },
         'nonsense',
-      ], reviewSignals(), settings);
+      ], await reviewSignals(), settings);
       expect(counts).to.eql({ kept: 2, shown: 0 });
       expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').verdict).to.equal('noise');
       expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').by).to.equal('device_review');
@@ -517,7 +521,7 @@ describe('AiAdvisor', function () {
         { id: 's1', verdict: 'real', reason: 'a NAS reaching a tunnel service', severity: 'high' },
         { id: 's2', verdict: 'real', reason: 'the NAS swept the LAN' },
         { id: 's5', verdict: 'real', reason: 'steady uploads to an address nobody can name', severity: 'medium' },
-      ], reviewSignals(), settings);
+      ], await reviewSignals(), settings);
       expect(counts).to.eql({ kept: 3, shown: 3 });
       expect(shown[0]).to.eql({
         dest: 'relay.example.net', message: 'a NAS reaching a tunnel service', severity: 'high',
@@ -535,17 +539,44 @@ describe('AiAdvisor', function () {
       expect(JSON.parse(history['198.51.100.9']).what).to.equal('steady uploads to an address nobody can name');
     });
 
-    it('gives the router itself no id to be called real by', () => {
-      const signals = reviewSignals();
+    it('gives the router itself no id to be called real by', async () => {
+      const signals = await reviewSignals();
       expect(Array.from(signals.keys())).to.eql(['s1', 's2', 's3', 's4', 's5']);
       expect(signals.get('s5')).to.eql({ kind: 'destination', pattern: 'REVIEW||198.51.100.9||nas', dest: '198.51.100.9' });
+    });
+
+    it('gives an id only where a verdict would be used, and shows what was judged before', async () => {
+      await aiVerdictStore.save('ALARM_ACA|exec_download|203.0.113.80|80|nas', { value: 'real', reason: 'x' }, 'aca_judge');
+      await aiVerdictStore.save('ALARM_ACA|dns_bypass|dns.example.com|443|nas', { value: 'noise', reason: 'x' }, 'aca_judge');
+      await aiVerdictStore.save('ALARM_INTEL||cdn.example.org|443|nas', { value: 'real', reason: 'x' }, 'alarm_judge');
+      const findings = [
+        // the rules only record or drop these, so nothing would ever look a verdict on them up
+        { type: 'beacon', action: 'event', dst: '198.51.100.7', dst_p: 8443 },
+        { type: 'tls_fingerprint', action: 'drop', domain: 'edge.example.com', dst_p: 443 },
+        // judged real before: it stands, so there is nothing left to say
+        { type: 'exec_download', action: 'alarm', dst: '203.0.113.80', dst_p: 80 },
+        // judged noise before: the review may overrule it
+        { type: 'dns_bypass', action: 'alarm', domain: 'dns.example.com', dst_p: 443 },
+        // never judged, and the rules alarm on it
+        { type: 'c2_destination', action: 'alarm', domain: 'relay.example.net', dst_p: 443 },
+      ];
+      const alarms = [
+        { type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.port': 443 },
+        { type: 'ALARM_INTEL', 'p.dest.name': 'new.example.org', 'p.dest.port': 443 },
+      ];
+      const signals = await deviceReviewSummary.numberSignals(findings, alarms, [], [], 'nas');
+      expect(findings.map((finding) => finding.id)).to.eql([undefined, undefined, undefined, 's1', 's2']);
+      expect(findings.map((finding) => finding.judged)).to.eql([undefined, undefined, 'real', 'noise', undefined]);
+      expect(alarms.map((alarm) => alarm.id)).to.eql([undefined, 's3']);
+      expect(alarms[0].judged).to.equal('real');
+      expect(signals.size).to.equal(3);
     });
 
     it('lets the ACA judge and the alarm judge reuse the review verdicts without asking', async () => {
       await plugin.applySignalVerdicts(host, [
         { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
         { id: 's3', verdict: 'real', reason: 'it serves malware' },
-      ], reviewSignals(), settings);
+      ], await reviewSignals(), settings);
       const otherNas = {
         finding: { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.9', dst_p: 443 },
         device: { id: 'AA:BB:CC:00:00:09', type: 'nas', alarmFields: {} },
@@ -562,7 +593,7 @@ describe('AiAdvisor', function () {
 
     it('overrules what an earlier judge held back, and shows the owner what was kept from them', async () => {
       await aiVerdictStore.save(heldBackPattern, { value: 'noise', reason: 'looked harmless' }, 'alarm_judge');
-      await plugin.applySignalVerdicts(host, [{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }], reviewSignals(), settings);
+      await plugin.applySignalVerdicts(host, [{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }], await reviewSignals(), settings);
       expect(savedVerdict(heldBackPattern).verdict).to.equal('real');
       expect(shown).to.have.lengthOf(1);
       expect(shown[0].dest).to.equal('old.example.com');
@@ -645,12 +676,20 @@ describe('DeviceReviewSummary signals', function () {
     aiVerdictStore.getHeldBack = originals.getHeldBack;
   });
 
-  it('gives every finding, alarm, held-back signal and destination its own id, except an ACA alarm', () => {
-    const findings = [{ type: 'beacon' }, { type: 'exec_download' }];
+  it('gives every finding the rules alarm on, alarm, held-back signal and destination its own id, except an ACA alarm', async () => {
+    const findings = [{ type: 'beacon', action: 'alarm' }, { type: 'exec_download', action: 'alarm' }];
     const alarms = [{ type: 'ALARM_ACA' }, { type: 'ALARM_INTEL' }];
     const heldBack = [{ pattern: 'ALARM_INTEL||a.example.com|443|nas' }];
     const destinations = [{ dest: 'cdn.example.org' }];
-    const signals = deviceReviewSummary.numberSignals(findings, alarms, heldBack, destinations, 'nas');
+    const hgetAsync = rclient.hgetAsync;
+    // no verdict on the box for any of them
+    rclient.hgetAsync = async () => null;
+    let signals = null;
+    try {
+      signals = await deviceReviewSummary.numberSignals(findings, alarms, heldBack, destinations, 'nas');
+    } finally {
+      rclient.hgetAsync = hgetAsync;
+    }
     expect(findings.map((finding) => finding.id)).to.eql(['s1', 's2']);
     expect(alarms[0]).to.not.have.property('id');
     expect(alarms[1].id).to.equal('s3');
