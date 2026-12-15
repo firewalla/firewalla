@@ -310,6 +310,68 @@ describe('Test priorityCompare', function(){
   });
 });
 
+describe('Test which rules cover an alarm', function(){
+  this.timeout(30000);
+
+  const mac = 'AA:BB:CC:DD:EE:FF';
+  const pm2 = new PolicyManager2();
+  const origLoad = pm2.loadActivePoliciesAsync;
+  let rules = [];
+
+  before(() => { pm2.loadActivePoliciesAsync = async () => rules; });
+  after(() => { pm2.loadActivePoliciesAsync = origLoad; });
+
+  const intelAlarm = () => new Alarm.IntelAlarm(1648018597, '192.168.1.10', 'major', {
+    'p.device.mac': mac, 'p.dest.name': 'example.com', 'p.dest.ip': '1.2.3.4', 'p.dest.category': 'intel',
+  });
+  const uploadAlarm = () => new Alarm.AbnormalUploadAlarm(1648018597, '192.168.1.10', '1.2.3.4', {
+    'p.device.mac': mac, 'p.dest.ip': '1.2.3.4',
+  });
+  const dapDeviceBlock = new Policy({ pid: '201', type: 'mac', target: mac, action: 'block', seq: 3, purpose: 'dap' });
+  const dapAllow = new Policy({ pid: '202', type: 'category', target: 'dap_aabbccddeeff', action: 'allow', scope: [mac], seq: 3, purpose: 'dap' });
+  const blockInternet = new Policy({ pid: '203', type: 'mac', target: mac, action: 'block' });
+  const autoBlock = new Policy({
+    pid: '204', type: 'dns', target: 'example.com', action: 'block', alarm_type: 'ALARM_INTEL', method: 'auto', category: 'intel',
+  });
+  const userDomainAllow = new Policy({ pid: '205', type: 'dns', target: 'example.com', action: 'allow' });
+
+  it('does not let a DAP device block cover an intel alarm', async () => {
+    rules = [dapAllow, dapDeviceBlock];
+    expect(await pm2.match(intelAlarm())).to.be.false;
+  });
+
+  it('does not let a REG block internet rule cover an intel alarm', async () => {
+    rules = [blockInternet];
+    expect(await pm2.match(intelAlarm())).to.be.false;
+  });
+
+  it('still lets a HI rule on the same target cover an intel alarm', async () => {
+    rules = [dapDeviceBlock, autoBlock];
+    expect(await pm2.match(intelAlarm())).to.be.true;
+  });
+
+  it('still lets a user allow on the target cover an intel alarm', async () => {
+    rules = [dapDeviceBlock, userDomainAllow];
+    expect(await pm2.match(intelAlarm())).to.be.true;
+  });
+
+  it('does not let a DNS-only fastdns rule outrank a device allow for an intel alarm', async () => {
+    // a dnsmasq_only rule leaves a direct IP connection open; the alarm must still reach the full IP block
+    const fastdns = new Policy({
+      pid: '206', type: 'dns', target: 'example.com', action: 'block', dnsmasq_only: 'true',
+      alarm_type: 'ALARM_INTEL', method: 'auto', category: 'intel', blockby: 'fastdns',
+    });
+    const deviceAllow = new Policy({ pid: '207', type: 'mac', target: mac, action: 'allow' });
+    rules = [fastdns, deviceAllow];
+    expect(await pm2.match(intelAlarm())).to.be.false;
+  });
+
+  it('keeps a device block covering alarms other than intel', async () => {
+    rules = [dapDeviceBlock];
+    expect(await pm2.match(uploadAlarm())).to.be.true;
+  });
+});
+
 describe('Test policy filter', function(){
   this.timeout(30000);
 

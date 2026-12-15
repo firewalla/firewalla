@@ -34,6 +34,7 @@ const HostManager = require("../net2/HostManager.js");
 const hostManager = new HostManager();
 
 const _ = require('lodash')
+const scheduler = require('../util/scheduler.js');
 
 const lastProcessTimeMap = {};
 
@@ -52,7 +53,7 @@ class BonjourSensor extends Sensor {
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
-    this.reloadTask = setTimeout(() => {
+    this.reloadTask = setTimeout(() => this.reloadGate.run(() => {
       // remove old bonjour listeners
       if (this.startTask)
         clearTimeout(this.startTask);
@@ -69,9 +70,7 @@ class BonjourSensor extends Sensor {
 
       // do not initialize bonjour if there is no interface with IP address
       // otherwise dgram.addMembership will emit error and crash the process
-      const ifaceIPs = _.uniq(sysManager.getMonitoringInterfaces()
-        .filter(i => i.ip_address && !['wg', 'awg', 'tun'].some(vpnPrefix => i.name.startsWith(vpnPrefix)))
-        .map(i => i.ip_address));
+      const ifaceIPs = _.uniq(this.listenIntfs().filter(i => i.ip_address).map(i => i.ip_address));
       if (ifaceIPs.length == 0)
         return;
 
@@ -156,7 +155,18 @@ class BonjourSensor extends Sensor {
           listener.browser.start();
         }
       }, 1000 * 10);
-    }, 5000);
+    }).catch((err) => {
+      log.error("Failed to reload bonjour listeners", err.message);
+    }), 5000);
+  }
+
+  listenIntfs() {
+    return sysManager.getMonitoringInterfaces().filter(i => !['wg', 'awg', 'tun'].some(vpnPrefix => i.name.startsWith(vpnPrefix)));
+  }
+
+  // one socket joins the mDNS group on each of these addresses, a recreated device drops the membership
+  async listenInputs() {
+    return { monitored: await sysManager.interfaceInputs(this.listenIntfs(), ['name', 'ip_address'], true) };
   }
 
   // asset takes precedence; sensor config is fallback when asset is missing the list
@@ -167,6 +177,7 @@ class BonjourSensor extends Sensor {
   }
 
   run() {
+    this.reloadGate = new scheduler.ChangeGate("BonjourSensor", () => this.listenInputs(), () => sysManager.isInputGateOn());
     sem.once('IPTABLES_READY', () => {
       // delay a bit for interface to be ready
       setTimeout(() => {
@@ -176,6 +187,7 @@ class BonjourSensor extends Sensor {
 
       sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
         log.info("Schedule reload BonjourSensor since network info is reloaded");
+        this.reloadGate.touch();
         this.scheduleReload();
       })
     });

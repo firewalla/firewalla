@@ -577,8 +577,8 @@ describe('test block alarm sensor', function () {
       });
     });
 
-    it('is the only type that skips the cloud arbitration, with ALARM_ACA', () => {
-      const skipping = [TYPE, 'ALARM_ACA'];
+    it('is the only type that skips the cloud arbitration, with ALARM_ACA and ALARM_CUSTOMIZED_MSP', () => {
+      const skipping = [TYPE, 'ALARM_ACA', 'ALARM_CUSTOMIZED_MSP'];
       for (const [type, proto] of Object.entries(Alarm.mapping))
         expect(proto.needCloudArbitration(), type).to.equal(!skipping.includes(type));
     });

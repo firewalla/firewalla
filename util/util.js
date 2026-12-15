@@ -121,51 +121,181 @@ function delay(t) {
   });
 }
 
-const keysToRedact = new Set(["password", "passwd", "psk", "key", "psks", "secret", "private_key_pass"]);
-function redactLog(obj, redactRequired = false, depth) {
-  if (!obj || depth > 6)
+const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "psks", "secret", "private_key_pass", "privateKey", "presharedKey", "keypass", "serverKey", "serverCA", "pass", "ddnsToken", "jwtToken", "token", "bearer",
+  // hostapd params and wpa_supplicant networks carry these by name, same list as firerouter's logger
+  "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
+  "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
+  // OpenConnect VPN client OTP seed
+  "mfaSeed"]);
+const REDACTED = "*** redacted ***";
+const REDACTED_CHANGED = "*** redacted, changed ***";
+// bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
+const REDACT_NODE_BUDGET = 10000;
+const TOO_LARGE = new Error("redact budget exceeded");
+
+function redactCopy(obj) {
+  if (Array.isArray(obj))
+    return obj.slice();
+  if (obj instanceof Error) {
+    // keep it a real Error so inspect still prints the stack
+    const err = new Error(obj.message);
+    Object.defineProperty(err, "stack", { value: obj.stack, writable: true, configurable: true });
+    return Object.assign(err, obj);
+  }
+  return Object.assign({}, obj);
+}
+
+function redactCount(state) {
+  if (++state.nodes > REDACT_NODE_BUDGET)
+    throw TOO_LARGE;
+}
+
+// everything under a redacted key, keeping its shape
+function redactAll(v, state) {
+  if (v === null || typeof v !== "object" || ArrayBuffer.isView(v) || state.inProgress.has(v))
+    return REDACTED;
+  redactCount(state);
+  state.inProgress.add(v);
+  const out = Array.isArray(v) ? v.map(e => redactAll(e, state)) : {};
+  if (!Array.isArray(v))
+    for (const key of Object.keys(v))
+      out[key] = redactAll(v[key], state);
+  state.inProgress.delete(v);
+  return out;
+}
+
+// copy-on-write: only the path to a redacted key is copied, an object without secrets is returned as is
+function redactWalk(obj, state) {
+  if (obj === null || typeof obj !== "object" || ArrayBuffer.isView(obj))
     return obj;
-  // obj should be either object or array
-  const objCopy = _.isArray(obj) ? [] : _.clone(obj);
-  try {
-    for (const key of Object.keys(obj)) {
-      if (_.isFunction(obj[key]))
-        continue;
-      if (key === "freeradius_server") {
-        depth = 0; // need more depth for freeradius_server
-      }
-      if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
-        objCopy[key] = redactLog(obj[key], redactRequired || keysToRedact.has(key), depth + 1);
-      else {
-        if (redactRequired || keysToRedact.has(key))
-          objCopy[key] = "*** redacted ***";
-        else
-          objCopy[key] = obj[key];
-      }
+  if (state.done.has(obj))
+    return state.done.get(obj);
+  // a cycle back into an object being walked: its original may hold secrets not yet masked
+  if (state.inProgress.has(obj))
+    return "[Circular]";
+  redactCount(state);
+  state.inProgress.add(obj);
+  let copy = null;
+  for (const key of Object.keys(obj)) {
+    const v = obj[key];
+    const nv = keysToRedact.has(key) ? redactAll(v, state) : redactWalk(v, state);
+    if (nv !== v) {
+      if (!copy)
+        copy = redactCopy(obj);
+      copy[key] = nv;
     }
-  } catch (err) {}
-  return objCopy;
+  }
+  state.inProgress.delete(obj);
+  const result = copy || obj;
+  state.done.set(obj, result);
+  return result;
+}
+
+// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances
+function redactLog(obj) {
+  try {
+    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0 });
+  } catch (err) {
+    if (err === TOO_LARGE)
+      return "*** too large to redact, not logged ***";
+    throw err;
+  }
+}
+
+// masks a before and after value together: a secret that changed is masked apart from one that did not,
+// so a reader comparing the two (MSP activity) still sees which changed
+const isContainer = (v) => _.isPlainObject(v) || Array.isArray(v);
+const emptyLike = (v) => Array.isArray(v) ? [] : {};
+
+function redactPairWalk(a, b, state) {
+  if (!isContainer(a) && !isContainer(b))
+    return [a, b];
+  // an added or removed entry: paired with an empty one, so a secret in it shows as changed
+  if (a === undefined)
+    return [a, redactPairWalk(emptyLike(b), b, state)[1]];
+  if (b === undefined)
+    return [redactPairWalk(a, emptyLike(a), state)[0], b];
+  // shapes differ: nothing to pair, each side masked on its own
+  if (!(Array.isArray(a) && Array.isArray(b)) && !(_.isPlainObject(a) && _.isPlainObject(b)))
+    return [redactWalk(a, state), redactWalk(b, state)];
+  if (state.inProgress.has(a) || state.inProgress.has(b))
+    return ["[Circular]", "[Circular]"];
+  redactCount(state);
+  state.inProgress.add(a);
+  state.inProgress.add(b);
+  const result = Array.isArray(a) ? redactPairArray(a, b, state) : redactPairObject(a, b, state);
+  state.inProgress.delete(a);
+  state.inProgress.delete(b);
+  return result;
+}
+
+function redactPairArray(a, b, state) {
+  const out = [[], []];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const [x, y] = redactPairWalk(a[i], b[i], state);
+    if (i < a.length) out[0].push(x);
+    if (i < b.length) out[1].push(y);
+  }
+  return out;
+}
+
+function redactPairObject(a, b, state) {
+  const ra = {}, rb = {};
+  for (const key of _.union(Object.keys(a), Object.keys(b))) {
+    let [x, y] = [a[key], b[key]];
+    if (keysToRedact.has(key)) {
+      const same = _.isEqual(x, y);
+      [x, y] = [redactAll(x, state), same ? redactAll(y, state) : REDACTED_CHANGED];
+    } else
+      [x, y] = redactPairWalk(x, y, state);
+    if (_.has(a, key)) ra[key] = x;
+    if (_.has(b, key)) rb[key] = y;
+  }
+  return [ra, rb];
+}
+
+function redactPair(before, after) {
+  const state = { done: new Map(), inProgress: new Set(), nodes: 0 };
+  try {
+    // nothing recorded before: no change to tell, the after value is masked as a log line is
+    if (_.isNil(before))
+      return [before, redactWalk(after, state)];
+    return redactPairWalk(before, after, state);
+  } catch (err) {
+    if (err === TOO_LARGE)
+      return ["*** too large to redact, not recorded ***", "*** too large to redact, not recorded ***"];
+    throw err;
+  }
+}
+
+// drops secret fields at any depth, for data that leaves the box rather than a log line
+function omitSecrets(obj) {
+  if (_.isArray(obj))
+    return obj.map(omitSecrets);
+  if (!_.isPlainObject(obj))
+    return obj;
+  const result = {};
+  for (const key of Object.keys(obj)) {
+    if (!keysToRedact.has(key))
+      result[key] = omitSecrets(obj[key]);
+  }
+  return result;
 }
 
 // pass in function arguments object and returns string with whitespaces
 function argumentsToString(v) {
   // convert arguments object to real array
   var args = Array.prototype.slice.call(v);
-  let depth = 0;
   try {
     for (var k in args) {
       if (typeof args[k] === "object") {
-        // args[k] = JSON.stringify(args[k]);
-        if (_.isFunction(args[k]))
-          continue;
-        if (_.isArray(args[k]) || _.isPlainObject(args[k]))
-          args[k] = redactLog(args[k], false, depth + 1);
-        args[k] = require('util').inspect(args[k], false, null, true);
+        args[k] = redactLog(args[k]);
+        if (typeof args[k] === "object")
+          args[k] = require('util').inspect(args[k], false, null, true);
       }
     }
   } catch (err) {}
-  var str = args.join(" ");
-  return str;
+  return args.join(" ");
 }
 
 function isSimilarHost(h1, h2) {
@@ -471,6 +601,9 @@ module.exports = {
   difference,
   versionCompare,
   argumentsToString,
+  redactLog,
+  redactPair,
+  omitSecrets,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,

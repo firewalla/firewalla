@@ -242,6 +242,16 @@ class Alarm {
     return [];
   }
 
+  // {title, body} pushed as plain text, null for loc keys
+  plainNotification() {
+    return null;
+  }
+
+  // not decoded as JSON on load
+  isRawStringKey(key) {
+    return false;
+  }
+
   cloudAction() {
     const decision = this["p.cloud.decision"];
     switch (decision) {
@@ -418,7 +428,15 @@ class NewDeviceAlarm extends Alarm {
   keysToCompareForDedup() {
     return ["p.device.mac"];
   }
-  
+
+  // a quarantine alarm is not a repeat of the discovery alarm, and a device put back into quarantine
+  // after a move is reported every time. p.quarantine is a number when new and a string out of redis
+  isDup(alarm) {
+    if (this["p.quarantine.move"] == "1")
+      return false;
+    return super.isDup(alarm) && (alarm["p.quarantine"] == "1") == (this["p.quarantine"] == "1");
+  }
+
   localizedNotificationContentKey() {
     //default key: newalarm.message.ALARM_NEW_DEVICE
     //in case added to the Quarantine Group: newalarm.message.ALARM_NEW_DEVICE.block
@@ -504,7 +522,14 @@ class SpoofingDeviceAlarm extends Alarm {
   }
 }
 
-class CustomizedAlarm extends Alarm {
+// cooldown set by the sender
+class SenderCooldownAlarm extends Alarm {
+  getExpirationTime() {
+    return this["p.cooldown"] || 900;
+  }
+}
+
+class CustomizedAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED", timestamp, device, info);
   }
@@ -515,10 +540,6 @@ class CustomizedAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.ip", "p.pid", "p.local.uid", "p.remote.uid"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   localizedNotificationContentArray() {
@@ -535,7 +556,7 @@ class CustomizedAlarm extends Alarm {
   }
 }
 
-class CustomizedSecurityAlarm extends Alarm {
+class CustomizedSecurityAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED_SECURITY", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -550,10 +571,6 @@ class CustomizedSecurityAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.description"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   isSecurityAlarm() {
@@ -581,7 +598,54 @@ class CustomizedSecurityAlarm extends Alarm {
   }
 }
 
-class SuricataNoticeAlarm extends Alarm {
+// title and message come from MSP
+class CustomizedMspAlarm extends SenderCooldownAlarm {
+  constructor(timestamp, device, info) {
+    super("ALARM_CUSTOMIZED_MSP", timestamp, device, info);
+    this["p.showMap"] = false;
+  }
+
+  // MSP already decided on it
+  needCloudArbitration() {
+    return false;
+  }
+
+  // the sender decides what is the same event, whatever the device
+  keysToCompareForDedup() {
+    return ["p.msp.ext.type", "p.msp.ext.id"];
+  }
+
+  requiredKeys() {
+    return ["p.notif.title", "p.notif.message", "p.msp.ext.type", "p.msp.ext.id"];
+  }
+
+  // MSP text stays as is
+  isRawStringKey(key) {
+    return key === "message" || key.startsWith("p.notif.") || key.startsWith("p.msp.ext.");
+  }
+
+  plainNotification() {
+    return { title: this["p.notif.title"], body: this["p.notif.message"] };
+  }
+
+  // the msp fields a push carries: strings of at most 64 characters, in key order, while the keys and values add up to
+  // at most 512 bytes; the alarm keeps them all
+  mspExtForPush() {
+    const out = {};
+    let bytes = 0;
+    for (const key of Object.keys(this).filter(k => k.startsWith("p.msp.ext.")).sort()) {
+      const value = this[key];
+      if (!_.isString(value) || value.length > 64) continue;
+      const size = Buffer.byteLength(key) + Buffer.byteLength(value);
+      if (bytes + size > 512) continue;
+      bytes += size;
+      out[key] = value;
+    }
+    return out;
+  }
+}
+
+class SuricataNoticeAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_SURICATA_NOTICE", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -600,10 +664,6 @@ class SuricataNoticeAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.message", "p.suricata.extra.classtype", "p.suricata.extra.classtypeDesc", "p.suricata.extra.cause"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   // suricata notice alarm will be muted by ALARM_INTEL exception
@@ -950,6 +1010,11 @@ const NOTICE_TYPES_WITH_TITLE = new Set([
   'Scan::Port_Scan',
   'Heartbleed::SSL_Heartbeat_Attack',
   'Heartbleed::SSL_Heartbeat_Attack_Success',
+]);
+
+// redis stores every field as a string, jsonToAlarm turns these back into numbers
+const numberKeys = new Set([
+  'p.dest.asn',
 ]);
 
 class BroNoticeAlarm extends Alarm {
@@ -1997,7 +2062,8 @@ const classMapping = {
   ALARM_SURICATA_NOTICE: SuricataNoticeAlarm.prototype,
   ALARM_ACA: AcaAlarm.prototype,
   ALARM_CUSTOMIZED: CustomizedAlarm.prototype,
-  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype
+  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype,
+  ALARM_CUSTOMIZED_MSP: CustomizedMspAlarm.prototype
 }
 
 module.exports = {
@@ -2019,6 +2085,7 @@ module.exports = {
   SpoofingDeviceAlarm,
   CustomizedAlarm,
   CustomizedSecurityAlarm,
+  CustomizedMspAlarm,
   VPNClientConnectionAlarm,
   VPNRestoreAlarm,
   VPNDisconnectAlarm,
@@ -2038,5 +2105,6 @@ module.exports = {
   NetworkMonitorRTTAlarm,
   NetworkMonitorLossrateAlarm,
   alarmType2alias, alias2alarmType, isSecurityAlarm,
+  numberKeys,
   mapping: classMapping
 }

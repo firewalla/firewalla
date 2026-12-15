@@ -272,8 +272,8 @@ class Policy {
       return levelThis - levelThat
 
     if (this.action == policy.action) return 0
-    if (this.action == 'allow' && ['block', 'app_block'].includes(policy.action)) return -1
-    if (['block', 'app_block'].includes(this.action) && policy.action == 'allow') return 1
+    if (this.action == 'allow' && policy.isBlockAction()) return -1
+    if (this.isBlockAction() && policy.action == 'allow') return 1
 
     return NaN
   }
@@ -322,6 +322,10 @@ class Policy {
   // saved for a connection zssids blocked on its own; enforced like any rule, and removing it also lifts the entry zssids added
   isZssidsBlock() {
     return this.zssidsBlock == "1";
+  }
+
+  isBlockAction() {
+    return ['block', 'app_block'].includes(this.action)
   }
 
   isSecurityBlockPolicy() {

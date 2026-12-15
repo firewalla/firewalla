@@ -351,6 +351,8 @@ class PolicyManager {
     } catch (err) {
       log.error("Got error when applying tags for ", target, err);
     }
+    // established connections skip the block chains via the connmark fast path, clear it so the new group's rules apply to them
+    blockControl.scheduleRefreshConnmark();
 
     const tags = (config || []).map(String);
 

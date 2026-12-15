@@ -147,12 +147,19 @@ class InternalScanSensor extends Sensor {
     if (_.has(previousScanResult, "tasks"))
       this.scheduledScanTasks = previousScanResult.tasks || {};
     // set state of previous pending/running tasks to "stopped" on service restart
+    let interruptedTaskFound = false;
     for (const key of Object.keys(this.scheduledScanTasks)) {
       const task = this.scheduledScanTasks[key];
       if (task.state === STATE_QUEUED || task.state === STATE_SCANNING) {
         task.state = STATE_STOPPED;
         task.ets = Date.now() / 1000;
+        interruptedTaskFound = true;
       }
+    }
+    if (interruptedTaskFound) {
+      await this.saveScanTasks().catch((err) => {
+        log.error(`Failed to save interrupted weak password scan tasks as stopped`, err.message);
+      });
     }
     await execFile("sudo", ["cp", "../extension/nmap/scripts/mysql.lua", "/usr/share/nmap/nselib/"]).catch((err) => {});
     setInterval(() => {
@@ -1200,7 +1207,7 @@ class InternalScanSensor extends Sensor {
     if (process.env.FWDEBUG) {
       const content = await execFile("cat", [credfile]).then((result) => result.stdout.trim()).catch((err) => err.stderr);
       if (content != creds) {
-        log.warn(`fail to write credfile, (user/pass=${username}/${password}, file=${content}, path ${credfile}`);
+        log.warn(`fail to write credfile for user ${username}, path ${credfile}`);
       }
     }
 
@@ -1214,12 +1221,12 @@ class InternalScanSensor extends Sensor {
     const cmd = `sudo nmap -n -p ${port} --script ${scriptName} --script-args unpwdb.timelimit=10s,brute.mode=creds,brute.credfile=${credfile} ${ipAddr} | grep "Valid credentials" | wc -l`
     const result = await execAsync(cmd);
     if (result.stderr) {
-      log.warn(`fail to running command: ${cmd} (user/pass=${username}/${password}), err: ${result.stderr}`);
+      log.warn(`fail to running command: ${cmd} (user ${username}), err: ${result.stderr}`);
       return true;
     }
 
     await execFile("rm", ["-f", credfile]); // cleanup credfile after finished
-    log.info(`[httpbruteCreds] Running command: ${cmd} (user/pass=${username}/${password})`);
+    log.info(`[httpbruteCreds] Running command: ${cmd} (user ${username})`);
     return  result.stdout.trim() == "1"
   }
 }

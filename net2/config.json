@@ -1,5 +1,5 @@
 {
-  "version": 1.985,
+  "version": 1.986,
   "firewallaBoneServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneFallbackServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneServerDevURL": "https://firewalla.encipher.io/bone/api/v0",
@@ -789,7 +789,8 @@
         "per_wan_data_usage",
         "flow_inline_intel",
         "subdomains_zset",
-        "flow_inline_intel_cc"
+        "flow_inline_intel_cc",
+        "new_device_tag_undecided"
       ]
     },
     "FlowCompressionSensor": {
@@ -1029,6 +1030,7 @@
       ]
     },
     "CountryIntelPlugin": {},
+    "ASNIntelPlugin": {},
     "DeviceSTPSensor": {},
     "FanSensor": {},
     "LEDSensor": {},
@@ -1522,6 +1524,7 @@
     "dns_proxy": false,
     "fast_intel": true,
     "country": true,
+    "asn": true,
     "dnsmasq_log_allow": true,
     "dnsmasq_log_allow_redis": false,
     "dns_flow": true,
@@ -1547,7 +1550,8 @@
     "dap": false,
     "dap_bg_task": true,
     "record_activity_flow": false,
-    "alarm_skip_device_info_enrich": false
+    "alarm_skip_device_info_enrich": false,
+    "network_input_gate": true
   },
   "hiddenFeatures": [
     "naughty_monkey",

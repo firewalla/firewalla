@@ -704,9 +704,11 @@ class netBot extends ControllerBot {
         "p.vpn.overrideDefaultRoute", "p.vpn.strictvpn", "p.vpn.subtype", "p.vpn.displayname", "p.vpn.devicecount", "p.vpn.protocol", // VPN disconnect/restore alarm
         "p.vwg.name", "p.vwg.uuid", "p.vwg.strictvpn", "p.vwg.devicecount", // VPN group connectivity change alarm
         "p.wan.name", // data usage alarm
+        "p.notif.title", "p.notif.message", // customized and msp alarms
       ];
       Object.assign(alarmData, _.pick(alarm, appUsedKeys));
       Object.assign(alarmData, _.pickBy(alarm, (value, key) => key.startsWith("p.suricata.extra."))); // suricata notice alarm
+      if (_.isFunction(alarm.mspExtForPush)) Object.assign(alarmData, alarm.mspExtForPush()); // msp alarm: its short fields only
 
       let data = {
         gid: this.primarygid,
@@ -747,25 +749,33 @@ class netBot extends ControllerBot {
 
       if (alarm) {
         const includeNameInNotification = await rclient.hgetAsync("sys:config", "includeNameInNotification");
-        const newArray = alarm.localizedNotificationTitleArray().slice(0);
+        let boxNamePrefix = "";
         if (includeNameInNotification === "1") {
-          newArray.push(`[${this.getDeviceName()}] `);
+          boxNamePrefix = `[${this.getDeviceName()}] `;
           data.boxName = this.getDeviceName();
-        } else {
-          newArray.push("");
         }
 
-        notifMsg["title-loc-key"] = alarm.localizedNotificationTitleKey();
-        notifMsg["title-loc-args"] = newArray;
-        notifMsg["loc-key"] = alarm.localizedNotificationContentKey();
-        notifMsg["loc-args"] = alarm.localizedNotificationContentArray();
-        notifMsg["title_loc_key"] = alarm.localizedNotificationTitleKey().replace(/[.:-]/g, '_');
-        notifMsg["title_loc_args"] = newArray;
-        notifMsg["body_loc_key"] = alarm.localizedNotificationContentKey().replace(/[.:-]/g, '_');
-        notifMsg["body_loc_args"] = alarm.localizedNotificationContentArray();
+        const plain = alarm.plainNotification();
+        if (plain) {
+          // shown as is; tx2 adds the box name
+          notifMsg.title = plain.title;
+          notifMsg.body = plain.body;
+        } else {
+          const newArray = alarm.localizedNotificationTitleArray().slice(0);
+          newArray.push(boxNamePrefix);
 
-        delete notifMsg.title;
-        delete notifMsg.body;
+          notifMsg["title-loc-key"] = alarm.localizedNotificationTitleKey();
+          notifMsg["title-loc-args"] = newArray;
+          notifMsg["loc-key"] = alarm.localizedNotificationContentKey();
+          notifMsg["loc-args"] = alarm.localizedNotificationContentArray();
+          notifMsg["title_loc_key"] = alarm.localizedNotificationTitleKey().replace(/[.:-]/g, '_');
+          notifMsg["title_loc_args"] = newArray;
+          notifMsg["body_loc_key"] = alarm.localizedNotificationContentKey().replace(/[.:-]/g, '_');
+          notifMsg["body_loc_args"] = alarm.localizedNotificationContentArray();
+
+          delete notifMsg.title;
+          delete notifMsg.body;
+        }
       }
 
       this.tx2(this.primarygid, "test", notifMsg, data);
@@ -1528,14 +1538,6 @@ class netBot extends ControllerBot {
           logs,
           nextTs: logs.length ? logs[logs.length - 1].ts : null
         }
-      }
-      case "topFlows": {
-        //  count: tox x flows
-        //  target: mac address || intf:uuid || tag:tagId
-        const value = msg.data.value;
-        const count = value && value.count || 50;
-        const flows = await this.hostManager.loadStats({}, msg.target, count);
-        return { flows: flows };
       }
       case "blockStatsAggr": {
         //  value.begin/value.end: time range in seconds used to query block stats time slots,
@@ -2385,7 +2387,7 @@ class netBot extends ControllerBot {
         options.localAudit = true
       }
       promises.push(flowTool.prepareRecentFlows(_.omit(options, ['queryall']))
-        .then( results => { jsonobj.flows = { recent: results }; })
+        .then( results => { jsonobj.flows = Object.assign(jsonobj.flows || {}, { recent: results }); })
       )
     }
 
@@ -4259,16 +4261,18 @@ class netBot extends ControllerBot {
       ignoreRate = rawmsg.message.obj.data.ignoreRate;
       delete rawmsg.message.obj.data.ignoreRate;
     }
+    // metadata only, a batchAction response echoes each subrequest past redactLog's depth
+    const logResponse = (response) => log.silly('msgHandler returned', response && response.mtype, response && response.replyid, response && response.code)
     if (ignoreRate) {
       // log.info('ignore rate limit');
       const response = await this.msgHandler(gid, rawmsg)
-      log.silly('msgHandler returned', response)
+      logResponse(response)
       return response
     } else {
       try {
         await this.rateLimiter[from].consume('msg_handler')
         const response = await this.msgHandler(gid, rawmsg)
-        log.silly('msgHandler returned', response)
+        logResponse(response)
         return response
       } catch (err) {
         log.error(err)
@@ -4289,7 +4293,9 @@ class netBot extends ControllerBot {
   }
 
   async msgHandler(gid, rawmsg, cloudOptions) {
-    log.debug(gid, rawmsg, cloudOptions)
+    // metadata only, a payload nested past redactLog's depth (e.g. batchAction) would be logged unredacted
+    const obj = _.get(rawmsg, 'message.obj');
+    log.debug(gid, rawmsg.mtype, obj && obj.mtype, obj && obj.data && obj.data.item, obj && obj.id, obj && obj.target, cloudOptions)
 
     if(rawmsg.err === "decrypt_error") {
       return this.simpleTxData(rawmsg, null, { code: 412, msg: "decryption error" }, cloudOptions);
@@ -4335,7 +4341,7 @@ class netBot extends ControllerBot {
             (aplt == "ios" || aplt == "android" )
           ) {
             if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
-              log.warn('deny access from eid', eid, "with", version, JSON.stringify(rawmsg));
+              log.warn('deny access from eid', eid, "with", version, rawmsg.message.obj.mtype, msg.data.item);
               return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
             }
           }
@@ -4386,7 +4392,6 @@ class netBot extends ControllerBot {
 
               if (!data.apiVer || data.apiVer <= 2) {
                 options.legacyLocalBlock = true;
-                options.legacySystemFlows = true;
               } else {
                 const metrics = [];
                 if (data.stats) {

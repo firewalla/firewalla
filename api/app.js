@@ -99,6 +99,7 @@ app.set('view engine', 'mustache');
 app.set('query parser', 'simple');
 
 app.use(logger('combined'));
+app.use(require('./middlewares/networkApiAccess.js'));
 app.use(bodyParser.json({ limit: '5mb' }));
 
 // update_assets.sh runs the extraction only when the tarball changed, so one that failed or was

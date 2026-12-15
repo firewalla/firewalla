@@ -815,7 +815,7 @@ module.exports = class {
   }
 
   // eventOnly: whether the alarm gets the event TTL, decided from the alarm itself by default
-  async saveAlarm(alarm, eventOnly) {
+  async saveAlarm(alarm, eventOnly, keepExpiry) {
     if (!(alarm instanceof Alarm.Alarm)) alarm = this.jsonToAlarm(alarm)
     if (!alarm) return
     if (eventOnly === undefined) eventOnly = alarm.isEventOnly()
@@ -847,7 +847,8 @@ module.exports = class {
     await rclient.hmsetAsync(alarmKey, basic)
 
     let expiring = (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;  // a month, 14 days for an event
-    await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
+    if (!keepExpiry)
+      await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
 
     // add extended info, extended info are optional
     (async () => {
@@ -855,7 +856,8 @@ module.exports = class {
       // if there is any extended info
       if (Object.keys(extended).length !== 0 && extended.constructor === Object) {
         await rclient.hmsetAsync(extendedAlarmKey, extended);
-        await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
+        if (!keepExpiry)
+          await rclient.expireatAsync(extendedAlarmKey, parseInt((+new Date) / 1000) + expiring);
       }
 
     })().catch((err) => {
@@ -1064,7 +1066,7 @@ module.exports = class {
       alarm['applyTimestamp'] = Date.now()/1000;
       alarm['type'] = orig_alarm.type;
       // a partial update, so the stored alarm decides the TTL
-      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly());
+      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly(), true);
     } catch (err) {
       log.warn('fail to save alarm changes', alarm, err.message);
     }
@@ -1452,6 +1454,7 @@ module.exports = class {
       }
 
       for (const key of Object.keys(obj)) {
+        if (obj.isRawStringKey(key)) continue;
         const value = obj[key];
         // try to convert string of JSON object/array to JSON format
         if (_.isString(value) && (validator.isJSON(value) || value === "undefined")) {
@@ -1461,6 +1464,8 @@ module.exports = class {
             else
               obj[key] = JSON.parse(value);
           } catch (err) { log.warn("fail to convert to alarm, key", key, err.message) }
+        } else if (_.isString(value) && Alarm.numberKeys.has(key)) {
+          obj[key] = Number(value);
         }
       }
       return obj;
@@ -2430,6 +2435,8 @@ module.exports = class {
     const ignoreAlarmTypes = ['ALARM_SCREEN_TIME', 'ALARM_DUAL_WAN', 'ALARM_VPN_CLIENT_CONNECTION'];
     if (ignoreAlarmTypes.includes(alarm.type)) return alarm;
     let deviceIP = alarm["p.device.ip"];
+    // a box-level MSP alarm has no device
+    if (alarm.type === "ALARM_CUSTOMIZED_MSP" && !deviceIP) return alarm;
     if (!deviceIP) {
       throw new Error("requiring p.device.ip");
     }
@@ -2708,6 +2715,10 @@ module.exports = class {
               i_type = userInput.type;
               i_target = userInput.target;
               break;
+            case "mspExtType":
+              i_type = "mspExtType";
+              i_target = alarm["p.msp.ext.type"];
+              break;
             default:
               break
           }
@@ -2739,6 +2750,10 @@ module.exports = class {
         e["p.device.mac"] = alarm["p.device.mac"];
         e["target_name"] = alarm["p.device.name"];
         e["target_ip"] = alarm["p.device.ip"];
+        break;
+      case "mspExtType":
+        e["p.msp.ext.type"] = i_target;
+        e["target_name"] = i_target;
         break;
       case "acaType":
         e["p.aca.type"] = alarm["p.aca.type"];

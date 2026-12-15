@@ -29,9 +29,10 @@ FIREWALLA_TMP="$STAGE" /home/pi/firewalla/scripts/techsupport short 10
 [[ -s "$STAGE/support.tar.gz" ]] || fail "techsupport did not produce a bundle"
 gzip -t "$STAGE/support.tar.gz" 2>/dev/null || fail "techsupport bundle is incomplete"
 
-GPG_VERSION=$(gpg --version | head -n 1 | awk '{print $3}' | awk -F. '{print $1}')
-
-if [[ $GPG_VERSION == "1" ]]; then
+if ! command -v gpg >/dev/null; then
+  # newer platform images ship without gnupg; this writes the same OpenPGP format
+  PASSPHRASE="$2" /home/pi/firewalla/bin/node /home/pi/firewalla/scripts/pgp_encrypt.js "$STAGE/support.tar.gz" "$STAGE/support.tar.gz.gpg"
+elif [[ $(gpg --version | head -n 1 | awk '{print $3}' | awk -F. '{print $1}') == "1" ]]; then
   gpg --passphrase "$2" --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
 else
   echo "$2" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
@@ -44,9 +45,9 @@ mv "$STAGE/support.tar.gz.gpg" "$STAGE/$1" || fail "cannot move encrypted bundle
 
 if [ -z "$4" ]
    then 
-       curl -sS --fail --upload "$STAGE/$1" "$3"
+       curl -sS --fail --upload-file "$STAGE/$1" "$3"
    else 
-       curl -sS --fail --upload "$STAGE/$1" -H 'x-amz-acl: bucket-owner-full-control' "$3"
+       curl -sS --fail --upload-file "$STAGE/$1" -H 'x-amz-acl: bucket-owner-full-control' "$3"
 fi
 rc=$?
 exit $rc

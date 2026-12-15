@@ -41,6 +41,7 @@ const platform = platformLoader.getPlatform();
 const Mode = require('./Mode.js');
 
 const { exec, execFile } = require('child-process-promise')
+const { getIfIndex } = require('../util/linux.js');
 
 const serialFiles = ["/sys/block/mmcblk0/device/serial", "/sys/block/mmcblk1/device/serial","/sys/block/sda/device/wwid"];
 
@@ -594,6 +595,26 @@ class SysManager {
         }
       });
     });
+  }
+
+  // ChangeGate inputs: the given entries sorted by name, reduced to the fields a subscriber reads
+  async interfaceInputs(intfs, fields, withIfindex = false) {
+    const entries = _.sortBy(intfs.filter(Boolean), 'name');
+    return Promise.all(entries.map(async (intf) => {
+      const entry = _.cloneDeep(_.pick(intf, fields));
+      if (withIfindex)
+        entry.ifindex = await getIfIndex(intf.name);
+      return entry;
+    }));
+  }
+
+  // what the ARP, ICMP6 and DHCP captures are built on
+  async monitoredCaptureInputs() {
+    return { monitored: await this.interfaceInputs(this.getMonitoringInterfaces(), ['name', 'mac_address', 'uuid'], true) };
+  }
+
+  isInputGateOn() {
+    return platform.isFireRouterManaged() && Config.isFeatureOn('network_input_gate', true);
   }
 
   getLogicInterfaces() {
