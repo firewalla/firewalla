@@ -323,7 +323,8 @@ class Monitorable {
       for (let k in policyData) try {
         policyData[k] = JSON.parse(policyData[k]);
       } catch (err) {
-        log.error(`Failed to parse policy ${this.getGUID()} ${k} with value "${policyData[k]}"`, err)
+        // neither the value nor the parse error, which quotes it, is logged: a policy can hold secrets
+        log.error(`Failed to parse policy ${this.getGUID()} ${k}`)
       }
     }
     this.policy = policyData || {}
@@ -335,7 +336,7 @@ class Monitorable {
     try {
       this.policy[policyName] = JSON.parse(policyData);
     } catch (err) {
-      log.error(`failed to parse policy ${this.getGUID()} with value "${policyData}"`, err.message);
+      log.error(`failed to parse policy ${this.getGUID()} ${policyName}`);
     }
     return this.policy[policyName];
   }

@@ -348,7 +348,8 @@ class DockerDNS {
     if(attributes.remoteIP && attributes.dnsPort) {
       return `${attributes.remoteIP}#${attributes.dnsPort}`;
     } else {
-      log.error("requiring remote ip and dns port, attrs:", attributes);
+      // attributes hold the profile config with its credentials
+      log.error(`requiring remote ip and dns port, profile ${this.profileId} has remoteIP ${attributes.remoteIP}, dnsPort ${attributes.dnsPort}`);
       return;
     }
   }

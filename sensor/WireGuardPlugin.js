@@ -29,7 +29,7 @@ const fs = require('fs');
 const Promise = require('bluebird');
 Promise.promisifyAll(fs);
 
-const { exec, execFile } = require('child-process-promise');
+const { execFile } = require('child-process-promise');
 
 const sysManager = require('../net2/SysManager.js');
 
@@ -113,8 +113,14 @@ class WireGuardPlugin extends Sensor {
   }
 
   async generatePublicKey(privateKey) {
-    const publicKey = privateKey && await exec(`echo ${privateKey} | wg pubkey`).then(result => result.stdout.trim()).catch((err) => {
-      log.error("Failed to generate public key", err.message);
+    if (!privateKey)
+      return privateKey;
+    // the key goes in on stdin: on a command line it would show in the error message and in ps
+    const child = execFile("wg", ["pubkey"]);
+    child.childProcess.stdin.on('error', () => {});
+    child.childProcess.stdin.end(privateKey + "\n");
+    const publicKey = await child.then(result => result.stdout.trim()).catch(err => {
+      log.error("Failed to generate public key, exit code", err.code);
       return null;
     });
     return publicKey;

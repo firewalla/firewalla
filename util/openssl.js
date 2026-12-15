@@ -29,7 +29,8 @@ function q(s) {
 }
 
 function redactMsg(msg) {
-    return String(msg == null ? '' : msg).replace(/pass:('[^']*'|\S*)/g, 'pass:***');
+    // q() writes a quote inside the passphrase as '\'', which must not end the match
+    return String(msg == null ? '' : msg).replace(/pass:('(?:[^']|'\\'')*'|\S*)/g, 'pass:***');
 }
 
 async function getKeyType(keyPath, keypass = null) {

@@ -173,7 +173,8 @@ class WireGuard {
     const confPath = `${f.getUserConfigFolder()}/${config.intf}.conf`;
     await fs.writeFileAsync(confPath, entries.join('\n'), {encoding: 'utf8'});
     await execFile('sudo', ['wg', 'setconf', config.intf, confPath]).catch((err) => {
-      log.error(`Failed to set config on ${config.intf}`, err.message);
+      // stderr quotes a malformed key in full, so only the exit code is logged
+      log.error(`Failed to set config on ${config.intf}, exit code ${err.code}`);
     });
   }
 

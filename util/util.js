@@ -126,7 +126,9 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
   "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
   // OpenConnect VPN client OTP seed
-  "mfaSeed"]);
+  "mfaSeed",
+  // Tailscale, ZeroTier and Nebula VPN client credentials
+  "authKey", "identitySecret", "hostKey"]);
 const REDACTED = "*** redacted ***";
 const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted

@@ -56,7 +56,8 @@ class Slack {
     try {
       await rp(options);
     } catch(err) {
-      log.error("Failed to submit slack message, err:", err);
+      // the error object carries the request options, the webhook url among them
+      log.error("Failed to submit slack message, err:", err.message);
     }
 
   }

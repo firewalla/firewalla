@@ -181,6 +181,8 @@ class OpenVPNClient extends VPNClient {
         revisedContent = "dev-type tap\n" + revisedContent;
       }
     }
+    // at verb 7 and above openvpn writes the data channel keys into the client log
+    revisedContent = revisedContent.replace(/^(\s*verb\s+["']?)(\d+)/gm, (line, prefix, level) => Number(level) > 6 ? `${prefix}6` : line);
     // add private key password file to profile if present
     if (await fs.accessAsync(this._getPasswordPath(), fs.constants.R_OK).then(() => {return true;}).catch(() => {return false;})) {
       if (!revisedContent.includes(`askpass ${this._getPasswordPath()}`)) {

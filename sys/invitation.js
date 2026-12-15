@@ -173,7 +173,8 @@ class FWInvitation {
         return null;
       }
     } catch(err) {
-      log.forceInfo("Invalid local payload:", payload)
+      // the payload holds the license, and a parse error quotes it
+      log.forceInfo("Invalid local payload")
       await rclient.setAsync("firereset:error", "invalid_license");
       await rclient.delAsync(key); // this should always be used only once
       return null
@@ -305,7 +306,8 @@ class FWInvitation {
         try {
           userInfo = JSON.parse(userInfoString);
         } catch(err) {
-          log.error(`Failed to parse userInfo ${userInfoString} from app side: ${err}`);
+          // the text holds the license, and the parse error quotes it
+          log.error("Failed to parse userInfo from app side");
         }
       }
 
@@ -342,7 +344,8 @@ class FWInvitation {
             }
           }
         } catch (err) {
-          log.error("Invalid license", err);
+          // the license is part of the request url, which a request error can carry
+          log.error("Invalid license", String(err && err.message).split(userInfo.license).join("***"));
 
           await this.cleanupTempLicenseInfo();
 

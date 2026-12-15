@@ -63,11 +63,14 @@ read_hash() {
 
 declare -A NETWORK_UUID_NAME
 frcc_done=0
+# the active network config with every secret in it: a private file per run (mktemp, mode 600), removed on exit
+SCC_CONFIG=$(mktemp /tmp/scc_config.XXXXXX)
+trap 'rm -f "$SCC_CONFIG"' EXIT
 frcc() {
     if [ "$frcc_done" -eq "0" ]; then
-        curl localhost:8837/v1/config/active -s -o /tmp/scc_config
+        curl localhost:8837/v1/config/active -s -o "$SCC_CONFIG"
 
-        jq -r '.interface | to_entries[].value | to_entries[].value.meta | .uuid, .name' /tmp/scc_config |
+        jq -r '.interface | to_entries[].value | to_entries[].value.meta | .uuid, .name' "$SCC_CONFIG" |
         while mapfile -t -n 2 ARY && ((${#ARY[@]})); do
             NETWORK_UUID_NAME[${ARY[0]}]=${ARY[1]}
         done
