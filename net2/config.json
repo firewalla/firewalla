@@ -1592,7 +1592,7 @@
         "ptbtime1.ptb.de"
       ],
       "plain": [
-        "pool.ntp.org",
+        "ntp.ubuntu.com",
         "time.apple.com",
         "time.nist.gov"
       ]
