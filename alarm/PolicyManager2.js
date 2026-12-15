@@ -3118,6 +3118,8 @@ class PolicyManager2 {
   async match(alarm, excludePid = null) {
     log.verbose("Checking policies against", alarm.type, alarm.device, alarm['p.device.id']);
     const policies = await this.loadActivePoliciesAsync()
+    // an intel alarm leads to a HI auto-block rule, which a block in a lower band can't stand in for
+    const hiBlockOnly = alarm.type === 'ALARM_INTEL'
 
     const matchedPolicies = policies
       .filter(policy =>
@@ -3127,6 +3129,7 @@ class PolicyManager2 {
         // low priority rule should not mute alarms
         !policy.isInboundAllowRule() &&
         !policy.isInboundFirewallRule() &&
+        !(hiBlockOnly && policy.isBlockAction() && policy.getSeq() != Constants.RULE_SEQ_HI) &&
         policy.match(alarm)
       )
       .sort((a, b) => a.priorityCompare(b))
