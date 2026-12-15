@@ -28,6 +28,7 @@ const Mode = require('./Mode.js')
 const util = require('util')
 const fc = require('./config.js');
 const f = require('./Firewalla.js');
+const flowStore = require('./FlowStore.js');
 
 const { getPreferredName, getPreferredBName } = require('../util/util.js')
 
@@ -1316,8 +1317,8 @@ class Host extends Monitorable {
     }
 
     try {
-      obj.flowInCount = await rclient.zcountAsync("flow:conn:in:" + this.o.mac, "-inf", "+inf");
-      obj.flowOutCount = await rclient.zcountAsync("flow:conn:out:" + this.o.mac, "-inf", "+inf");
+      obj.flowInCount = await flowStore.count("flow:conn:in:" + this.o.mac, "-inf", "+inf");
+      obj.flowOutCount = await flowStore.count("flow:conn:out:" + this.o.mac, "-inf", "+inf");
 
       let neighbors = await this.packageTopNeighbors(60)
       if (neighbors) {

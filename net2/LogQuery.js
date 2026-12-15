@@ -16,7 +16,7 @@
 
 const log = require('./logger.js')(__filename);
 
-const rclient = require('../util/redis_manager.js').getRedisClient()
+const flowStore = require('./FlowStore.js')
 const sysManager = require('./SysManager')
 const IntelTool = require('../net2/IntelTool');
 const intelTool = new IntelTool();
@@ -183,6 +183,19 @@ class LogQuery {
     return safeIndex == -1 ? results.length : safeIndex
   }
 
+  // The database reads the devices of one log type in one statement, so feeds that differ
+  // only in the device become one feed whose mac is the list of them.
+  joinFeeds(feeds) {
+    const groups = new Map()
+    for (const feed of feeds) {
+      const id = feed.base.constructor.name + JSON.stringify(_.omit(feed.options, 'mac'))
+      if (!groups.has(id)) groups.set(id, [])
+      groups.get(id).push(feed)
+    }
+    return Array.from(groups.values()).map(group => group.length == 1 ? group[0]
+      : { base: group[0].base, options: Object.assign({}, group[0].options, { mac: group.map(feed => feed.options.mac) }) })
+  }
+
   /**
    * @param {Object} options - common options for all feeds
    * @param {Object[]} feeds - feeds of logs
@@ -193,6 +206,7 @@ class LogQuery {
     options = this.checkArguments(options)
     const commonOptions = _.pick(options, ['ts', 'ets', 'asc', 'count'])
     log.verbose(`logFeeder ${feeds.length} feeds`, JSON.stringify(_.omit(options, 'macs')))
+    if (!global && feeds.length > 1 && await flowStore.isSqliteOnly()) feeds = this.joinFeeds(feeds)
     feeds.forEach(f => {
       f.options = f.options || {};
       // feed based filter is only added in optionsToFeeds(), and we are only dealing with exclude for now
@@ -211,7 +225,7 @@ class LogQuery {
     // query every feed once concurrentyly to reduce io block
     results = _.flatten(await Promise.all(feeds.map(async feed => {
       // use half of the desired count to do initial concurrent query to reduce memory consumption
-      const logs = await feed.base.getDeviceLogs(Object.assign({}, feed.options, {count: global ? options.count : Math.floor(options.count/2)}))
+      const logs = await feed.base.getDeviceLogs(Object.assign({}, feed.options, {count: global ? options.count : Math.ceil(options.count/2)}))
       if (logs.length) {
         feed.options.ts = logs[logs.length - 1].ts
       } else {
@@ -587,10 +601,13 @@ class LogQuery {
     const target = options.mac
     if (!target) throw new Error('Invalid device')
 
-    const key = this.getLogKey(target, options);
+    // a feed from joinFeeds(): its records carry their mac as system records do
+    const joined = Array.isArray(target)
+    const key = joined ? target.map(mac => this.getLogKey(mac, options)) : this.getLogKey(target, options);
 
-    const zrange = (options.asc ? rclient.zrangebyscoreAsync : rclient.zrevrangebyscoreAsync).bind(rclient);
-    const results = await zrange(key, '(' + options.ts, options.ets, "LIMIT", 0 , options.count);
+    const results = await flowStore[joined ? 'rangeDevices' : 'range'](key, options.asc
+      ? { min: options.ts, minEx: true, max: options.ets, asc: true, count: options.count }
+      : { max: options.ts, maxEx: true, min: options.ets, count: options.count });
 
     log.silly(key, '(' + options.ts, options.ets, "LIMIT", 0 , options.count)
     if(results === null || results.length === 0)
@@ -605,7 +622,7 @@ class LogQuery {
         if (!obj) return null
 
         const s = this.toSimpleFormat(obj, options)
-        s.device = target == 'system' ? obj.mac : target; // record the mac address here
+        s.device = target == 'system' || joined ? obj.mac : target; // record the mac address here
         return s;
       })
 
