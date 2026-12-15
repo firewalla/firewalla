@@ -43,14 +43,14 @@ const UPNP_ACCEPT_CHAIN = "FR_UPNP_ACCEPT";
 const initializedRuleGroups = {};
 const routeLogRateLimitPerSecond = 10;
 
-// marks the copy of a quarantine group's rules that covers devices on a quarantine-on network the box has
-// not decided about yet, see setupTagsRules. its local match comes from undecidedDeviceMatch, not localSet
-const NEW_DEV_LOCAL = { localSet: null, undecided: true };
+// marks the copy of a quarantine group's rules that covers devices on a quarantine-on network that are
+// not exempt, see setupTagsRules. its local match comes from notExemptDeviceMatch, not localSet
+const NEW_DEV_LOCAL = { localSet: null, notExempt: true };
 
-// matches a device on a quarantine-on network that is not decided about. as source the exception is by
+// matches a device on a quarantine-on network that is not exempt. as source the exception is by
 // MAC; as destination the frame carries the router's MAC, so it is by address, and only for connections
 // opened towards the device. a caller that renders --ctdir itself passes it
-function undecidedDeviceMatch(rule, side, ctDir) {
+function notExemptDeviceMatch(rule, side, ctDir) {
   rule.set(Ipset.CONSTANTS.IPSET_NEW_DEV_NETWORK, `${side},${side}`);
   if (side === "src")
     return rule.set(Ipset.CONSTANTS.IPSET_NEW_DEV_EXEMPT_MAC, "src", true);
@@ -60,15 +60,15 @@ function undecidedDeviceMatch(rule, side, ctDir) {
   return rule;
 }
 
-function addDisturbBypassJumpRules(rawRules, { chain, target, op, comment, set4, set6 = set4, specs = [], undecided }) {
+function addDisturbBypassJumpRules(rawRules, { chain, target, op, comment, set4, set6 = set4, specs = [], notExempt }) {
   for (const family of [4, 6]) {
     const setName = family === 4 ? set4 : set6;
     for (const spec of specs) {
       const rule = new Rule("mangle").fam(family).chn(chain);
       if (setName)
         rule.set(setName, spec);
-      if (undecided)
-        undecidedDeviceMatch(rule, spec.split(",")[0]);
+      if (notExempt)
+        notExemptDeviceMatch(rule, spec.split(",")[0]);
       if (comment)
         rule.comment(comment);
       rawRules.push(rule.jmp(target).opr(op));
@@ -1134,8 +1134,8 @@ async function setupTagsRules(options) {
     await Tag.ensureCreateEnforcementEnv(uid);
     const devSet = Tag.getTagDeviceSetName(uid);
     const netSet = Tag.getTagNetSetName(uid);
-    // a quarantine group also covers devices on a quarantine-on network that the box has not decided
-    // about yet: the same rules once more with the undecided-device match as the local match. on destroy the copies
+    // a quarantine group also covers devices on a quarantine-on network that are not exempt: the same
+    // rules once more with notExemptDeviceMatch as the local match. on destroy the copies
     // are always deleted, so the delete does not depend on the quarantine config at create time
     const newDev = createOrDestroy === "destroy" || newDeviceTagUids.map(String).includes(String(uid));
     switch (action) {
@@ -1204,7 +1204,7 @@ async function setupTagsRules(options) {
                 op,
                 comment: `rule_${pid}`,
                 specs: ["src,src", "dst,dst"],
-                undecided: true,
+                notExempt: true,
               });
             parameters.push({ table: "mangle", chain: options.byPassChain, target: markChain, localSet: devSet, localFlagCount: 1 });
             parameters.push({ table: "mangle", chain: options.byPassChain, target: markChain, localSet: netSet, localFlagCount: 2 });
@@ -1359,14 +1359,14 @@ async function setupTagsRules(options) {
   const rules = [];
 
   for (const parameter of parameters) {
-    const { table, chain, target, limit, localSet, localFlagCount, undecided } = parameter;
+    const { table, chain, target, limit, localSet, localFlagCount, notExempt } = parameter;
     const local = {
       set: localSet,
       set6: localSet,
       specs: new Array(localFlagCount).fill("src"),
       positive: true,
       portSet: localPortSet,
-      undecided,
+      notExempt,
     }
     ruleOptions.src = local;
     rules.push(... await generateRules(Object.assign({}, ruleOptions, {table, chain, target, limit})))
@@ -1859,19 +1859,19 @@ async function manipulateFiveTupleRule(options) {
     rule.pro(proto);
   if (srcSet)
     rule.set(srcSet, src.specs.join(","), src.negate);
-  if (src.undecided)
-    undecidedDeviceMatch(rule, 'src');
+  if (src.notExempt)
+    notExemptDeviceMatch(rule, 'src');
   if (src.portSet)
     rule.set(src.portSet, 'src', src.portNegate);
   if (src.ifSet)
     rule.set(src.ifSet, 'src,src');
   if (dstSet)
     rule.set(dstSet, dst.specs.join(","), dst.negate);
-  if (dst.undecided) {
-    // replies to a connection a decided device opened never meet the address exception
+  if (dst.notExempt) {
+    // replies to a connection an exempt device opened never meet the address exception
     if (ctDir === 'REPLY')
       return;
-    undecidedDeviceMatch(rule, 'dst', ctDir);
+    notExemptDeviceMatch(rule, 'dst', ctDir);
   }
   if (dst.portSet)
     rule.set(dst.portSet, 'dst', dst.portNegate);
@@ -1954,7 +1954,7 @@ module.exports = {
   setupIntfsRules,
   setupRuleGroupRules,
   manipulateFiveTupleRule,
-  undecidedDeviceMatch,
+  notExemptDeviceMatch,
   VPN_CLIENT_WAN_PREFIX,
   VIRT_WAN_GROUP_PREFIX
 }
