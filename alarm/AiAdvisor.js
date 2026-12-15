@@ -20,13 +20,10 @@ const _ = require('lodash');
 const log = require('../net2/logger.js')(__filename);
 const aiCloud = require('./AiCloud.js');
 const aiVerdictStore = require('./AiVerdictStore.js');
-const aiRuleManager = require('./AiRuleManager.js');
 
 // set on an alarm once the LLM gave its verdict, so it is not asked about again when it comes back to the alarm queue
 const VERDICT_FIELD = 'p.ai.verdict';
 const REASON_FIELD = 'p.ai.reason';
-// the pattern the verdict is kept under, on alarms whose pattern cannot be worked out from the alarm itself
-const PATTERN_FIELD = 'p.ai.pattern';
 
 // the LLM gave no usable answer, so the alarm goes out as it is
 const UNANSWERED = { value: 'unanswered' };
@@ -47,10 +44,6 @@ class AiAdvisor {
       return false;
     }
     if (alarm[VERDICT_FIELD]) {
-      return false;
-    }
-    // an IDS alarm from a signature the LLM wrote is its own conclusion already
-    if (aiRuleManager.isAiSignature(alarm['p.suricata.signatureId'])) {
       return false;
     }
     if (!alarm['p.device.mac']) {
@@ -144,4 +137,3 @@ class AiAdvisor {
 module.exports = new AiAdvisor();
 module.exports.VERDICT_FIELD = VERDICT_FIELD;
 module.exports.REASON_FIELD = REASON_FIELD;
-module.exports.PATTERN_FIELD = PATTERN_FIELD;

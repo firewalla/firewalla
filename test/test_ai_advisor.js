@@ -24,7 +24,6 @@ const aiAdvisor = require('../alarm/AiAdvisor.js');
 const aiCloud = require('../alarm/AiCloud.js');
 const aiVerdictStore = require('../alarm/AiVerdictStore.js');
 const deviceReviewSummary = require('../sensor/DeviceReviewSummary.js');
-const aiRuleManager = require('../alarm/AiRuleManager.js');
 const HostManager = require('../net2/HostManager.js');
 const AM2 = require('../alarm/AlarmManager2.js');
 const DeviceReviewPlugin = require('../sensor/DeviceReviewPlugin.js');
@@ -171,7 +170,7 @@ describe('AiAdvisor', function () {
       await Promise.all([
         aiCloud.ask('alarm_judge', MAC, alarmInput()),
         aiCloud.ask('alarm_judge', MAC, alarmInput()),
-        aiCloud.ask('device_review', MAC, { summary: { device: { mac: MAC }, existingRules: [] } }),
+        aiCloud.ask('device_review', MAC, { summary: { device: { mac: MAC } } }),
       ]);
       expect(calls.map((call) => call.questionType)).to.have.members(['alarm_judge', 'alarm_judge', 'device_review']);
       for (let i = 1; i < calls.length; i++) {
@@ -349,14 +348,6 @@ describe('AiAdvisor', function () {
       expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { type: 'ALARM_ACA' }))).to.be.false;
       expect(aiAdvisor.shouldJudgeAlarm(securityAlarm(MAC, { isSecurityAlarm: () => false }))).to.be.false;
     });
-
-    it('no longer lets an LLM write a rule about one device', async () => {
-      const mute = { layer: 'alarm', reason: 'x', match: { type: 'ALARM_BRO_NOTICE', 'p.device.mac': MAC } };
-      const drop = { layer: 'aca_judge', reason: 'x', match: { 'finding.type': 'beacon', 'device.id': MAC }, action: 'drop' };
-      const ignoreMac = { layer: 'aca_detect', reason: 'x', detector: 'beacon', field: 'ignore_macs', value: MAC };
-      const records = await aiRuleManager.applyRules([mute, drop, ignoreMac], { source: 'device_review', device: MAC });
-      expect(records).to.have.lengthOf(0);
-    });
   });
 
   describe('judging a finding before it is alarmed on', () => {
@@ -453,42 +444,24 @@ describe('AiAdvisor', function () {
     });
   });
 
-  describe('acting on what a device review concluded about its signals', () => {
+  describe('raising the problems a device review found', () => {
     const plugin = new DeviceReviewPlugin({});
     const host = { o: { mac: MAC } };
     const settings = { reportedTtl: 600 };
-    const heldBackPattern = 'ALARM_BRO_NOTICE|SSL::Invalid_Server_Cert|old.example.com|443|nas';
+    const destinationsById = new Map([['d1', '198.51.100.9'], ['d2', 'anydesk.example.com']]);
     // the alarms the plugin would have raised
     let shown;
 
-    // what the box knows behind the ids of one NAS's signals, as the summary builder numbers them
-    function reviewSignals() {
-      const findings = [
-        { type: 'c2_destination', action: 'alarm', domain: 'relay.example.net', dst: '203.0.113.5', dst_p: 443 },
-        { type: 'fan_out', action: 'alarm' },
-      ];
-      const alarms = [
-        { type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.ip': '198.51.100.7', 'p.dest.port': 443 },
-        { type: 'ALARM_ACA', 'p.dest.name': 'relay.example.net' },
-      ];
-      const heldBack = [{ pattern: heldBackPattern, reason: 'looked harmless' }];
-      const destinations = [{ dest: '198.51.100.9' }, { dest: 'own-router' }];
-      return deviceReviewSummary.numberSignals(findings, alarms, heldBack, destinations, 'nas');
-    }
-
     before(() => {
-      originals.getDeviceTypeByMac2 = aiAdvisor.getDeviceTypeByMac;
       originals.sendAlarm = plugin.sendAlarm;
-      aiAdvisor.getDeviceTypeByMac = async () => 'nas';
-      plugin.sendAlarm = async (alarmHost, dest, message, severity, dedup, pattern) => {
-        shown.push({ dest, message, severity, dedup, pattern });
+      plugin.sendAlarm = async (alarmHost, dest, message, severity, dedup) => {
+        shown.push({ dest, message, severity, dedup });
         return true;
       };
       useMemoryStore();
     });
 
     after(() => {
-      aiAdvisor.getDeviceTypeByMac = originals.getDeviceTypeByMac2;
       plugin.sendAlarm = originals.sendAlarm;
       restoreRedis();
     });
@@ -498,105 +471,60 @@ describe('AiAdvisor', function () {
       shown = [];
     });
 
-    it('keeps each verdict under the pattern the judges look up, and skips what it cannot place', async () => {
-      const counts = await plugin.applySignalVerdicts(host, [
-        { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
-        { id: 's2', verdict: 'noise', reason: 'a backup job' },
-        { id: 's3', verdict: 'real', reason: 'it serves malware', severity: 'high' },
-        { id: 's9', verdict: 'real', reason: 'no such signal' },
-        { id: 's1', verdict: 'harmless' },
-        'nonsense',
-      ], await reviewSignals(), settings);
-      expect(counts).to.eql({ kept: 2, shown: 0 });
-      expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').verdict).to.equal('noise');
-      expect(savedVerdict('ALARM_ACA|c2_destination|relay.example.net|443|nas').by).to.equal('device_review');
-      expect(savedVerdict('ALARM_INTEL||cdn.example.org|443|nas').verdict).to.equal('real');
-      // noise on a sweep names no destination, so it is not kept; the real one is about an alarm the owner has seen, so none is raised
-      expect(memoryStore.hashes.size).to.equal(2);
+    it('shows the owner an alarm for each problem and keeps it as history for later reviews', async () => {
+      const raisedCount = await plugin.raiseProblems(host, [
+        { id: 'd1', reason: 'steady uploads to an address nobody can name', severity: 'high' },
+        { id: 'd2', reason: 'a remote-access tool' },
+      ], destinationsById, settings);
+      expect(raisedCount).to.equal(2);
+      expect(shown[0]).to.eql({
+        dest: '198.51.100.9', message: 'steady uploads to an address nobody can name', severity: 'high',
+        dedup: `device_review:${MAC}:198.51.100.9`,
+      });
+      // a problem without a severity is medium
+      expect(shown[1].severity).to.equal('medium');
+      const history = memoryStore.hashes.get(`device_review:reported:${MAC}`);
+      expect(Object.keys(history)).to.have.members(['198.51.100.9', 'anydesk.example.com']);
+      expect(JSON.parse(history['198.51.100.9'])).to.include({ what: 'steady uploads to an address nobody can name', severity: 'high' });
+    });
+
+    it('skips a problem that names no destination of the summary, and takes no problems at all', async () => {
+      expect(await plugin.raiseProblems(host, [{ id: 'd9', reason: 'made up' }, { reason: 'no id' }], destinationsById, settings)).to.equal(0);
+      expect(await plugin.raiseProblems(host, undefined, destinationsById, settings)).to.equal(0);
       expect(shown).to.have.lengthOf(0);
     });
 
-    it('shows the owner every real verdict that is not about an alarm already raised, and keeps it as history', async () => {
-      const counts = await plugin.applySignalVerdicts(host, [
-        { id: 's1', verdict: 'real', reason: 'a NAS reaching a tunnel service', severity: 'high' },
-        { id: 's2', verdict: 'real', reason: 'the NAS swept the LAN' },
-        { id: 's5', verdict: 'real', reason: 'steady uploads to an address nobody can name', severity: 'medium' },
-      ], await reviewSignals(), settings);
-      expect(counts).to.eql({ kept: 3, shown: 3 });
-      expect(shown[0]).to.eql({
-        dest: 'relay.example.net', message: 'a NAS reaching a tunnel service', severity: 'high',
-        dedup: `device_review:${MAC}:relay.example.net`, pattern: 'ALARM_ACA|c2_destination|relay.example.net|443|nas',
-      });
-      // a finding with no destination is told apart by its pattern, and a real verdict without a severity is medium
-      expect(shown[1].dest).to.be.null;
-      expect(shown[1].severity).to.equal('medium');
-      expect(shown[1].dedup).to.equal(`device_review:${MAC}:ALARM_ACA|fan_out|||nas`);
-      // what the review saw in the traffic alone has a pattern of its own
-      expect(shown[2].pattern).to.equal('REVIEW||198.51.100.9||nas');
-      expect(savedVerdict('REVIEW||198.51.100.9||nas').verdict).to.equal('real');
-      const history = memoryStore.hashes.get(`device_review:reported:${MAC}`);
-      expect(Object.keys(history)).to.have.members(['relay.example.net', 'ALARM_ACA|fan_out|||nas', '198.51.100.9']);
-      expect(JSON.parse(history['198.51.100.9']).what).to.equal('steady uploads to an address nobody can name');
+    it('leaves the verdicts of the alarm and finding judges alone', async () => {
+      await plugin.raiseProblems(host, [{ id: 'd1', reason: 'x', severity: 'high' }], destinationsById, settings);
+      const verdictKeys = Array.from(memoryStore.hashes.keys()).filter((key) => key.startsWith('ai:verdict:'));
+      expect(verdictKeys).to.have.lengthOf(0);
     });
 
-    it('gives the router itself no id to be called real by', async () => {
-      const signals = await reviewSignals();
-      expect(Array.from(signals.keys())).to.eql(['s1', 's2', 's3', 's4', 's5']);
-      expect(signals.get('s5')).to.eql({ kind: 'destination', pattern: 'REVIEW||198.51.100.9||nas', dest: '198.51.100.9' });
+    it('keeps a problem that could not be raised out of the history', async () => {
+      plugin.sendAlarm = async () => false;
+      try {
+        expect(await plugin.raiseProblems(host, [{ id: 'd1', reason: 'x' }], destinationsById, settings)).to.equal(0);
+      } finally {
+        plugin.sendAlarm = async (alarmHost, dest, message, severity, dedup) => {
+          shown.push({ dest, message, severity, dedup });
+          return true;
+        };
+      }
+      expect(memoryStore.hashes.has(`device_review:reported:${MAC}`)).to.be.false;
+    });
+  });
+
+  describe('what the LLM held back', () => {
+    before(() => {
+      useMemoryStore();
     });
 
-    it('gives an id only where a verdict would be used, and shows what was judged before', async () => {
-      await aiVerdictStore.save('ALARM_ACA|exec_download|203.0.113.80|80|nas', { value: 'real', reason: 'x' }, 'aca_judge');
-      await aiVerdictStore.save('ALARM_ACA|dns_bypass|dns.example.com|443|nas', { value: 'noise', reason: 'x' }, 'aca_judge');
-      await aiVerdictStore.save('ALARM_INTEL||cdn.example.org|443|nas', { value: 'real', reason: 'x' }, 'alarm_judge');
-      const findings = [
-        // the rules only record or drop these, so nothing would ever look a verdict on them up
-        { type: 'beacon', action: 'event', dst: '198.51.100.7', dst_p: 8443 },
-        { type: 'tls_fingerprint', action: 'drop', domain: 'edge.example.com', dst_p: 443 },
-        // judged real before: it stands, so there is nothing left to say
-        { type: 'exec_download', action: 'alarm', dst: '203.0.113.80', dst_p: 80 },
-        // judged noise before: the review may overrule it
-        { type: 'dns_bypass', action: 'alarm', domain: 'dns.example.com', dst_p: 443 },
-        // never judged, and the rules alarm on it
-        { type: 'c2_destination', action: 'alarm', domain: 'relay.example.net', dst_p: 443 },
-      ];
-      const alarms = [
-        { type: 'ALARM_INTEL', 'p.dest.name': 'cdn.example.org', 'p.dest.port': 443 },
-        { type: 'ALARM_INTEL', 'p.dest.name': 'new.example.org', 'p.dest.port': 443 },
-      ];
-      const signals = await deviceReviewSummary.numberSignals(findings, alarms, [], [], 'nas');
-      expect(findings.map((finding) => finding.id)).to.eql([undefined, undefined, undefined, 's1', 's2']);
-      expect(findings.map((finding) => finding.judged)).to.eql([undefined, undefined, 'real', 'noise', undefined]);
-      expect(alarms.map((alarm) => alarm.id)).to.eql([undefined, 's3']);
-      expect(alarms[0].judged).to.equal('real');
-      expect(signals.size).to.equal(3);
+    after(() => {
+      restoreRedis();
     });
 
-    it('lets the ACA judge and the alarm judge reuse the review verdicts without asking', async () => {
-      await plugin.applySignalVerdicts(host, [
-        { id: 's1', verdict: 'noise', reason: "the vendor's relay" },
-        { id: 's3', verdict: 'real', reason: 'it serves malware' },
-      ], await reviewSignals(), settings);
-      const otherNas = {
-        finding: { type: 'c2_destination', domain: 'relay.example.net', dst: '203.0.113.9', dst_p: 443 },
-        device: { id: 'AA:BB:CC:00:00:09', type: 'nas', alarmFields: {} },
-      };
-      const finding = await aiAdvisor.judgeFinding(otherNas, { name: 'c2_tunnel_or_mining' });
-      const alarm = await aiAdvisor.judgeAlarm({
-        type: 'ALARM_INTEL', 'p.device.mac': 'AA:BB:CC:00:00:09', 'p.dest.name': 'cdn.example.org', 'p.dest.port': 443,
-      });
-      expect(finding.value).to.equal('noise');
-      expect(alarm.value).to.equal('real');
-      expect(alarm.reason).to.equal('it serves malware');
-      expect(calls).to.have.lengthOf(0);
-    });
-
-    it('overrules what an earlier judge held back, and shows the owner what was kept from them', async () => {
-      await aiVerdictStore.save(heldBackPattern, { value: 'noise', reason: 'looked harmless' }, 'alarm_judge');
-      await plugin.applySignalVerdicts(host, [{ id: 's4', verdict: 'real', reason: 'it is where the program came from' }], await reviewSignals(), settings);
-      expect(savedVerdict(heldBackPattern).verdict).to.equal('real');
-      expect(shown).to.have.lengthOf(1);
-      expect(shown[0].dest).to.equal('old.example.com');
+    beforeEach(() => {
+      clearMemoryStore();
     });
 
     it('lists what was held back for one device since a time', async () => {
@@ -665,7 +593,7 @@ describe('DeviceReviewPlugin picking devices', function () {
   });
 });
 
-describe('DeviceReviewSummary signals', function () {
+describe('DeviceReviewSummary', function () {
   const originals = {};
 
   before(() => {
@@ -676,29 +604,11 @@ describe('DeviceReviewSummary signals', function () {
     aiVerdictStore.getHeldBack = originals.getHeldBack;
   });
 
-  it('gives every finding the rules alarm on, alarm, held-back signal and destination its own id, except an ACA alarm', async () => {
-    const findings = [{ type: 'beacon', action: 'alarm' }, { type: 'exec_download', action: 'alarm' }];
-    const alarms = [{ type: 'ALARM_ACA' }, { type: 'ALARM_INTEL' }];
-    const heldBack = [{ pattern: 'ALARM_INTEL||a.example.com|443|nas' }];
-    const destinations = [{ dest: 'cdn.example.org' }];
-    const hgetAsync = rclient.hgetAsync;
-    // no verdict on the box for any of them
-    rclient.hgetAsync = async () => null;
-    let signals = null;
-    try {
-      signals = await deviceReviewSummary.numberSignals(findings, alarms, heldBack, destinations, 'nas');
-    } finally {
-      rclient.hgetAsync = hgetAsync;
-    }
-    expect(findings.map((finding) => finding.id)).to.eql(['s1', 's2']);
-    expect(alarms[0]).to.not.have.property('id');
-    expect(alarms[1].id).to.equal('s3');
-    expect(heldBack[0].id).to.equal('s4');
-    expect(destinations[0].id).to.equal('s5');
-    expect(signals.get('s1')).to.eql({ kind: 'finding', pattern: 'ALARM_ACA|beacon|||nas', dest: null });
-    expect(signals.get('s3')).to.eql({ kind: 'alarm', pattern: 'ALARM_INTEL||||nas', dest: null });
-    expect(signals.get('s4')).to.eql({ kind: 'heldBack', pattern: 'ALARM_INTEL||a.example.com|443|nas', dest: 'a.example.com' });
-    expect(signals.size).to.equal(5);
+  it('gives every destination an id, except the router itself', () => {
+    const destinations = [{ dest: '198.51.100.9' }, { dest: 'own-router' }, { dest: 'cdn.example.org' }];
+    const destinationsById = deviceReviewSummary.numberDestinations(destinations);
+    expect(destinations.map((row) => row.id)).to.eql(['d1', undefined, 'd2']);
+    expect(Array.from(destinationsById.entries())).to.eql([['d1', '198.51.100.9'], ['d2', 'cdn.example.org']]);
   });
 
   it('lists only the security alarms of the device', async () => {

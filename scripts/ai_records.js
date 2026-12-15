@@ -15,9 +15,9 @@
 
 'use strict';
 
-// Lists the issues, actions, rules and alarm verdicts an LLM left on this box, and takes one back
+// Lists what an LLM left on this box: the problems its device reviews raised, the actions it took, its verdicts and what it held back; and takes one back
 
-const USAGE = 'usage: bin/node scripts/ai_rules.js [list [issues | actions | rules | verdicts | suppressed] | remove-rule <id> | remove-action <id> | forget-verdict <pattern>]';
+const USAGE = 'usage: bin/node scripts/ai_records.js [list [problems | actions | verdicts | heldback] | remove-action <id> | forget-verdict <pattern>]';
 
 // keep the output to what this script prints: no node warnings, no info logs from the modules it loads
 process.removeAllListeners('warning');
@@ -25,7 +25,6 @@ const log = require('../net2/logger.js')(__filename);
 log.setGlobalLogLevel('error');
 
 const rclient = require('../util/redis_manager.js').getRedisClient();
-const aiRuleManager = require('../alarm/AiRuleManager.js');
 const aiActionManager = require('../alarm/AiActionManager.js');
 
 // a short local time such as 12-04 09:30
@@ -54,43 +53,6 @@ async function describeDevice(mac) {
   return `${name} (${mac})`;
 }
 
-// what an aca_judge or alarm match is about, e.g. "beacon to 1.2.3.4:443"
-function describeMatch(match) {
-  let kind = match['finding.type'] || match['p.aca.type'] || match.type || 'finding';
-  const target = match['finding.domain'] || match['finding.dst'] || match['p.dest.name'] || match['p.dest.ip'];
-  const port = match['finding.dst_p'] || match['p.dest.port'];
-  if (target) {
-    kind = `${kind} to ${target}`;
-  }
-  if (port) {
-    kind = `${kind}:${port}`;
-  }
-  return kind;
-}
-
-// what the rule makes the box do, in plain words
-function describeRule(record) {
-  const rule = record.rule || {};
-  const applied = record.applied || {};
-  if (record.layer === 'ids') {
-    return `new IDS signature ${applied.sid}: ${rule.signature}`;
-  }
-  if (record.layer === 'aca_detect') {
-    if (applied.field === 'ignore_macs') {
-      return `${applied.detector}: never report this device`;
-    }
-    if (applied.field === 'ignore_ports') {
-      return `${applied.detector}: never report port ${applied.value}`;
-    }
-    return `${applied.detector}: never report ${applied.value}`;
-  }
-  if (record.layer === 'aca_judge') {
-    const actionWords = { alarm: 'keep alarming', event: 'record only, no alarm', drop: 'ignore' };
-    return `${describeMatch(rule.match || {})}: ${actionWords[rule.action] || rule.action}`;
-  }
-  return `mute ${describeMatch(rule.match || {})}`;
-}
-
 // what the action does, in plain words
 function describeAction(record) {
   if (record.action === 'pause_device') {
@@ -103,25 +65,25 @@ function describeAction(record) {
   return `block ${record.dest} for ${who}, ${record.hours}h`;
 }
 
-async function listIssues() {
+async function listProblems() {
   const keys = await rclient.keysAsync('device_review:reported:*');
-  const issues = [];
+  const problems = [];
   for (const key of keys) {
     const mac = key.substring('device_review:reported:'.length);
     const entries = await rclient.hgetallAsync(key) || {};
     for (const dest of Object.keys(entries)) {
-      const issue = JSON.parse(entries[dest]);
-      issue.dest = dest;
-      issue.mac = mac;
-      issues.push(issue);
+      const problem = JSON.parse(entries[dest]);
+      problem.dest = dest;
+      problem.mac = mac;
+      problems.push(problem);
     }
   }
-  issues.sort((a, b) => a.ts - b.ts);
+  problems.sort((a, b) => a.ts - b.ts);
 
-  console.log(`=== Issues the LLM raised as alarms, last 7 days (${issues.length}) ===`);
-  for (const issue of issues) {
-    console.log(`${formatTime(issue.ts)}  [${issue.severity}]  ${await describeDevice(issue.mac)}  ->  ${issue.dest}`);
-    console.log(`    ${issue.what}`);
+  console.log(`=== Problems device reviews raised as alarms, last 7 days (${problems.length}) ===`);
+  for (const problem of problems) {
+    console.log(`${formatTime(problem.ts)}  [${problem.severity}]  ${await describeDevice(problem.mac)}  ->  ${problem.dest}`);
+    console.log(`    ${problem.what}`);
   }
   console.log('');
 }
@@ -144,41 +106,7 @@ async function listActions() {
   console.log('');
 }
 
-async function listRules() {
-  const rules = await aiRuleManager.getRules();
-  rules.sort((a, b) => a.id - b.id);
-
-  // aca_detect and ids rules apply to every device, the others to the device they were written for
-  const everyDevice = [];
-  const byDevice = {};
-  for (const record of rules) {
-    if (record.layer === 'aca_detect' || record.layer === 'ids') {
-      everyDevice.push(record);
-      continue;
-    }
-    const mac = record.device || 'unknown';
-    if (!byDevice[mac]) {
-      byDevice[mac] = [];
-    }
-    byDevice[mac].push(record);
-  }
-
-  console.log(`=== Rules (${rules.length}) ===`);
-  console.log(`--- For every device (${everyDevice.length}) ---`);
-  for (const record of everyDevice) {
-    console.log(`#${record.id}  [${record.layer}]  ${describeRule(record)}`);
-    console.log(`    why: ${record.reason}`);
-  }
-  for (const mac of Object.keys(byDevice)) {
-    console.log(`--- ${await describeDevice(mac)} (${byDevice[mac].length}) ---`);
-    for (const record of byDevice[mac]) {
-      console.log(`#${record.id}  [${record.layer}]  ${describeRule(record)}`);
-      console.log(`    why: ${record.reason}`);
-    }
-  }
-}
-
-// the LLM's verdict on each alarm pattern, used for every device until it expires
+// the LLM's verdict on each pattern, used for every device of the type until it expires
 async function listVerdicts() {
   const keys = await rclient.keysAsync('ai:verdict:*');
   const verdicts = [];
@@ -193,7 +121,7 @@ async function listVerdicts() {
   }
   verdicts.sort((a, b) => Number(a.ts) - Number(b.ts));
 
-  console.log(`=== Alarm verdicts (${verdicts.length}) ===`);
+  console.log(`=== Verdicts (${verdicts.length}) ===`);
   for (const verdict of verdicts) {
     const daysLeft = Math.round(verdict.ttl / 86400 * 10) / 10;
     console.log(`${formatTime(Number(verdict.ts))}  [${verdict.verdict}]  ${verdict.pattern}  used ${verdict.hits} times, ${daysLeft} days left`);
@@ -203,7 +131,7 @@ async function listVerdicts() {
 }
 
 // the alarms the user did not see because the LLM judged them noise
-async function listSuppressed() {
+async function listHeldBack() {
   const entries = await rclient.lrangeAsync('ai:suppressed', 0, -1);
   console.log(`=== Alarms kept from the user, newest first (${entries.length}) ===`);
   for (const raw of entries) {
@@ -214,22 +142,19 @@ async function listSuppressed() {
   console.log('');
 }
 
-// section is one of issues, actions, rules, verdicts or suppressed; without it, all of them
+// section is one of problems, actions, verdicts or heldback; without it, all of them
 async function list(section) {
-  if (!section || section === 'issues') {
-    await listIssues();
+  if (!section || section === 'problems') {
+    await listProblems();
   }
   if (!section || section === 'actions') {
     await listActions();
   }
-  if (!section || section === 'rules') {
-    await listRules();
-  }
   if (!section || section === 'verdicts') {
     await listVerdicts();
   }
-  if (!section || section === 'suppressed') {
-    await listSuppressed();
+  if (!section || section === 'heldback') {
+    await listHeldBack();
   }
 }
 
@@ -239,15 +164,6 @@ async function main() {
 
   if (command === 'list') {
     await list(id);
-    return;
-  }
-  if (command === 'remove-rule' && id) {
-    const removed = await aiRuleManager.removeRule(id);
-    if (removed) {
-      console.log(`Rule ${id} removed`);
-    } else {
-      console.log(`No rule ${id}`);
-    }
     return;
   }
   if (command === 'remove-action' && id) {

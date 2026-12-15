@@ -24,13 +24,12 @@ const AM2 = require('../alarm/AlarmManager2.js');
 const am2 = new AM2();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
 const aiVerdictStore = require('../alarm/AiVerdictStore.js');
-const aiRuleManager = require('../alarm/AiRuleManager.js');
 const aiActionManager = require('../alarm/AiActionManager.js');
 const sysManager = require('../net2/SysManager.js');
 const FireRouter = require('../net2/FireRouter.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
-// written by DeviceReviewPlugin: what reviews called real and showed the owner for a device, one field per destination
+// written by DeviceReviewPlugin: the problems reviews raised for a device, one field per destination
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 // written by AcaLogPlugin: every finding of a device, newest first
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
@@ -45,7 +44,7 @@ const COMMON_PORTS = [53, 80, 123, 443, 853, 993, 5223, 5228];
 // Sums up what one device did lately for a device review: its traffic, the signals about it, and what earlier reviews did
 class DeviceReviewSummary {
 
-  // returns the summary to send, and for each signal id in it what only the box knows: { pattern, kind, dest }
+  // returns the summary to send, and the destination behind each id in it
   async build(host, settings) {
     const mac = host.o.mac;
     const deviceType = aiAdvisor.getDeviceType(host);
@@ -69,8 +68,8 @@ class DeviceReviewSummary {
     const listed = this.pickDestinations(rows, namedDestinations, settings.topCount);
     this.hideOwnRouter(listed.destinations);
 
-    // 4. Every line the LLM may give a verdict on gets an id; the rest is context
-    const signals = await this.numberSignals(findingPick.findings, alarms, heldBack, listed.destinations, deviceType);
+    // 4. Every destination gets an id, which is how the LLM names the ones that are a problem
+    const destinationsById = this.numberDestinations(listed.destinations);
 
     let firstSeen = null;
     if (host.o.firstFoundTimestamp) {
@@ -106,9 +105,8 @@ class DeviceReviewSummary {
         raised: await this.getRaisedBefore(mac),
         actions: await this.getPastActions(mac),
       },
-      existingRules: await this.getExistingRules(mac, listed.destinations),
     };
-    return { summary: summary, signals: signals };
+    return { summary: summary, destinationsById: destinationsById };
   }
 
   // the connections the device opened since a time, grouped by destination, with their totals
@@ -236,60 +234,20 @@ class DeviceReviewSummary {
     return rows;
   }
 
-  // gives an id to every line the LLM may give a verdict on, and returns what the box knows behind each id:
-  // the pattern its verdict is kept under, what kind of line it is, and the destination it is about, if any.
-  // A finding or an alarm without an id is only context for the LLM.
-  async numberSignals(findings, alarms, heldBack, destinations, deviceType) {
-    const signals = new Map();
+  // gives every destination an id and returns id -> destination
+  numberDestinations(destinations) {
+    const destinationsById = new Map();
     let count = 0;
-    for (const finding of findings) {
-      const pattern = aiVerdictStore.patternOfFinding(finding, deviceType);
-      const judged = await aiVerdictStore.peek(pattern);
-      if (judged) {
-        finding.judged = judged;
-      }
-      // a verdict is only looked up before an alarm, so one on a finding the rules record or drop would never be used;
-      // and a real verdict stands, noise cannot replace it
-      if (finding.action !== 'alarm' || judged === 'real') {
-        continue;
-      }
-      count++;
-      finding.id = `s${count}`;
-      signals.set(finding.id, { kind: 'finding', pattern: pattern, dest: finding.domain || finding.dst || null });
-    }
-    for (const alarm of alarms) {
-      // an ACA alarm is one of the findings above
-      if (alarm.type === 'ALARM_ACA') {
-        continue;
-      }
-      const pattern = aiVerdictStore.patternOfAlarm(alarm, deviceType);
-      const judged = await aiVerdictStore.peek(pattern);
-      if (judged) {
-        alarm.judged = judged;
-      }
-      if (judged === 'real') {
-        continue;
-      }
-      count++;
-      alarm.id = `s${count}`;
-      signals.set(alarm.id, { kind: 'alarm', pattern: pattern, dest: alarm['p.dest.name'] || alarm['p.dest.ip'] || null });
-    }
-    for (const row of heldBack) {
-      count++;
-      row.id = `s${count}`;
-      signals.set(row.id, { kind: 'heldBack', pattern: row.pattern, dest: row.pattern.split('|')[2] || null });
-    }
     for (const row of destinations) {
-      // the router itself is never a problem, so the LLM gets no id to call it one by
+      // the router itself is never a problem, so the LLM gets no id to name it by
       if (row.dest === OWN_ROUTER) {
         continue;
       }
       count++;
-      row.id = `s${count}`;
-      // what the review saw in the traffic itself, with no detector behind it
-      signals.set(row.id, { kind: 'destination', pattern: aiVerdictStore.buildPattern('REVIEW', '', row.dest, '', deviceType), dest: row.dest });
+      row.id = `d${count}`;
+      destinationsById.set(row.id, row.dest);
     }
-    return signals;
+    return destinationsById;
   }
 
   // every destination the findings and alarms name, with its IP when one is given
@@ -431,7 +389,7 @@ class DeviceReviewSummary {
     return actions;
   }
 
-  // what earlier reviews called real and showed the owner for the device, given to the next review as history
+  // the problems earlier reviews raised for the device, given to the next review as history
   async getRaisedBefore(mac) {
     const rawRecords = await rclient.hgetallAsync(`${REPORTED_KEY_PREFIX}${mac}`);
     const raised = [];
@@ -448,57 +406,6 @@ class DeviceReviewSummary {
       });
     }
     return raised;
-  }
-
-  // LLM rules the box already has about this device's destinations, so they are not written again
-  async getExistingRules(mac, rows) {
-    const destinations = [];
-    for (const row of rows) {
-      destinations.push(row.dest);
-      // a signal line with no traffic has no addresses
-      for (const ip of row.sampleIps || []) {
-        destinations.push(ip);
-      }
-    }
-
-    const existing = [];
-    const records = await aiRuleManager.getRules();
-    for (const record of records) {
-      // rules of the retired aca_judge layer and ignore_macs name one device, which the LLM no longer does
-      if (!['ids', 'aca_detect'].includes(record.layer) || record.rule.field === 'ignore_macs') {
-        continue;
-      }
-      // written while looking at this device
-      let related = record.device === mac;
-
-      // a signature is about the device when it names one of the addresses the device reached
-      if (!related && record.layer === 'ids') {
-        const signature = String(record.rule.signature || '');
-        for (const destination of destinations) {
-          if (signature.includes(destination)) {
-            related = true;
-            break;
-          }
-        }
-      }
-
-      // an ignore list holds suffixes, so "github.com" is about "api.github.com"
-      if (!related && record.layer === 'aca_detect') {
-        const value = String(record.rule.value).toLowerCase().replace(/^\*\./, '');
-        for (const destination of destinations) {
-          const name = String(destination).toLowerCase();
-          if (name === value || name.endsWith(`.${value}`)) {
-            related = true;
-            break;
-          }
-        }
-      }
-
-      if (related) {
-        existing.push(_.omit(record.rule, ['reason']));
-      }
-    }
-    return existing;
   }
 
   // the device's alarms in the window, with the fields an alarm rule can match on

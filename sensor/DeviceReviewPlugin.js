@@ -30,8 +30,6 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const aiAdvisor = require('../alarm/AiAdvisor.js');
 const aiCloud = require('../alarm/AiCloud.js');
-const aiVerdictStore = require('../alarm/AiVerdictStore.js');
-const aiRuleManager = require('../alarm/AiRuleManager.js');
 const aiActionManager = require('../alarm/AiActionManager.js');
 const sysManager = require('../net2/SysManager.js');
 const deviceReviewSummary = require('./DeviceReviewSummary.js');
@@ -39,7 +37,7 @@ const deviceReviewSummary = require('./DeviceReviewSummary.js');
 // publish a MAC to review that device now, or anything else to run a round now
 const RUN_CHANNEL = 'device_review:run';
 const LAST_REVIEW_KEY_PREFIX = 'device_review:last:';
-// what reviews called real and showed the owner for a device, one field per destination, read back by DeviceReviewSummary as history
+// the problems reviews raised for a device, one field per destination, read back by DeviceReviewSummary as history
 const REPORTED_KEY_PREFIX = 'device_review:reported:';
 const RECENT_FINDINGS_KEY_PREFIX = 'aca:findings:';
 const ALARM_TYPE = 'ai_review';
@@ -249,58 +247,41 @@ class DeviceReviewPlugin extends Sensor {
       return;
     }
 
-    // 3. Rules and actions: a normal device can still teach a detector what to leave alone
+    // 3. Each problem the LLM found is shown to the owner
+    const raisedCount = await this.raiseProblems(host, answer.problems, built.destinationsById, settings);
+
+    // 4. What the LLM wants contained right away is blocked for a while, and the owner is told
     const origin = { source: 'device_review', device: mac };
-    const ruleRecords = await aiRuleManager.applyRules(answer.rules, origin);
     const actionRecords = await aiActionManager.applyActions(answer.actions, origin);
-    log.info(`LLM review of ${mac}: applied ${ruleRecords.length} of ${(answer.rules || []).length} rules, took ${actionRecords.length} of ${(answer.actions || []).length} actions`);
-
-    // 4. Verdicts on signals: kept so the judges of single alarms and findings reuse them, and a real one is shown to the owner
-    const counts = await this.applySignalVerdicts(host, answer.verdicts, built.signals, settings);
-    log.info(`LLM review of ${mac}: kept ${counts.kept} of ${(answer.verdicts || []).length} verdicts on signals, showed the owner ${counts.shown}`);
-
-    // 5. Tell the owner what Firewalla did
     await this.announceActions(host, actionRecords);
+    log.info(`LLM review of ${mac}: raised ${raisedCount} of ${(answer.problems || []).length} problems, took ${actionRecords.length} of ${(answer.actions || []).length} actions`);
   }
 
-  // signalVerdicts is the LLM's [{ id, verdict, reason, severity }]; signals says what each id is: { pattern, kind, dest }
-  async applySignalVerdicts(host, signalVerdicts, signals, settings) {
+  // problems is the LLM's [{ id, reason, severity }], each about the destination with that id; returns how many reached the owner
+  async raiseProblems(host, problems, destinationsById, settings) {
     const mac = host.o.mac;
     const reportedKey = `${REPORTED_KEY_PREFIX}${mac}`;
-    const counts = { kept: 0, shown: 0 };
-    for (const signalVerdict of signalVerdicts || []) {
-      const signal = signals.get(signalVerdict.id);
-      if (!signal || !['real', 'noise'].includes(signalVerdict.verdict)) {
-        log.info(`Skip a review verdict on ${signalVerdict.id}, it names no signal of the summary or is neither real nor noise`);
+    let raisedCount = 0;
+    for (const problem of problems || []) {
+      const dest = destinationsById.get(problem.id);
+      if (!dest) {
+        log.info(`Skip a problem about ${problem.id}, the summary has no destination with that id`);
         continue;
       }
-      const verdict = { value: signalVerdict.verdict, reason: String(signalVerdict.reason || '') };
-      if (verdict.value === 'noise' && !aiVerdictStore.canKeepNoise(signal.pattern)) {
-        continue;
-      }
-      const standing = await aiVerdictStore.save(signal.pattern, verdict, aiCloud.REVIEW_QUESTION);
-      if (standing === verdict) {
-        counts.kept++;
-      }
-      // an alarm the owner has seen already needs no second one
-      if (verdict.value !== 'real' || signal.kind === 'alarm') {
-        continue;
-      }
-
-      // one alarm per subject: the alarm dedup drops the same one again within the hour
-      const subject = signal.dest || signal.pattern;
-      const severity = signalVerdict.severity || 'medium';
-      const sent = await this.sendAlarm(host, signal.dest, verdict.reason, severity, `device_review:${mac}:${subject}`, signal.pattern);
+      const reason = String(problem.reason || '');
+      const severity = problem.severity || 'medium';
+      // one alarm per destination: the alarm dedup drops the same one again within the hour
+      const sent = await this.sendAlarm(host, dest, reason, severity, `device_review:${mac}:${dest}`);
       if (!sent) {
         continue;
       }
-      counts.shown++;
+      raisedCount++;
       // kept as history for later reviews
-      const record = { what: verdict.reason, severity: severity, ts: Date.now() / 1000 };
-      await rclient.hsetAsync(reportedKey, subject, JSON.stringify(record));
+      const record = { what: reason, severity: severity, ts: Date.now() / 1000 };
+      await rclient.hsetAsync(reportedKey, dest, JSON.stringify(record));
       await rclient.expireAsync(reportedKey, settings.reportedTtl);
     }
-    return counts;
+    return raisedCount;
   }
 
   // each action Firewalla took gets its own alarm, so the user knows what changed and how to undo it
@@ -322,9 +303,8 @@ class DeviceReviewPlugin extends Sensor {
     return `Firewalla paused this device's internet access for ${action.hours} hours.`;
   }
 
-  // dest is where the device went, or null; message is what the user reads; dedup keeps one alarm per subject;
-  // pattern is the verdict the alarm shows, absent for an alarm about an action
-  async sendAlarm(host, dest, message, severity, dedup, pattern) {
+  // dest is where the device went, or null; message is what the user reads; dedup keeps one alarm per subject
+  async sendAlarm(host, dest, message, severity, dedup) {
     if (!am2.isCyberSecurityEnabled()) {
       return false;
     }
@@ -344,11 +324,6 @@ class DeviceReviewPlugin extends Sensor {
       // the device may already be blocked from the destination, by an action of this same review
       'p.aca.skipPolicyMatch': true,
     });
-    if (pattern) {
-      payload[aiAdvisor.VERDICT_FIELD] = 'real';
-      payload[aiAdvisor.REASON_FIELD] = message;
-      payload[aiAdvisor.PATTERN_FIELD] = pattern;
-    }
     if (net.isIP(dest)) {
       payload['p.dest.ip'] = dest;
     } else if (dest) {
