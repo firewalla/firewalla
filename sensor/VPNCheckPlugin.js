@@ -150,7 +150,7 @@ class VPNCheckPlugin extends Sensor {
           cloud_check_result = false;
         }
       } catch (err) {
-        log.error("Failed to check vpn port forwarding:", err);
+        log.error("Failed to check vpn port forwarding:", err.message);
         cloud_check_result = null;
       }
       if (type == 'wireguard') {

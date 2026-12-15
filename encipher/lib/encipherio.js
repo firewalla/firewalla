@@ -1772,7 +1772,7 @@ let legoEptCloud = class {
   async eptinviteGroupByRid(gid, rid) {
     // log.info("inviting ", rid, " to ", gid);
     const rinfo = await this.rendezvousMap(rid)
-    log.info("found rinfo", rinfo);
+    log.info("found rinfo for", rinfo && rinfo.value);
     return rinfo
   }
 
