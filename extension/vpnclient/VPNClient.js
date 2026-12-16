@@ -50,6 +50,7 @@ const INTERNET_OFF_ON_THRESHOLD = 2; // consecutive good checks to take it as up
 const INTERNET_UNKNOWN_THRESHOLD = 5; // consecutive checks that could not tell, before the link alone is taken as the verdict
 const INTERNET_TEST_IPS = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 const PING_TEST_MAX_COUNT = 8;
+const DEFAULT_PING_LOSS_RATE = 50;
 const START_PING_TEST_COUNT = 3; // the check after a start only has to tell a tunnel that works from one that does not
 const PING_TEST_TIMEOUT = 12000;
 // curl gives up after -m 5 itself, this only ends a wrapper that hangs
@@ -874,16 +875,20 @@ class VPNClient {
     });
   }
 
-  async saveSettings(settings) {
-    const settingsPath = this._getSettingsPath();
-    let defaultSettings = {
+  static _defaultSettings() {
+    return {
+      pingTestLossRate: DEFAULT_PING_LOSS_RATE,
       serverSubnets: [],
       overrideDefaultRoute: true,
-      routeDNS: true,
       c2sSNATDisabled: false,
+      routeDNS: true,
       strictVPN: false
-    }; // default settings
-    const mergedSettings = Object.assign({}, defaultSettings, settings);
+    };
+  }
+
+  async saveSettings(settings) {
+    const settingsPath = this._getSettingsPath();
+    const mergedSettings = Object.assign(VPNClient._defaultSettings(), settings);
     this.settings = mergedSettings;
     await fs.writeFileAsync(settingsPath, JSON.stringify(mergedSettings), { encoding: 'utf8' });
     sem.emitEvent({
@@ -896,13 +901,7 @@ class VPNClient {
 
   async loadSettings() {
     const settingsPath = this._getSettingsPath();
-    let settings = {
-      serverSubnets: [],
-      overrideDefaultRoute: true,
-      c2sSNATDisabled: false,
-      routeDNS: true,
-      strictVPN: false
-    }; // default settings
+    let settings = VPNClient._defaultSettings();
     if (await fs.accessAsync(settingsPath, fs.constants.R_OK).then(() => { return true; }).catch(() => { return false; })) {
       const settingsContent = await fs.readFileAsync(settingsPath, { encoding: 'utf8' });
       settings = Object.assign({}, settings, JSON.parse(settingsContent));
@@ -1558,8 +1557,9 @@ class VPNClient {
     const targets = (_.isEmpty(configured) ? INTERNET_TEST_IPS : configured).slice(0, 3);
     const count = this.settings.pingTestCount || PING_TEST_MAX_COUNT;
     const results = await Promise.all(targets.map(target => this._runPingTest(target, quick ? Math.min(count, START_PING_TEST_COUNT) : count)));
-    const verdict = VPNClient._pingVerdict(results);
-    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] verdict ${verdict}`);
+    const lossRate = VPNClient.normalizePingLossRate(this.settings.pingTestLossRate);
+    const verdict = VPNClient._pingVerdict(results, lossRate);
+    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] max loss ${lossRate}% verdict ${verdict}`);
     return verdict;
   }
 
@@ -1597,9 +1597,14 @@ class VPNClient {
     return match ? Number(match[1]) : null;
   }
 
-  // true if any target got at least half of its replies, false if every target was conclusive and none did
-  static _pingVerdict(results) {
-    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null : r.successCount * 2 >= r.totalCount));
+  static normalizePingLossRate(value) {
+    // At 100% even a completely unreachable target would pass.
+    return Number.isFinite(value) ? _.clamp(value, 0, 99) : DEFAULT_PING_LOSS_RATE;
+  }
+
+  static _pingVerdict(results, lossRate = DEFAULT_PING_LOSS_RATE) {
+    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null :
+      (r.totalCount - r.successCount) * 100 <= r.totalCount * lossRate));
   }
 
   // true if any probe passed, false if all of them failed, null if none passed and some could not tell

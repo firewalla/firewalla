@@ -1192,6 +1192,21 @@ describe('test netbot input validation', function() {
     }
   });
 
+  describe('VPN internet health settings', function() {
+    for (const pingTestLossRate of [-1, 100, "30"]) {
+      it(`rejects pingTestLossRate ${JSON.stringify(pingTestLossRate)} before saving`, async() => {
+        await shouldReject(() => cmd('saveVpnProfile', { type: 'openvpn', profileId: 'vpn_1', settings: { pingTestLossRate } }), 400, /^'pingTestLossRate'/);
+      });
+    }
+
+    for (const pingTestLossRate of [0, 99]) {
+      it(`accepts pingTestLossRate ${pingTestLossRate}`, async() => {
+        const settings = { pingTestLossRate, autoFallbackOnInternetLoss: true };
+        await shouldReject(() => cmd('saveOvpnProfile', { type: 'no_such_type', profileId: 'vpn_1', settings }), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
   describe('dnsTestDomain', function() {
 
     // the domain goes into a root shell line of test_wan.sh, so a value that is not a domain is refused before the client is looked up

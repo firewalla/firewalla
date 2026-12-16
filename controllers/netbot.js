@@ -3587,6 +3587,8 @@ class netBot extends ControllerBot {
       case "saveOvpnProfile": {
         const profileId = value.profileId;
         const settings = value.settings || {};
+        if (settings.pingTestLossRate !== undefined && VPNClient.normalizePingLossRate(settings.pingTestLossRate) !== settings.pingTestLossRate)
+          throw { code: 400, msg: "'pingTestLossRate' should be a number between 0 and 99" };
         // the domain is queried by the client's DNS test, which runs it in a root shell line
         if (settings.dnsTestDomain && !(_.isString(settings.dnsTestDomain) && validator.isFQDN(settings.dnsTestDomain)))
           throw { code: 400, msg: "'dnsTestDomain' should be a domain name" };

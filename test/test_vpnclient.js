@@ -601,6 +601,13 @@ describe('Test vpnClient internet probes', function() {
   describe('_pingVerdict', () => {
     const r = (successCount, totalCount = 8) => ({ successCount, totalCount });
 
+    it('should accept loss at the configured limit and keep inconclusive results', () => {
+      expect(VPNClient._pingVerdict([r(5)], 37.5)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(5)], 37)).to.equal(false);
+      expect(VPNClient._pingVerdict([r(7), r(8)], 0)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(0)], 99)).to.equal(false);
+    });
+
     it('should pass a target at half of the replies', () => {
       expect(VPNClient._pingVerdict([r(4)])).to.equal(true);
       expect(VPNClient._pingVerdict([r(3)])).to.equal(false);
@@ -705,6 +712,15 @@ describe('Test vpnClient internet probes', function() {
   });
 
   describe('_runPingTests', () => {
+    it('should use the profile threshold, clamping stored numbers and defaulting invalid values', async() => {
+      const client = newStubClient();
+      for (const [rate, received, expected] of [[0, 7, false], [30, 5, false], [75, 2, true], [100, 0, false], [-1, 8, true], ['0', 4, true]]) {
+        client.settings.pingTestLossRate = rate;
+        client._runPingTest = async(target, totalCount) => ({ target, totalCount, successCount: received });
+        expect(await client._runPingTests(), String(rate)).to.equal(expected);
+      }
+    });
+
     function pingStub(client) {
       const calls = [];
       client._runPingTest = async(target, count) => {
