@@ -108,6 +108,7 @@
       "rebootWindowEndHour": 5
     },
     "WOLSensor": {},
+    "CaptivePortalPlugin": {},
     "APIRelaySensor": {},
     "VPNRelaySensor": {},
     "BoneSensor": {},

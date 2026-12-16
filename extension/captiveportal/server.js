@@ -14,9 +14,10 @@
  */
 'use strict';
 // Captive portal page server, runs on the box. The box sends HTTP of guests that have not logged
-// in here; any GET gets the login page, POST /ok authorizes the guest's MAC through fwapc, and the
-// box stops intercepting it. Node 12 compatible. Built into firewalla as a test version; the
-// CaptivePortalPlugin runs the asset copy instead once one is installed.
+// in here; any GET gets the login page, POST /ok logs the guest's MAC in with the box's local API,
+// and the box stops intercepting it. Node 12 compatible. Built
+// into firewalla as a test version; the CaptivePortalPlugin runs the asset copy instead once one
+// is installed.
 
 const http = require('http');
 const fs = require('fs');
@@ -45,7 +46,7 @@ function isObject(value) {
 // Success page, which turns the iOS sheet's button into Done
 const DEFAULTS = {
   port: 8890,
-  fwapc: 'http://127.0.0.1:8841',
+  api: 'http://127.0.0.1:8834',
   successUrl: '',
   successSeconds: 5,
   // page text; config.json is read on every request, so edits apply without a restart
@@ -75,7 +76,7 @@ function loadConfig() {
   config.page = Object.assign({}, DEFAULTS.page, pick(DEFAULTS.page, file.page), pick(DEFAULTS.page, user.page));
   // the box's CaptivePortalPlugin passes these
   if (process.env.PORT) config.port = Number(process.env.PORT);
-  if (process.env.FWAPC_URL) config.fwapc = process.env.FWAPC_URL;
+  if (process.env.API_URL) config.api = process.env.API_URL;
   return config;
 }
 
@@ -149,13 +150,14 @@ function macOf(ip) {
   });
 }
 
-function fwapc(method, apiPath, body) {
+// the box's login of the guest, a FireApi command on the local API; its data is the login record
+function boxLogin(mac, ip) {
   return new Promise(resolve => {
-    const data = body ? JSON.stringify(body) : null;
-    const req = http.request(config.fwapc + '/v1' + apiPath, {
-      method,
+    const data = JSON.stringify({ mac, ip });
+    const req = http.request(config.api + '/v1/encipher/simple?command=cmd&item=captivePortal:login', {
+      method: 'POST',
       timeout: 10000,
-      headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {},
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
     }, res => {
       let text = '';
       res.on('data', chunk => { text += chunk; });
@@ -167,39 +169,54 @@ function fwapc(method, apiPath, body) {
     });
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', err => resolve({ code: 0, body: null, text: err.message }));
-    if (data) req.write(data);
+    req.write(data);
     req.end();
   });
 }
 
+// each login is a FireApi call charged to the app's rate limit, which the owner's app on the LAN
+// shares: a repeat from the same guest gets its last answer, and the calls per minute are capped
+const REPEAT_MS = 5000;
+const LOGINS_PER_MIN = 30;
+const recent = new Map();
+let minute = { start: 0, count: 0 };
+
 async function login(req, res) {
   const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  const now = Date.now();
+  const last = recent.get(ip);
+  if (last && now - last.at < REPEAT_MS) return reply(res, 200, 'done', last.vars);
+  if (now - minute.start >= 60000) minute = { start: now, count: 0 };
+  if (minute.count >= LOGINS_PER_MIN) {
+    if (minute.count++ === LOGINS_PER_MIN) log(`over ${LOGINS_PER_MIN} logins a minute, refusing until the next minute`);
+    return reply(res, 503, 'error');
+  }
+  minute.count++;
   const mac = await macOf(ip);
   if (!mac) {
     log(`login from ${ip}: no MAC found`);
     return reply(res, 500, 'error');
   }
-  // fwapc lists a new station up to ~15s after it connects, and the box shows the page before
-  // that, so a quick tap waits for fwapc rather than failing
-  let r = await fwapc('POST', '/captive/authorized', { mac });
-  for (let i = 0; i < 20 && r.code === 400; i++) {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    r = await fwapc('POST', '/captive/authorized', { mac });
-  }
-  if (r.code !== 200 || !r.body) {
+  const r = await boxLogin(mac, ip);
+  const record = r.code === 200 && r.body && r.body.data;
+  if (!record || !record.mac) {
     log(`login of ${mac} (${ip}) failed: ${r.code} ${r.text}`);
     return reply(res, 500, 'error');
   }
-  const hours = Math.round((r.body.expiresAt - r.body.createdAt) / 3600);
-  log(`login of ${mac} (${ip}) on ${r.body.ssid} for ${hours}h`);
+  const hours = Math.round((record.expiresAt - record.createdAt) / 3600);
+  log(`login of ${mac} (${ip}) on ${record.network} for ${hours}h`);
   // read now, so edits apply to the next login
   const current = loadConfig();
   const secs = Number(current.successSeconds) || 5;
-  // the box takes the MAC off its redirect list on the login event, well within the countdown
+  // the box lets the MAC through on the login, well within the countdown
   // the guest reached the box by a redirect, so the box address is the one it connected to
   const box = (req.socket.localAddress || '').replace(/^::ffff:/, '');
-  const url = current.successUrl || `http://${box}:${config.port}/success`;
-  reply(res, 200, 'done', { hours, secs, url: escapeHtml(url) });
+  const host = box.includes(':') ? `[${box}]` : box;
+  const url = current.successUrl || `http://${host}:${config.port}/success`;
+  const vars = { hours, secs, url: escapeHtml(url) };
+  for (const [key, x] of recent) if (now - x.at >= REPEAT_MS) recent.delete(key);
+  recent.set(ip, { at: now, vars });
+  reply(res, 200, 'done', vars);
 }
 
 const server = http.createServer((req, res) => {
