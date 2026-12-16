@@ -129,6 +129,10 @@ async function ensureCreateRuleGroupChain(uuid) {
   initializedRuleGroups[uuid] = 1;
 }
 
+function getQoSChainName(level, subPrio, owanUUID) {
+  return `FW_QOS_${owanUUID ? "OW_" : ""}${level}_${subPrio}`;
+}
+
 function getRuleGroupChainName(uuid, action) {
   switch (action) {
     case "qos":
@@ -526,33 +530,8 @@ async function setupGlobalRules(options) {
   }
   switch (action) {
     case "qos": {
-      qdisc = qdisc || "fq_codel";
-      if (!qosHandler) {
-        throw new Error("Reached QoS rule limit");
-      }
-      const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-      const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-      priority = priority || qos.DEFAULT_PRIO;
-      qdisc = qdisc || "fq_codel";
-      const model = platform.getName();
-      let rootClassId = "1";
-      if (rateLimit || qdisc === "netem") {
-        let parentHTBQdisc = "1";
-
-        if (createOrDestroy === "create") {
-          await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-          await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-        } else {
-          await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-          await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-        }
-      } else {
-        let subclassId = getNoLimitQoSClassId(priority);
-        if (createOrDestroy === "create")
-          await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-        else
-          await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-      }
+      let fwmark, fwmask;
+      ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
       if(qdisc === "netem"){
         // currently, only App Disturb will use netem and app disturb not controlled by FW_QOS_SWITCH
         const fwmark_disturb = qos.SKIP_QOS_SWITCH | fwmark;
@@ -573,7 +552,7 @@ async function setupGlobalRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: `FW_QOS_GLOBAL_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("GLOBAL", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -717,32 +696,8 @@ async function setupGenericIdentitiesRules(options) {
   }
   switch (action) {
     case "qos": {
-      qdisc = qdisc || "fq_codel";
-      if (!qosHandler) {
-        throw new Error("Reached QoS rule limit");
-      }
-      const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-      const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-      priority = priority || qos.DEFAULT_PRIO;
-      qdisc = qdisc || "fq_codel";
-      const model = platform.getName();
-      let rootClassId = "1";
-      if (rateLimit || qdisc === "netem") {
-        let parentHTBQdisc = "1";
-        if (createOrDestroy === "create") {
-          await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-          await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-        } else {
-          await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-          await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-        }
-      } else {
-        let subclassId = getNoLimitQoSClassId(priority);
-        if (createOrDestroy === "create")
-          await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-        else
-          await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-      }
+      let fwmark, fwmask;
+      ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
       if(qdisc === "netem"){
         // currently, only App Disturb will use netem and app disturb not controlled by FW_QOS_SWITCH
         const fwmark_disturb = qos.SKIP_QOS_SWITCH | fwmark;
@@ -760,7 +715,7 @@ async function setupGenericIdentitiesRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: `FW_QOS_DEV_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -925,32 +880,8 @@ async function setupDevicesRules(options) {
   }
   switch (action) {
     case "qos": {
-      qdisc = qdisc || "fq_codel";
-      if (!qosHandler) {
-        throw new Error("Reached QoS rule limit");
-      }
-      const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-      const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-      priority = priority || qos.DEFAULT_PRIO;
-      qdisc = qdisc || "fq_codel";
-      const model = platform.getName();
-      let rootClassId = "1";
-      if (rateLimit || qdisc === "netem") {
-        let parentHTBQdisc = "1";
-        if (createOrDestroy === "create") {
-          await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-          await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-        } else {
-          await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-          await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-        }
-      } else {
-        let subclassId = getNoLimitQoSClassId(priority);
-        if (createOrDestroy === "create")
-          await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-        else
-          await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-      }
+      let fwmark, fwmask;
+      ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
       if(qdisc === "netem"){
         // currently, only App Disturb will use netem and app disturb not controlled by FW_QOS_SWITCH
         const fwmark_disturb = qos.SKIP_QOS_SWITCH | fwmark;
@@ -968,7 +899,7 @@ async function setupDevicesRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: `FW_QOS_DEV_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -1140,32 +1071,8 @@ async function setupTagsRules(options) {
     const newDev = createOrDestroy === "destroy" || newDeviceTagUids.map(String).includes(String(uid));
     switch (action) {
       case "qos": {
-        qdisc = qdisc || "fq_codel";
-        if (!qosHandler) {
-          throw new Error("Reached QoS rule limit");
-        }
-        const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-        const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-        priority = priority || qos.DEFAULT_PRIO;
-        qdisc = qdisc || "fq_codel";
-        const model = platform.getName();
-        let rootClassId = "1";
-        if (rateLimit || qdisc === "netem") {
-          let parentHTBQdisc = "1";
-          if (createOrDestroy === "create") {
-            await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-            await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-          } else {
-            await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-            await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-          }
-        } else {
-          let subclassId = getNoLimitQoSClassId(priority);
-          if (createOrDestroy === "create")
-            await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-          else
-            await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-        }
+        let fwmark, fwmask;
+        ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
         if(qdisc === "netem"){
           // currently, only App Disturb will use netem and app disturb not controlled by FW_QOS_SWITCH
           const fwmark_disturb = qos.SKIP_QOS_SWITCH | fwmark;
@@ -1212,8 +1119,8 @@ async function setupTagsRules(options) {
             markTarget = connmarkCmd;
           }
         } else {
-          parameters.push({ table: "mangle", chain: `FW_QOS_DEV_G_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: devSet, localFlagCount: 1 });
-          parameters.push({ table: "mangle", chain: `FW_QOS_NET_G_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: netSet, localFlagCount: 2 });
+          parameters.push({ table: "mangle", chain: getQoSChainName("DEV_G", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: devSet, localFlagCount: 1 });
+          parameters.push({ table: "mangle", chain: getQoSChainName("NET_G", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: netSet, localFlagCount: 2 });
         }
         break;
       }
@@ -1389,6 +1296,35 @@ function getNoLimitQoSClassId(priority) {
   return subclassId;
 }
 
+// the HTB class and tc filter behind a qos policy's handler, common to every scope
+async function applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }) {
+  qdisc = qdisc || "fq_codel";
+  if (!qosHandler) {
+    throw new Error("Reached QoS rule limit");
+  }
+  const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
+  const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
+  priority = priority || qos.DEFAULT_PRIO;
+  const rootClassId = "1";
+  if (rateLimit || qdisc === "netem") {
+    const parentHTBQdisc = "1";
+    if (createOrDestroy === "create") {
+      await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
+      await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
+    } else {
+      await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
+      await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
+    }
+  } else {
+    const subclassId = getNoLimitQoSClassId(priority);
+    if (createOrDestroy === "create")
+      await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
+    else
+      await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
+  }
+  return { fwmark, fwmask, qdisc };
+}
+
 async function setupIntfsRules(options) {
   let { pid, fwScope, uuids = [], localPortSet = null, remoteSet4, remoteSet6, remoteTupleCount = 1, remotePositive = true, remotePortSet, proto,
     action = "block", direction = "bidirection", createOrDestroy = "create", ctstate = null,
@@ -1422,32 +1358,8 @@ async function setupIntfsRules(options) {
   const NetworkProfile = require('../net2/NetworkProfile.js');
   switch (action) {
     case "qos": {
-      qdisc = qdisc || "fq_codel";
-      if (!qosHandler) {
-        throw new Error("Reached QoS rule limit");
-      }
-      const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-      const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-      priority = priority || qos.DEFAULT_PRIO;
-      qdisc = qdisc || "fq_codel";
-      const model = platform.getName();
-      let rootClassId = "1";
-      if (rateLimit || qdisc === "netem") {
-        let parentHTBQdisc = "1";
-        if (createOrDestroy === "create") {
-          await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-          await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-        } else {
-          await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-          await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-        }
-      } else {
-        let subclassId = getNoLimitQoSClassId(priority);
-        if (createOrDestroy === "create")
-          await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-        else
-          await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-      }
+      let fwmark, fwmask;
+      ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
       if(qdisc === "netem"){
         // currently, only App Disturb will use netem and app disturb not controlled by FW_QOS_SWITCH
         const fwmark_disturb = qos.SKIP_QOS_SWITCH | fwmark;
@@ -1465,7 +1377,7 @@ async function setupIntfsRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: `FW_QOS_NET_${subPrio}`, target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("NET", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -1621,32 +1533,8 @@ async function setupRuleGroupRules(options) {
   }
   switch (action) {
     case "qos": {
-      qdisc = qdisc || "fq_codel";
-      if (!qosHandler) {
-        throw new Error("Reached QoS rule limit");
-      }
-      const fwmark = Number(qosHandler) << (trafficDirection === "upload" ? 23 : 16); // 23-29 bit is reserved for upload mark filter, 16-22 bit is reserved for download mark filter
-      const fwmask = trafficDirection === "upload" ? qos.QOS_UPLOAD_MASK : qos.QOS_DOWNLOAD_MASK;
-      priority = priority || qos.DEFAULT_PRIO;
-      qdisc = qdisc || "fq_codel";
-      const model = platform.getName();
-      let rootClassId = "1";
-      if (rateLimit || qdisc === "netem") {
-        let parentHTBQdisc = "1";
-        if (createOrDestroy === "create") {
-          await qos.createQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate);
-          await qos.createTCFilter(qosHandler, parentHTBQdisc, qosHandler, trafficDirection, filterPrio, fwmark);
-        } else {
-          await qos.destroyTCFilter(qosHandler, parentHTBQdisc, trafficDirection, filterPrio, fwmark);
-          await qos.destroyQoSClass(qosHandler, parentHTBQdisc, trafficDirection, rateLimit);
-        }
-      } else {
-        let subclassId = getNoLimitQoSClassId(priority);
-        if (createOrDestroy === "create")
-          await qos.createTCFilter(qosHandler, rootClassId, subclassId, trafficDirection, filterPrio, fwmark);
-        else
-          await qos.destroyTCFilter(qosHandler, rootClassId, trafficDirection, filterPrio, fwmark);
-      }
+      let fwmark, fwmask;
+      ({ fwmark, fwmask, qdisc } = await applyQoSTc({ qosHandler, trafficDirection, rateLimit, priority, qdisc, flowIsolation, increaseLatency, dropPacketRate, createOrDestroy, filterPrio }));
       //TODO: Not consider how App Disturb feature use RuleGroup Qos currently.
       if (options.byPassChain) {
         parameters.push({ table: "mangle", chain: `${getRuleGroupChainName(ruleGroupUUID, "qos")}_${subPrio}`, target: options.byPassChain });
