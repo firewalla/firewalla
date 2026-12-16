@@ -870,7 +870,9 @@ module.exports = class FlowMonitor {
     try {
       alarmManager2.applyConfig(alarm, []);
       log.info(`Cyber alarm for domain '${domain}' has been generated`, alarm);
-      await alarmManager2.checkAndSaveAsync(alarm);
+      // FireMain creates the alarm, the result decides whether the IP alarm is tried as well
+      const result = await alarmManager2.enqueueAlarm(alarm, true, undefined, true);
+      if (!_.isNumber(result)) throw Object.assign(new Error(`Alarm is not created: ${result}`), { code: result });
     } catch (err) {
       if (err.code === 'ERR_DUP_ALARM' || err.code === 'ERR_BLOCKED_BY_POLICY_ALREADY' || err.code === 'ERR_COVERED_BY_EXCEPTION') {
         log.info("Skip firing new alarm", err.message);

@@ -25,8 +25,8 @@ const _ = require('lodash');
 
 const firewalla = require('../net2/Firewalla');
 class CategoryMatcher {
-  static async newCategoryMatcher(category) {
-    if (firewalla.isMain()) {
+  static async newCategoryMatcher(category, activate = firewalla.isMain()) {
+    if (activate) {
       await categoryUpdater.activateCategory(category);
     }
     const domains = await categoryUpdater.getDomains(category);

@@ -200,6 +200,8 @@ class DestInfoIntel extends Intel {
       }
     }
 
+    // FireMain processes queued alarms while it is still loading the saved tables
+    await asn.initialized;
     const destASN = asn.getASN(destIP);
     if (destASN) alarm["p.dest.asn"] = destASN;
 

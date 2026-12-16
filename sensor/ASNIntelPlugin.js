@@ -65,11 +65,9 @@ class ASNIntelPlugin extends Sensor {
     if (!this.featureOn) asn.clearTable(item.family);
   }
 
-  // FireMon and FireApi load the saved table themselves, see extension/asn/asn.js
+  // FireApi loads the saved table itself, see extension/asn/asn.js
   sendRefresh(family) {
-    const event = { type: 'ASN_REFRESH', family, message: `IPv${family}` };
-    sem.sendEventToFireMon(event);
-    sem.sendEventToFireApi(event);
+    sem.sendEventToFireApi({ type: 'ASN_REFRESH', family, message: `IPv${family}` });
   }
 
   async globalOff() {
