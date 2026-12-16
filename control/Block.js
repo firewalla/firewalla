@@ -129,8 +129,8 @@ async function ensureCreateRuleGroupChain(uuid) {
   initializedRuleGroups[uuid] = 1;
 }
 
-function getQoSChainName(level, subPrio) {
-  return `FW_QOS_${level}_${subPrio}`;
+function getQoSChainName(level, subPrio, owanUUID) {
+  return `FW_QOS_${owanUUID ? "OW_" : ""}${level}_${subPrio}`;
 }
 
 function getRuleGroupChainName(uuid, action) {
@@ -552,7 +552,7 @@ async function setupGlobalRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: getQoSChainName("GLOBAL", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("GLOBAL", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -715,7 +715,7 @@ async function setupGenericIdentitiesRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -899,7 +899,7 @@ async function setupDevicesRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("DEV", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
@@ -1119,8 +1119,8 @@ async function setupTagsRules(options) {
             markTarget = connmarkCmd;
           }
         } else {
-          parameters.push({ table: "mangle", chain: getQoSChainName("DEV_G", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: devSet, localFlagCount: 1 });
-          parameters.push({ table: "mangle", chain: getQoSChainName("NET_G", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: netSet, localFlagCount: 2 });
+          parameters.push({ table: "mangle", chain: getQoSChainName("DEV_G", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: devSet, localFlagCount: 1 });
+          parameters.push({ table: "mangle", chain: getQoSChainName("NET_G", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}`, localSet: netSet, localFlagCount: 2 });
         }
         break;
       }
@@ -1377,7 +1377,7 @@ async function setupIntfsRules(options) {
           markTarget = connmarkCmd;
         }
       } else {
-        parameters.push({ table: "mangle", chain: getQoSChainName("NET", subPrio), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
+        parameters.push({ table: "mangle", chain: getQoSChainName("NET", subPrio, owanUUID), target: `CONNMARK --set-xmark 0x${fwmark.toString(16)}/0x${fwmask.toString(16)}` });
       }
       break;
     }
