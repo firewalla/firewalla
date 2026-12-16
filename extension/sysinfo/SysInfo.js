@@ -35,6 +35,7 @@ const { exec, execFile } = require('child-process-promise');
 const { execSync } = require('child_process')
 
 const rclient = require('../../util/redis_manager.js').getRedisClient()
+const flowStore = require('../../net2/FlowStore.js')
 
 const platformLoader = require('../../platform/PlatformLoader.js');
 const platform = platformLoader.getPlatform();
@@ -414,11 +415,7 @@ function getTimestamp() {
 async function getConns() {
   // get conns in last 24 hours
   try {
-    const keys = await rclient.keysAsync('flow:conn:*');
-
-    let results = await Promise.all(
-      keys.map(key => rclient.zcountAsync(key, '-inf', '+inf'))
-    );
+    const results = (await flowStore.countByKey('flow:conn:')).map(key => key.count);
 
     if(results.length > 0) {
       conn = results.reduce((a,b) => (a + b));
@@ -668,12 +665,7 @@ function getTopStats() {
 }
 
 async function getTop5Flows() {
-  let flows = await rclient.keysAsync("flow:conn:*");
-
-  let stats = await Promise.all(flows.map(async (flow) => {
-    let count = await rclient.zcountAsync(flow, "-inf", "+inf")
-    return {name: flow, count: count};
-  }))
+  let stats = await flowStore.countByKey("flow:conn:");
 
   return stats.sort((a, b) => b.count - a.count).slice(0, 5);
 }
