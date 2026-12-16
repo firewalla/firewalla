@@ -73,6 +73,12 @@ const UNLINK_IF_EXPIRABLE_SCRIPT = EXPIRABLE_CHECK +
   'redis.call("unlink", KEYS[1]) redis.call("zrem", KEYS[2], ARGV[2]) return h';
 const ZADD_IF_EXISTS_SCRIPT = 'if redis.call("exists", KEYS[1]) == 0 then return 0 end ' +
   'return redis.call("zadd", KEYS[2], ARGV[1], ARGV[2])';
+// removes the members of a MAC index whose record (ARGV[1] .. mac) is gone, in one step so a record
+// written meanwhile keeps its member
+const ZREM_WITHOUT_RECORD_SCRIPT = 'local n = 0 ' +
+  'for _, mac in ipairs(redis.call("zrange", KEYS[1], 0, -1)) do ' +
+  'if redis.call("exists", ARGV[1] .. mac) == 0 then redis.call("zrem", KEYS[1], mac) n = n + 1 end end ' +
+  'return n';
 
 function arrayDiff(a, b) {
   return a.filter(function(i) {return b.indexOf(i) < 0;});
@@ -479,6 +485,14 @@ class OldDataCleanSensor extends Sensor {
     )
   }
 
+  // a host:mac record also expires on its own TTL, which leaves its member in host:active:mac;
+  // cleanHostData only visits records that still exist
+  async cleanHostActive() {
+    const count = await rclient.evalAsync(ZREM_WITHOUT_RECORD_SCRIPT, 1, Constants.REDIS_KEY_HOST_ACTIVE, hostTool.getMacKey(''));
+    if (count)
+      log.info(`Removed ${count} devices without a record from ${Constants.REDIS_KEY_HOST_ACTIVE}`);
+  }
+
   async cleanupAlarmExtendedKeys() {
     // scan _alarm and _alarmDetail together
     const keys = await rclient.scanResults('_alarm*');
@@ -588,6 +602,7 @@ class OldDataCleanSensor extends Sensor {
       if (withHostTTL)
         this.hostTTLRunning = true;
       await this.regularClean(fullClean, withHostTTL);
+      await this.cleanHostActive();
       await Host.destroyOrphanEnvs().catch(err => {
         log.error('Failed to destroy ipsets of removed devices', err);
       });

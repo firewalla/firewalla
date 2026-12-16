@@ -51,7 +51,7 @@ cache = true
 
 cache_size = 1024
 
-cache_min_ttl = 2400
+cache_min_ttl = 60
 cache_max_ttl = 86400
 cache_neg_min_ttl = 60
 

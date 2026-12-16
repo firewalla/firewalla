@@ -71,6 +71,11 @@ class DataUsageSensor extends Sensor {
         // reload on a busy box no longer queues one more reload per network info reload
         this.reloadCleanNeeded = false;
         this.reloadJob = new scheduler.UpdateJob(this._reloadDataUsageAndJobs.bind(this), 0);
+        // a clean reload (startup, data plan, timezone) always runs
+        this.reloadGate = new scheduler.ChangeGate("DataUsageSensor", async () => ({
+          timezone: sysManager.getTimezone(),
+          wans: sysManager.getWanInterfaces().map(i => i.uuid).sort()
+        }), () => sysManager.isInputGateOn());
         sclient.on("message", async (channel, message) => {
           if (channel === Message.MSG_SYS_TIMEZONE_RELOADED) {
             log.info(`System timezone is reloaded, will reload data usage statistics and jobs ...`, message);
@@ -85,6 +90,7 @@ class DataUsageSensor extends Sensor {
         });
 
         sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
+          this.reloadGate.touch();
           await this.reloadDataUsageAndJobs(false); // no need to flush generated data usage statistics in case of network change
         });
 
@@ -380,7 +386,12 @@ class DataUsageSensor extends Sensor {
       // read and cleared before the run, so a request that comes in during it is kept for the next one
       const clean = this.reloadCleanNeeded;
       this.reloadCleanNeeded = false;
-      await lock.acquire("LOCK_RELOAD_DATA_USAGE", async () => {
+      return this.reloadGate.run(() => this._reloadLocked(clean), clean);
+    }
+
+    // resolves false when the reload failed
+    _reloadLocked(clean) {
+      return lock.acquire("LOCK_RELOAD_DATA_USAGE", async () => {
         const dataPlan = await this.getDataPlan();
         const timezone = sysManager.getTimezone();
         const globalDate = dataPlan && dataPlan.date || 1;
@@ -434,8 +445,10 @@ class DataUsageSensor extends Sensor {
           await this.generateLast12MonthDataUsage(date, wanUUID);
         }
         await this.setMonthlyDataReady();
+        return true;
       }).catch((err) => {
         log.error(`Failed to reload data usage and jobs`, err.message);
+        return false;
       });
     }
 

@@ -36,6 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
+const { omitSecrets } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -142,6 +143,7 @@ const TimeUsageTool = require('../flow/TimeUsageTool.js');
 const NetworkProfile = require('./NetworkProfile.js');
 const KernelCrashMonitor = require('./KernelCrashMonitor.js');
 const lock = new AsyncLock();
+const scheduler = require('../util/scheduler.js');
 // one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
@@ -188,6 +190,7 @@ module.exports = class HostManager extends Monitorable {
 
       // ONLY register for these events in FireMain process
       if(f.isMain()) {
+        this.qosGate = new scheduler.ChangeGate("HostManager", () => this.qosInputs(), () => sysManager.isInputGateOn());
         sem.once('IPTABLES_READY', async () => {
           try {
             await this.getHostsAsync()
@@ -197,12 +200,15 @@ module.exports = class HostManager extends Monitorable {
           }
 
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
-            // global qos config will be applied to default WAN, need to re-apply in case of network change
-            if (this.policy && _.has(this.policy, "qos"))
-              await this.qos(this.policy.qos);
+            this.qosGate.touch();
+            await this.qosGate.run(async () => {
+              // global qos config will be applied to default WAN, need to re-apply in case of network change
+              if (this.policy && _.has(this.policy, "qos"))
+                await this.qos(this.policy.qos);
 
-            if (this.policy && _.has(this.policy, "app"))
-              await this.app(this.policy.app);
+              if (this.policy && _.has(this.policy, "app"))
+                await this.app(this.policy.app);
+            });
           })
 
           setInterval(() => this.validateSpoofs(), 5 * 60 * 1000)
@@ -1289,13 +1295,10 @@ module.exports = class HostManager extends Monitorable {
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
-    if (json.policy && json.policy.freeradius_server && json.policy.freeradius_server.radius && json.policy.freeradius_server.radius.clients) {
-      for (const client of json.policy.freeradius_server.radius.clients) {
-        if (client.secret) {
-          delete client.secret;
-        }
-      }
-    }
+    // freeradius server, client and user secrets; the mspd token saved at onboarding
+    for (const section of ['freeradius_server', 'mspd'])
+      if (json.policy && json.policy[section])
+        json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
     return json;
   }
 
@@ -1574,24 +1577,20 @@ module.exports = class HostManager extends Monitorable {
   async networkConfig(json, filterSensitive = false) {
     if (!platform.isFireRouterManaged())
       return;
-    const config = await FireRouter.getConfig(true);
+    let config = await FireRouter.getConfig(true);
     if (filterSensitive) {
+      // keys and passwords sit in many sections (VPN peers, AP profiles, mesh), strip them at every depth
+      config = omitSecrets(config);
       if (config && config.interface && config.interface.pppoe) {
         for (const key in config.interface.pppoe) {
-          const temp = _.omit(config.interface.pppoe[key], ['password', 'username']);
+          const temp = _.omit(config.interface.pppoe[key], ['username']);
           config.interface.pppoe[key] = temp;
-        }
-      }
-      if (config && config.interface && config.interface.wireguard) {
-        for (const key in config.interface.wireguard) {
-          const temp = _.omit(config.interface.wireguard[key], ['privateKey']);
-          config.interface.wireguard[key] = temp;
         }
       }
       if (config && config.hostapd) {
         for (const key of Object.keys(config.hostapd)) {
           if (config.hostapd[key].params) {
-            const temp = _.omit(config.hostapd[key].params, ['ssid', 'wpa_passphrase']);
+            const temp = _.omit(config.hostapd[key].params, ['ssid']);
             config.hostapd[key].params = temp;
           }
         }
@@ -2668,6 +2667,27 @@ module.exports = class HostManager extends Monitorable {
     }
   }
 
+  // what qos() and app() read from the network: the WAN roles, and readiness where it counts
+  async qosInputs() {
+    const wans = sysManager.getWanInterfaces();
+    const wanConfUUIDs = Object.keys(_.get(this.policy, "app.bandwidth.wanConfs") || {});
+    const uuids = _.uniq(wans.map(w => w.uuid).concat(wanConfUUIDs)).sort();
+    const primaryWan = sysManager.getPrimaryWanInterface();
+    const uuidViews = await sysManager.interfaceInputs(uuids.map(uuid => sysManager.getInterfaceViaUUID(uuid)), ['uuid', 'type', 'backup', 'ready']);
+    // app() skips backups whatever their readiness
+    for (const view of uuidViews)
+      if (view.backup === true)
+        delete view.ready;
+    return {
+      policy: _.cloneDeep({ qos: this.policy && this.policy.qos, app: this.policy && this.policy.app }),
+      wanType: sysManager.getWanType(),
+      primaryWan: primaryWan && primaryWan.uuid,
+      wans: await sysManager.interfaceInputs(wans, ['name', 'uuid', 'type', 'backup']),
+      uuidViews,
+      defaultWan: await sysManager.interfaceInputs([sysManager.getDefaultWanInterface()], ['uuid', 'backup'])
+    };
+  }
+
   async qos(policy, wanUUID) {
     if (wanUUID) { // per-wan config
       let upload = true;
@@ -3190,7 +3210,7 @@ module.exports = class HostManager extends Monitorable {
   // where new-device quarantine applies: the quarantine groups, and for each quarantine-on network
   // its group (the network switch wins over the system switch). Empty while the feature is off.
   // Only networks whose devices the box discovers are covered (o.monitoring, which is not the
-  // Monitoring switch): elsewhere no decision ever runs, so a device would stay blocked. VPN networks
+  // Monitoring switch): elsewhere no check ever runs, so a device would stay blocked. VPN networks
   // are left out because their clients have no MAC. The Monitoring switch is not read: as for a
   // group's own rules, acl_off_set stops enforcement where it is off
   getNewDeviceTagConfig() {

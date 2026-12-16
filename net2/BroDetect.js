@@ -1347,14 +1347,14 @@ class BroDetect {
           return
         }
 
-        // zeek records inter-network local flow multiple times, on each involving interface that zeek listens to
-        // only bridge mode or integrated APs are considered here, as router mode duplicates are dropped earlier
+        // zeek records local flow multiple times, on each involving interface that zeek listens to
         // if source is a VPN client, IP is NATed on the other interface and zeek sees it from Firewalla itself thus dropped already
         // don't drop in this case. also connection going to VPN client is not possible in bridge mode
-        if (!reverseLocal && !isIdentityIntf && (await sysManager.isBridgeMode() || await platform.hasIntegratedAPAssets())) {
+        if (!reverseLocal && !isIdentityIntf) {
           const pcapZeekPlugin = sl.getSensor("PcapZeekPlugin");
 
-          if (pcapZeekPlugin.listenOnParentIntf) {
+          // on physical ports, same-network traffic between two ports is captured on both, in router mode too
+          if (pcapZeekPlugin && pcapZeekPlugin.listenOnParentIntf) {
             // there's duplicated logs for local flows, and the duplicates are almost identical.
             // by removing zeek worker on port connecting gateway, we could be getting 1-2 logs, depending on how many zeek worker sees the traffic
             // there's no way to know from the a single log whether a duplicate exists, so a short lived cached is used for dedup here
@@ -1364,7 +1364,7 @@ class BroDetect {
               return
             }
             this.bridgeLocalFlow.set(key, true)
-          } else if (dstIntfInfo.gatewayMac == localMac) { 
+          } else if (dstIntfInfo.gatewayMac == localMac && (await sysManager.isBridgeMode() || await platform.hasIntegratedAPAssets())) {
             // drop log captured on dst interface
             log.verbose("Drop duplicated bridge traffic on dst interface: ", lhost, dhost);
             return

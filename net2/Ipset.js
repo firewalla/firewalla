@@ -180,7 +180,7 @@ const CONSTANTS = {
   IPSET_QOS_OFF: "qos_off_set",
   IPSET_QOS_OFF_MAC: "qos_off_mac_set",
   IPSET_NTP_OFF: "ntp_off_set",
-  // new-device quarantine: the quarantine-on networks, and the devices the box has decided about
+  // new-device quarantine: the quarantine-on networks, and the devices exempt from its early block
   IPSET_NEW_DEV_NETWORK: "new_dev_network_set",
   IPSET_NEW_DEV_EXEMPT_MAC: "new_dev_exempt_mac_set",
   IPSET_NEW_DEV_EXEMPT: "new_dev_exempt_set", // list:set of their per-host IP sets
