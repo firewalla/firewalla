@@ -10,7 +10,7 @@
 #            does not come up, go back to ntpd and count an attempt, 3 attempts write hold.
 #            system chrony (goldplus2, crystal): the drop-in from `dropin` makes chrony read our conf;
 #            if chrony does not come up on it, drop the conf so it restarts on the Ubuntu default.
-#            The drop-in survives a rollback, so it only selects our conf while this script exists.
+#            The drop-in lives in the overlay only and is written again by every FireMain start.
 #   revert   operator path: go back to ntpd (system chrony: the Ubuntu default conf) and write hold.
 #            Binaries, conf, drift and NTS cookies are kept, so clearing hold and `ensure` re-migrates.
 #            A hold of either kind expires after HOLD_TTL, see hold_expired.
@@ -43,7 +43,6 @@ SYSTEM_CHRONYD=/usr/sbin/chronyd
 SYSTEM_CHRONYC=/usr/bin/chronyc
 SYSTEM_STARTER=/usr/lib/systemd/scripts/chronyd-starter.sh
 DROPIN_NAME=chrony.service.d/20-firewalla-nts.conf
-RO_ROOT=/media/root-ro
 
 log() {
   logger -t chrony_nts "$*"
@@ -296,8 +295,8 @@ revert() {
 }
 
 dropin_content() {
-  # chrony reads our conf unless it is missing, on hold or this branch has no $SELF (the drop-in
-  # outlives a rollback, and an older branch neither renders nor maintains our conf); $$ is a literal $ for systemd
+  # chrony reads our conf unless it is missing, on hold or this branch has no $SELF (after a switch to an
+  # older branch without a reboot); $$ is a literal $ for systemd
   cat <<EOS
 # Written by $SELF: chrony reads $CONF
 # unless it is missing, $HOLD exists or $SELF is gone, then the Ubuntu default /etc/chrony/chrony.conf.
@@ -308,33 +307,17 @@ EOS
 }
 
 dropin() {
-  local live=/etc/systemd/system/$DROPIN_NAME file=$RO_ROOT/etc/systemd/system/$DROPIN_NAME writable content
+  local live=/etc/systemd/system/$DROPIN_NAME content
   [[ -x $SYSTEM_STARTER ]] || exit 0
   content=$(dropin_content)
-  if [[ -e $file && -e $live ]]; then
+  # overlay only, not the read-only root: the hook runs on every FireMain start, and a reboot or a
+  # rollback to an older branch drops the file again
+  if [[ "$(cat "$live" 2>/dev/null)" == "$content" ]]; then
     ensure
     return
   fi
-  # write the live copy through the overlay first: a file put only into the lower layer under a mounted
-  # overlay may stay invisible in /etc until reboot, after prep's ensure has already looked it up
-  if [[ ! -e $live ]]; then
-    mkdir -p "$(dirname "$live")"
-    echo "$content" > "$live"
-  fi
-  # the lower layer keeps it across reboots; an existing one is never overwritten
-  if [[ ! -e $file ]]; then
-    mount -t ext4 | grep "$RO_ROOT" | awk '{print $6}' | grep -q -w rw
-    writable=$?
-    if [[ $writable -ne 0 ]]; then
-      mount -o remount,rw "$RO_ROOT" || exit 1
-    fi
-    mkdir -p "$(dirname "$file")"
-    echo "$content" > "$file"
-    if [[ $writable -ne 0 ]]; then
-      mount -o remount,ro "$RO_ROOT"
-    fi
-    log "installed $file"
-  fi
+  mkdir -p "$(dirname "$live")"
+  echo "$content" > "$live"
   systemctl daemon-reload
   ensure 1
 }
