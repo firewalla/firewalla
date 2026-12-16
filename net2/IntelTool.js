@@ -198,11 +198,27 @@ class IntelTool {
     return this.categoryEnumReverse[code]
   }
 
+  // security category (phishing, malware, ...) of an 'intel' category record, taken from the
+  // cloud's cc JSON array, for flows and the domain alarm alike. "attackpage" is a generic feed
+  // label, skipped
+  getIntelCategory(intel) {
+    if (!intel || intel.category !== 'intel' || !intel.cc) return undefined
+    try {
+      const categories = JSON.parse(intel.cc)
+      if (Array.isArray(categories))
+        return categories.find(s => _.isString(s) && s && s !== 'attackpage')
+    } catch (err) {
+      log.verbose('Malformed intel cc', intel.cc)
+    }
+    return undefined
+  }
+
   // Once the flow_inline_intel migration is older than the flow retention window
   // (bro.conn.expires), every stored flow was written with a baked intel snapshot
   // (c/a fields), so query-time intel enrichment can be skipped.
-  isInlineIntelReady() {
-    const migratedTs = fc.isMigrationComplete('flow_inline_intel');
+  // flow_inline_intel_cc does the same for the security category (cc).
+  isInlineIntelReady(codeName = 'flow_inline_intel') {
+    const migratedTs = fc.isMigrationComplete(codeName);
     if (!migratedTs) return false;
     const expires = _.get(fc.getConfig(), ['bro', 'conn', 'expires'], 24 * 60 * 60);
     return (Date.now() / 1000 - migratedTs) > expires;
@@ -502,8 +518,11 @@ class IntelTool {
               // NONE is a reseved word for custom intel to state a specific field to be empty
               if (domainIntel.category === 'NONE')
                 delete intel.category
-              else
+              else {
                 intel.category = domainIntel.category;
+                // cc belongs to the record that supplied the category
+                if (domainIntel.cc) intel.cc = domainIntel.cc
+              }
             }
             if (domainIntel.app && !intel.app) {
               // no JSON parsing required here. there was a bug not properly dealing with app
@@ -728,7 +747,9 @@ class IntelTool {
             result.originIP = hashCache[hash] // this could be either domain or IP
           }
         })
-      }
+      } else
+        // the check endpoint always answers with an array; bone returns undefined without a valid token
+        throw new Error('Invalid intel check response');
       log.verbose("IntelCheck Result:", ip, domain, results);
 
       return results
@@ -786,6 +807,7 @@ class IntelTool {
     return rclient.expireAsync(key, expire);
   }
 
+  // not parseDN: its CN/O/OU are persisted in sslO exceptions, which must keep matching
   _parseX509Subject(subject) {
     let array = subject.split(',');
     let result = {};
@@ -796,6 +818,49 @@ class IntelTool {
       }
     }
 
+    return result;
+  }
+
+  // RFC 2253 DN as zeek and openssl print it, e.g. "CN=a\, b,O=c" -> {CN: "a, b", O: "c"}.
+  // a repeated attribute (OU, DC) becomes an array of its values in order
+  parseDN(dn) {
+    const result = {};
+    let attr = "", value = "", inValue = false, bytes = [];
+    const flushBytes = () => {
+      if (bytes.length) value += Buffer.from(bytes).toString(); // \XX escapes are utf-8 bytes
+      bytes = [];
+    };
+    const add = () => {
+      flushBytes();
+      attr = attr.trim();
+      if (attr) {
+        if (!(attr in result)) result[attr] = value;
+        else if (Array.isArray(result[attr])) result[attr].push(value);
+        else result[attr] = [result[attr], value];
+      }
+      attr = ""; value = ""; inValue = false;
+    };
+    for (let i = 0; i < dn.length; i++) {
+      const c = dn[i];
+      if (c == "\\" && i + 1 < dn.length) {
+        const hex = dn.substr(i + 1, 2);
+        if (inValue && /^[0-9a-fA-F]{2}$/.test(hex)) {
+          bytes.push(parseInt(hex, 16));
+          i += 2;
+        } else {
+          flushBytes();
+          i++;
+          if (inValue) value += dn[i]; else attr += dn[i];
+        }
+        continue;
+      }
+      flushBytes();
+      if (c == "," || c == "+") add(); // "+" joins attributes of one multi-valued RDN
+      else if (!inValue && c == "=") inValue = true;
+      else if (inValue) value += c;
+      else attr += c;
+    }
+    add();
     return result;
   }
 

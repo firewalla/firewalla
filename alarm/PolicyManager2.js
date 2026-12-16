@@ -31,9 +31,21 @@ const policyActiveKey = "policy_active";
 const activeBypassPolicyKey = "active_bypass_policy";
 const policyIDKey = "policy:id";
 const policyPrefix = "policy:";
-const policyDisableAllKey = "policy:disable:all";
 const initID = 1;
 const POLICY_MAX_ID = 65535; // iptables log use last 16 bit MARK as rule id
+// check and write atomically, so a policy deleted by another process is never written back
+const HMSET_IF_EXISTS_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HMSET', KEYS[1], unpack(ARGV))
+return 1`;
+// hit count and the latest hit time of a policy, only while it exists; lastHitTs never goes back
+const ADD_HIT_STATS_IF_EXISTS_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HINCRBY', KEYS[1], 'hitCount', ARGV[1])
+local cur = tonumber(redis.call('HGET', KEYS[1], 'lastHitTs') or '0') or 0
+local ts = tonumber(ARGV[2])
+if ts and ts > cur then redis.call('HSET', KEYS[1], 'lastHitTs', ARGV[2]) end
+return 1`;
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_POLICY_ID = "LOCK_POLICY_ID";
@@ -89,11 +101,12 @@ const ipset = require('../net2/Ipset.js');
 const blockControl = require('../control/BlockControl.js');
 const _ = require('lodash');
 
-const { delay, isSameOrSubDomain, batchKeyExists } = require('../util/util.js');
+const { delay, isSameOrSubDomain, batchKeyExists, isDomainTargetValid } = require('../util/util.js');
 const validator = require('validator');
 const iptool = require('ip');
 const util = require('util');
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
+const net = require('net');
 const LRU = require('lru-cache');
 
 const DNSTool = require('../net2/DNSTool.js');
@@ -131,6 +144,20 @@ const simpleRuleSetMap = {
 
 const validActions = ["block", "allow", "qos", "route", "match_group", "alarm", "resolve", "address", "snat", "bypass"];
 
+// the cloud counts every policy feedback as a block, so only blocking policies report
+const intelFeedbackActions = ["block", "app_block"];
+
+// zssids adds "server,proto:port,device" to these the moment a drop rule matches, must match its --block-set
+const ZSSIDS_BLOCK_SET = "zssids_block_set";
+const ZSSIDS_BLOCK_SET6 = "zssids_block_set6";
+
+function submitPolicyIntelFeedback(feedbackAction, policy) {
+  if (!intelFeedbackActions.includes(policy.action)) return;
+  Bone.submitIntelFeedback(feedbackAction, policy).catch((err) => {
+    log.error(`Failed to submit intel feedback`, feedbackAction, policy, err);
+  });
+}
+
 class PolicyManager2 {
   constructor() {
     if (instance == null) {
@@ -149,7 +176,6 @@ class PolicyManager2 {
       }
 
       this.enabledTimers = {}
-      this.disableAllTimer = null;
 
       this.ipsetCache = null;
       this.ipsetCacheUpdateTime = null;
@@ -166,6 +192,7 @@ class PolicyManager2 {
           this.policyCache.del(Number(pid));
         }
       });
+      sem.on('Policy:CacheInvalidate', () => this.invalidatePolicyCache());
     }
     return instance;
   }
@@ -210,6 +237,8 @@ class PolicyManager2 {
     })
 
     this.queue.on('failed', (job, err) => {
+      // a deleted policy is already logged as a warning by the job itself
+      if (err.message === "Policy not exist") return;
       log.error(`Job ${job.id} ${JSON.stringify(job.data)} failed with error ${err.message}`);
     });
 
@@ -233,7 +262,11 @@ class PolicyManager2 {
             log.verbose("START ENFORCING POLICY", policy.pid, action);
             await this.enforce(policy)
           } catch (err) {
-            log.error("enforce policy failed", err, policy)
+            // deleted while the job was queued, expected when a delete races an enable
+            if (err.message === "Policy not exist")
+              log.warn(`Policy ${policy.pid} was deleted before enforcement, skip`);
+            else
+              log.error("enforce policy failed", err, policy)
           } finally {
             log.verbose("COMPLETE ENFORCING POLICY", policy.pid, action);
           }
@@ -276,7 +309,8 @@ class PolicyManager2 {
               }
 
               await this.enforce(policy).catch(async (err) => {
-                if (oldPolicyUnenforced) {
+                // a deleted policy has nothing to restore
+                if (oldPolicyUnenforced && err.message !== "Policy not exist") {
                   // replacement failed after the old policy was already torn down; restore it so
                   // runtime enforcement doesn't diverge from the still-persisted old policy state
                   await this.enforce(oldPolicy).catch(rollbackErr => {
@@ -287,7 +321,11 @@ class PolicyManager2 {
               });
             }
           } catch (err) {
-            log.error("reenforce policy failed:", err, policy)
+            if (err.message === "Policy not exist")
+              log.warn(`Policy ${policy.pid} was deleted before reenforcement, skip`);
+            else
+              log.error("reenforce policy failed:", err, policy)
+            // still fail the job: enforceOnQueue callers must not go on writing to a deleted policy
             throw err;
           } finally {
             log.info("COMPLETE ENFORCING POLICY", policy.pid, action);
@@ -393,11 +431,6 @@ class PolicyManager2 {
         }
       }
     })
-
-    // deprecated
-    sem.on("PolicySetDisableAll", async (event) => {
-      await this.checkRunPolicies(false);
-    })
   }
 
   // invalidate ipset and active rules cache after policy update
@@ -466,6 +499,25 @@ class PolicyManager2 {
     }
   }
 
+  // writes the fields only while the policy exists, so a deleted policy is never recreated, not even in part
+  async updateFieldsIfExists(pid, fields) {
+    return await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields))) == 1;
+  }
+
+  // same as updateFieldsIfExists, queued on a batch; its result is 1 if written, 0 if the policy is gone
+  batchUpdateFieldsIfExists(batch, pid, fields) {
+    batch.eval(HMSET_IF_EXISTS_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields)));
+  }
+
+  batchAddHitStatsIfExists(batch, pid, count, lastHitTs) {
+    batch.eval(ADD_HIT_STATS_IF_EXISTS_LUA, 1, policyPrefix + pid, count, lastHitTs);
+  }
+
+  async _hmsetIfExists(policy) {
+    if (!await this.updateFieldsIfExists(policy.pid, policy.redisfy()))
+      throw new Error("Policy not exist");
+  }
+
   // TODO: A better solution will be we always provide full policy data on calling this (requires mobile app update)
   // it's hard to keep sanity dealing with partial update and redis in the same time
   async updatePolicyAsync(policy) {
@@ -475,7 +527,7 @@ class PolicyManager2 {
     const policyKey = policyPrefix + policy.pid;
 
     if (policy instanceof Policy) {
-      await rclient.hmsetAsync(policyKey, policy.redisfy());
+      await this._hmsetIfExists(policy);
       return;
     }
 
@@ -500,9 +552,9 @@ class PolicyManager2 {
       }
     }
 
-    await rclient.hmsetAsync(policyKey, merged.redisfy());
+    await this._hmsetIfExists(merged);
 
-    const emptyStringCheckKeys = ["expire", "cronTime", "duration", "activatedTime", "idleTs",
+    const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
       "remote", "remoteType", "local", "localType", "localPort", "remotePort", "protocol",
       "parentRgId", "targetRgId", "targetList", "disturbLevel", 'appTimeUsage', "useBf",
       "notes", 
@@ -539,9 +591,7 @@ class PolicyManager2 {
     await rclient.hmsetAsync(policyKey, policy.redisfy());
     await this.addToActiveQueue(policy);
     this.tryPolicyEnforcement(policy);
-    Bone.submitIntelFeedback('block', policy).catch((err) => {
-      log.error(`Failed to submit intel feedback`, policy, err);
-    });
+    submitPolicyIntelFeedback('block', policy);
     return policy;
   }
 
@@ -645,12 +695,8 @@ class PolicyManager2 {
     }
     await this._enablePolicy(policy)
 
-    if (await this.isDisableAll()) {
-      return policy;  // temporarily by DisableAll flag
-    }
-
     this.tryPolicyEnforcement(policy, "enforce")
-    Bone.submitIntelFeedback('enable', policy)
+    submitPolicyIntelFeedback('enable', policy)
     return policy
   }
 
@@ -661,7 +707,7 @@ class PolicyManager2 {
     const oldPolicy = Object.assign(Object.create(Policy.prototype), policy);
     await this._disablePolicy(policy)
     this.tryPolicyEnforcement(oldPolicy, "unenforce")
-    Bone.submitIntelFeedback('disable', policy)
+    submitPolicyIntelFeedback('disable', policy)
   }
 
   async resetStats(policyIDs) {
@@ -678,7 +724,7 @@ class PolicyManager2 {
       const batch = rclient.batch() // we don't really need transaction here
       for (const key of chunk) {
         batch.hdel(key, "hitCount", "lastHitTs", "lastHitFlow");
-        batch.hset(key, "statsResetTs", resetTime);
+        this.batchUpdateFieldsIfExists(batch, key.substring(policyPrefix.length), { statsResetTs: resetTime });
       }
       await batch.execAsync()
     }
@@ -769,7 +815,7 @@ class PolicyManager2 {
     // If the affectedPids list is empty after removal, unenforce the bypass policy and delete it
     await this.removeFromRefrencedBypassPolicies(policy);
 
-    Bone.submitIntelFeedback('unblock', policy);
+    submitPolicyIntelFeedback('unblock', policy);
   }
 
   getPolicyKey(pid) {
@@ -778,13 +824,7 @@ class PolicyManager2 {
 
   // for autoblock revalidation dry run only
   async markAsShouldDelete(policyID) {
-    const policy = await this.getPolicy(policyID);
-
-    if (!policy) {
-      return;
-    }
-
-    return rclient.hsetAsync(this.getPolicyKey(policyID), "shouldDelete", "1");
+    return this.updateFieldsIfExists(policyID, { shouldDelete: "1" });
   }
 
   async deletePolicy(policyID) {
@@ -849,41 +889,49 @@ class PolicyManager2 {
   }
 
   // await all async opertions here to ensure errors are caught
-  async deleteMacRelatedPolicies(mac) {
+  // macs: a mac or guid, or an array of them
+  async deleteMacRelatedPolicies(macs) {
+    macs = [].concat(macs)
+    const macSet = new Set(macs)
     let rules = await this.loadActivePoliciesAsync({ includingDisabled: 1 })
     let policyIds = [];
     let policyKeys = [];
+    let changed = false;
 
     for (let rule of rules) {
-      if (rule.type == 'mac' && rule.target == mac) {
+      if (rule.type == 'mac' && macSet.has(rule.target)) {
         policyIds.push(rule.pid);
         policyKeys.push('policy:' + rule.pid);
         this.tryPolicyEnforcement(rule, 'unenforce');
         continue
       }
 
-      if (!_.isEmpty(rule.scope) && rule.scope.some(m => m == mac)) {
-        // rule targets only deleted device
-        if (rule.scope.length <= 1) {
+      if (!_.isEmpty(rule.scope) && rule.scope.some(m => macSet.has(m))) {
+        let reducedScope = rule.scope.filter(m => !macSet.has(m));
+        // rule targets only deleted devices
+        if (!reducedScope.length) {
           policyIds.push(rule.pid);
           policyKeys.push('policy:' + rule.pid);
 
           this.tryPolicyEnforcement(rule, 'unenforce');
         }
-        // rule targets NOT only deleted device
+        // rule targets NOT only deleted devices
         else {
-          let reducedScope = _.without(rule.scope, mac);
-          await rclient.hsetAsync('policy:' + rule.pid, 'scope', JSON.stringify(reducedScope));
+          if (!await this.updateFieldsIfExists(rule.pid, { scope: JSON.stringify(reducedScope) })) {
+            log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing scope`);
+            continue;
+          }
+          changed = true;
           const newRule = await this.getPolicy(rule.pid)
 
           this.tryPolicyEnforcement(newRule, 'reenforce', rule);
 
-          log.info('remove scope from policy:' + rule.pid, mac);
+          log.info('remove scope from policy:' + rule.pid, _.intersection(rule.scope, macs));
         }
         continue;
       }
 
-      if (rule.type === 'mac' && rule.guids && rule.guids[0] === mac) {
+      if (rule.type === 'mac' && rule.guids && macSet.has(rule.guids[0])) {
         policyIds.push(rule.pid);
         policyKeys.push('policy:' + rule.pid);
         this.tryPolicyEnforcement(rule, 'unenforce');
@@ -894,8 +942,12 @@ class PolicyManager2 {
       await rclient.unlinkAsync(policyKeys);
       await rclient.zremAsync(policyActiveKey, policyIds);
       await rclient.zremAsync(activeBypassPolicyKey, policyIds);
+      changed = true;
     }
-    log.info('Deleted', mac, 'related policies:', policyKeys);
+    // FireApi answers acl:check and route:check from its own rule cache, also for removals FireMain makes
+    if (changed)
+      sem.sendEventToFireApi({ type: 'Policy:CacheInvalidate', message: 'device related policies changed', suppressEventLogging: true });
+    log.info('Deleted', macs, 'related policies:', policyKeys);
   }
 
   async deleteTagRelatedPolicies(tag) {
@@ -932,8 +984,10 @@ class PolicyManager2 {
               return false;
             });
             if (reenforced) {
-              await rclient.hsetAsync('policy:' + rule.pid, 'tag', JSON.stringify(reducedTag));
-              log.info('remove tag from policy:' + rule.pid, tag);
+              if (await this.updateFieldsIfExists(rule.pid, { tag: JSON.stringify(reducedTag) }))
+                log.info('remove tag from policy:' + rule.pid, tag);
+              else
+                log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing tag`, tag);
             }
           }
         }
@@ -1357,52 +1411,34 @@ class PolicyManager2 {
 
   async enforce(policy) {
     try {
-      if (await this.isDisableAll()) {
-        return policy; // temporarily by DisableAll flag
-      }
-
       if (policy.disabled == 1) {
         const idleInfo = policy.getIdleInfo();
         if (idleInfo) {
-          const { idleTsFromNow, idleExpireSoon } = idleInfo;
-          if (idleExpireSoon) {
-            if (idleTsFromNow > 0)
-              await delay(idleTsFromNow * 1000);
-            await this.enablePolicy(policy);
-            log.info(`Enable policy ${policy.pid} as it's idle already expired or expiring`);
-          } else {
-            const policyTimer = setTimeout(async () => {
-              log.info(`Re-enable policy ${policy.pid} as it's idle expired`);
-              await this.enablePolicy(policy).catch(err => log.error('Failed to enable policy', err));
-            }, idleTsFromNow * 1000)
-            this.invalidateExpireTimer(policy); // remove old one if exists
-            this.enabledTimers[policy.pid] = policyTimer;
-          }
+          const idleTs = Number(policy.idleTs);
+          this.setPolicyTimer(policy, idleInfo.idleTsFromNow, 'resume',
+            current => current.disabled == '1' && Number(current.idleTs) === idleTs,
+            async current => {
+              if (await this.dropIfWindowEnded(current))
+                return;
+              log.info(`Re-enable policy ${current.pid} as it's idle expired`);
+              await this.enablePolicy(current);
+            });
         } else {
-          // for now, expire (one-time only rule) and idleTs (pause for a specific time) won't co-exist in the same rule
-          // so no need to consider timing between the two keys
-          if (policy.expire) {
-            const timeout = policy.getExpireDiffFromNow();
-            if (policy.willExpireSoon()) {
-              if (timeout > 0)
-                await delay(timeout * 1000);
-              if (policy.autoDeleteWhenExpires) {
-                await this.deletePolicy(policy.pid);
-                await this.removeBypassChainForPolicy(policy);
-              }
-            } else {
-              // only need to handle timeout of a manually disabled one-time only policy here
-              // for a policy that is natually expired when enabled, it will be auto removed in another timeout created in enforce function
-              if (timeout > 0 && policy.autoDeleteWhenExpires) {
-                log.info(`Will auto delete paused policy ${policy.pid} in ${Math.floor(timeout)} seconds`);
-                const deleteTimeout = setTimeout(async () => {
-                  await this.deletePolicy(policy.pid);
-                  await this.removeBypassChainForPolicy(policy);
-                }, timeout * 1000);
-                this.invalidateExpireTimer(policy); // remove old one if exists
-                this.enabledTimers[policy.pid] = deleteTimeout;
-              }
-            }
+          // expire (relative, one time only rule) and idleTs (pause until a specific time) used to be
+          // mutually exclusive. a rule with a future start time now carries idleTs (start) together with
+          // expireTs (end): idleTs is handled above and the window is applied once the rule is enabled,
+          // so the two keys still never need to be timed against each other here
+          // only need to handle timeout of a manually disabled one-time only policy here
+          // for a policy that is natually expired when enabled, it will be auto removed in another timeout created in enforce function
+          if ((policy.expire || policy.expireTs) && policy.autoDeleteWhenExpires) {
+            const end = policy.getWhenExpired();
+            log.info(`Will auto delete paused policy ${policy.pid} in ${Math.max(Math.floor(policy.getExpireDiffFromNow()), 0)} seconds`);
+            this.setPolicyTimer(policy, policy.getExpireDiffFromNow(), 'auto delete',
+              current => current.disabled == '1' && current.getWhenExpired() === end,
+              async current => {
+                await this.deletePolicy(current.pid);
+                await this.removeBypassChainForPolicy(current);
+              });
           }
         }
         return // ignore disabled policy rules
@@ -1413,25 +1449,32 @@ class PolicyManager2 {
       } else if (this.needDisturbRegister(policy)) {
         // this is a disturb policy, use DisturbManager to manage it
         return PolicyDisturbManager.registerPolicy(policy);
-      } else if (policy.expire) {
+      } else if (policy.expire || policy.expireTs) {
         const p = Object.assign(Object.create(Policy.prototype), policy);
         delete p.expire;
+        delete p.expireTs;
 
         // auto unenforce if expire time is set
         if (policy.willExpireSoon()) {
           // skip enforce as it's already expired or expiring
-          await delay(policy.getExpireDiffFromNow() * 1000);
-
-          if (this.needAppTimeUsageRegister(policy)) {
-            await AppTimeUsageManager.deregisterPolicy(p);
-          } else {
-            await this._disablePolicy(policy);
-          }
-          if (policy.autoDeleteWhenExpires && policy.autoDeleteWhenExpires == "1") {
-            await this.deletePolicy(policy.pid);
-            await this.removeBypassChainForPolicy(policy);
-          }
+          const end = policy.getWhenExpired();
           log.info(`Skip policy ${policy.pid} as it's already expired or expiring`)
+          this.setPolicyTimer(policy, policy.getExpireDiffFromNow(), 'expire',
+            current => current.getWhenExpired() === end,
+            async current => {
+              if (this.needAppTimeUsageRegister(current)) {
+                const q = Object.assign(Object.create(Policy.prototype), current);
+                delete q.expire;
+                delete q.expireTs;
+                await AppTimeUsageManager.deregisterPolicy(q);
+              } else {
+                await this._disablePolicy(current);
+              }
+              if (current.autoDeleteWhenExpires && current.autoDeleteWhenExpires == "1") {
+                await this.deletePolicy(current.pid);
+                await this.removeBypassChainForPolicy(current);
+              }
+            });
         } else {
           if (this.needAppTimeUsageRegister(policy)) {
             await AppTimeUsageManager.registerPolicy(p);
@@ -1500,21 +1543,15 @@ class PolicyManager2 {
   async _applyBypass(bypassPolicy, action="enforce") {
     let {affectedPids, tag, pid, type, target, targets, scope, guids} = bypassPolicy;
     log.info(`${action} bypass policy ${pid} for affected policies ${affectedPids}, tag ${tag}`);
-    let { intfs, tags } = this.parseTags(tag)
-    // do not check for interface validity here as some of them might not be ready during enforcement. e.g. VPN
-    const tagExistenceChecks = await Promise.all(tags.map(t => tagManager.tagUidExists(t)))
-    tags = tags.filter((_, index) => tagExistenceChecks[index])
-    // invalid tag should not continue
-    if (tag && tag.length && !tags.length && !intfs.length) {
-      log.verbose(`Unknown policy tags format policy id: ${pid}, stop ${action} policy`);
-      return;
-    }
+    const ruleScope = await this.resolveRuleScope(tag, pid, action);
+    if (!ruleScope) return;
+    let { intfs, tags } = ruleScope;
 
     if (_.isEmpty(targets)) {
       targets = [target];
     }
 
-    const commonOptions = { pid, affectedPids, targets, type, tags, intfs, scope, guids, action };
+    const commonOptions = { pid, affectedPids, targets, type, tags, intfs, scope, guids, action, newDeviceTagUids: this.getNewDeviceTagUids(tags) };
 
     let needBypassDNS = false;
     let needBypassIptables = false;
@@ -1651,17 +1688,16 @@ class PolicyManager2 {
   }
 
   async _removeActivatedTime(policy) {
-
-    const p = await this.getPolicy(policy.pid);
-
-    if (!p) { // no need to update policy if policy is already deleted
+    try {
+      await this.updatePolicyAsync({
+        pid: policy.pid,
+        activatedTime: ""
+      })
+    } catch (err) {
+      // already deleted, nothing to update; the caller must still tear the rule down
+      if (err.message !== "Policy not exist") throw err;
       return;
     }
-
-    await this.updatePolicyAsync({
-      pid: policy.pid,
-      activatedTime: ""
-    })
 
     delete policy.activatedTime;
     return policy;
@@ -1710,23 +1746,43 @@ class PolicyManager2 {
     let tags = [];
     if (!_.isEmpty(unsorted)) {
       for (const tagStr of unsorted) {
-        if (tagStr.startsWith(Policy.INTF_PREFIX)) {
-          const intfUuid = tagStr.substring(Policy.INTF_PREFIX.length);
-          intfs.push(intfUuid);
-        } else {
-          for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-            const config = Constants.TAG_TYPE_MAP[type];
-            if (tagStr.startsWith(config.ruleTagPrefix)) {
-              const tagUid = tagStr.substring(config.ruleTagPrefix.length);
-              tags.push(tagUid);
-            }
-          }
-        }
+        const parsed = Policy.parseTagStr(tagStr);
+        if (!parsed)
+          continue;
+        if (parsed.type === "intf")
+          intfs.push(parsed.uid);
+        else
+          tags.push(parsed.uid);
       }
     }
     tags = _.uniq(tags);
 
     return { intfs, tags }
+  }
+
+  // Resolve a rule's tag/interface scope. Returns null when the rule's tag field is
+  // non-empty but names nothing usable, meaning the caller should stop.
+  //
+  // The existence filter applies to enforcement only. On enforce, a tag that no longer
+  // exists must be dropped: Block.setupTagsRules() would call ensureCreateEnforcementEnv()
+  // and create ipsets nothing will ever clean up. On unenforce the opposite holds -- the
+  // tag being gone is the reason teardown must run, and the uid has to survive into
+  // commonOptions.tags or the -D commands won't match what enforcement installed,
+  // stranding FW_DISTURB_QOS_* jumps that pin the tag's ipsets at References != 0.
+  async resolveRuleScope(tag, pid, action) {
+    let { intfs, tags } = this.parseTags(tag)
+    // do not check for interface validity here as some of them might not be ready during enforcement. e.g. VPN
+    if (action === "enforce") {
+      const tagExistenceChecks = await Promise.all(tags.map(t => tagManager.tagUidExists(t)))
+      tags = tags.filter((_, index) => tagExistenceChecks[index])
+    }
+    // invalid tag should not continue
+    if (tag && tag.length && !tags.length && !intfs.length) {
+      const logFn = action === "enforce" ? log.verbose : log.warn;
+      logFn(`Unknown policy tags format policy id: ${pid}, stop ${action} policy`);
+      return null;
+    }
+    return { intfs, tags };
   }
 
   async _enforce(policy) {
@@ -1766,15 +1822,9 @@ class PolicyManager2 {
     }
 
 
-    let { intfs, tags } = this.parseTags(tag)
-    // do not check for interface validity here as some of them might not be ready during enforcement. e.g. VPN
-    const tagExistenceChecks = await Promise.all(tags.map(t => tagManager.tagUidExists(t)))
-    tags = tags.filter((_, index) => tagExistenceChecks[index])
-    // invalid tag should not continue
-    if (tag && tag.length && !tags.length && !intfs.length) {
-      log.verbose(`Unknown policy tags format policy id: ${pid}, stop enforce policy`);
-      return;
-    }
+    const ruleScope = await this.resolveRuleScope(tag, pid, "enforce");
+    if (!ruleScope) return;
+    let { intfs, tags } = ruleScope;
 
     const security = policy.isSecurityBlockPolicy();
     const subPrio = this._getRuleSubPriority(type);
@@ -1907,7 +1957,11 @@ class PolicyManager2 {
         remoteSet6 = Block.getDstSet6(pid);
 
         if (platform.isTLSBlockSupport() || platform.isUdpTLSBlockSupport()) { // default on
-          if (!policy.domainExactMatch && !target.startsWith("*."))
+          // the tls host is interpolated into an iptables command line that runs as root, only a
+          // plain domain can go there. an odd target still gets ipset enforcement below
+          if (!isDomainTargetValid(target))
+            log.error(`Target of policy ${pid} is not a valid domain, skip TLS rule`, target);
+          else if (!policy.domainExactMatch && !target.startsWith("*."))
             tlsHost = `*.${target}`;
           else
             tlsHost = target;
@@ -1915,7 +1969,10 @@ class PolicyManager2 {
 
         if (action === "allow" && policy.trust) {
           const finalTarget = (policy.domainExactMatch || target.startsWith("*.")) ? target : `*.${target}`;
-          await tm.addDomain(finalTarget);
+          if (isDomainTargetValid(finalTarget))
+            await tm.addDomain(finalTarget);
+          else
+            log.error(`Target of policy ${pid} is not a valid domain, skip trust domain`, target);
         }
 
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
@@ -2334,6 +2391,19 @@ class PolicyManager2 {
     }
   }
 
+  // the quarantine groups among a rule's tags: their rules are rendered once more for devices on a
+  // quarantine-on network the box has not decided about yet
+  getNewDeviceTagUids(tags) {
+    if (_.isEmpty(tags))
+      return [];
+    if (!hostManager) {
+      const HostManager = require('../net2/HostManager.js');
+      hostManager = new HostManager();
+    }
+    const { tagUids } = hostManager.getNewDeviceTagConfig();
+    return tags.filter(uid => tagUids.has(String(uid)));
+  }
+
   async _applyRules(options) {
     const { tags, intfs, scope, guids, parentRgId, type } = options || {};
     const ruleOptions = _.omit(options, 'tags', 'intfs', 'scope', 'guids', 'parentRgId')
@@ -2347,7 +2417,7 @@ class PolicyManager2 {
 
     if (!_.isEmpty(tags) || !_.isEmpty(intfs) || !_.isEmpty(scope) || !_.isEmpty(guids) || !_.isEmpty(parentRgId)) {
       if (!_.isEmpty(tags))
-        await Block.setupTagsRules({ ...ruleOptions, uids: tags, fwScope: targetScopeIfMoreSpecificThan(GROUP) });
+        await Block.setupTagsRules({ ...ruleOptions, uids: tags, newDeviceTagUids: this.getNewDeviceTagUids(tags), fwScope: targetScopeIfMoreSpecificThan(GROUP) });
       if (!_.isEmpty(intfs))
         await Block.setupIntfsRules({ ...ruleOptions, uuids: intfs, fwScope: targetScopeIfMoreSpecificThan(NETWORK) });
       if (!_.isEmpty(scope))
@@ -2378,6 +2448,47 @@ class PolicyManager2 {
         }
       }
     }
+  }
+
+  // a rule whose scheduled window has already ended must not be activated, e.g. the box was powered
+  // off across the whole window. only applies to rules carrying an absolute end time, a rule with a
+  // relative expire has no meaningful window until it is activated
+  async dropIfWindowEnded(policy) {
+    if (!policy.expireTs || !policy.isExpired())
+      return false;
+    log.info(`Scheduled window of policy ${policy.pid} has already ended, skip activation`);
+    if (policy.autoDeleteWhenExpires == "1") {
+      await this.deletePolicy(policy.pid);
+      await this.removeBypassChainForPolicy(policy);
+    } else {
+      // keep it paused, but drop the stale start time so it is not re-evaluated on every restart
+      await this.updatePolicyAsync({ pid: policy.pid, idleTs: '' });
+    }
+    return true;
+  }
+
+  // Runs fn on a rule after a delay from a timer, never by waiting in the policy queue job: such a
+  // wait holds back every rule change queued behind it, then acts on the rule as it was when the job
+  // started. The timer sits in enabledTimers, so reenforce/unenforce replace or clear it, and fn gets
+  // the rule read back from redis, only if stillSame() says it is the one the timer was set for
+  setPolicyTimer(policy, seconds, what, stillSame, fn) {
+    const pid = policy.pid;
+    const timer = setTimeout(async () => {
+      if (this.enabledTimers[pid] === timer)
+        delete this.enabledTimers[pid];
+      try {
+        const current = await this.getPolicy(pid);
+        if (!current || !stillSame(current)) {
+          log.info(`Policy ${pid} changed since its ${what} was scheduled, skip`);
+          return;
+        }
+        await fn(current);
+      } catch (err) {
+        log.error(`Failed to ${what} policy ${pid}`, err);
+      }
+    }, Math.max(seconds, 0) * 1000);
+    this.invalidateExpireTimer(policy); // remove old one if exists
+    this.enabledTimers[pid] = timer;
   }
 
   invalidateExpireTimer(policy) {
@@ -2431,16 +2542,47 @@ class PolicyManager2 {
     }
   }
 
+  // the "server,proto:port,device" entries zssids added for the hits this rule was saved for, one per device IP
+  async removeZssidsBlockEntry(policy) {
+    const port = Number(policy.remotePort);
+    const protocol = String(policy.protocol || "").toLowerCase();
+    if (!net.isIP(policy.target) || !Number.isInteger(port) || !["tcp", "udp"].includes(protocol)) {
+      log.error(`Policy ${policy.pid} is not a valid zssids block`, policy.target, policy.remotePort, policy.protocol);
+      return;
+    }
+    let setName = ZSSIDS_BLOCK_SET;
+    if (net.isIPv6(policy.target)) {
+      setName = ZSSIDS_BLOCK_SET6;
+    }
+
+    const deviceIPs = String(policy.zssidsDeviceIPs || "").split(",").filter(ip => net.isIP(ip));
+    for (const deviceIP of deviceIPs) {
+      const entry = `${policy.target},${protocol}:${port},${deviceIP}`;
+      log.info(`Policy ${policy.pid}: ipset del ${setName} ${entry}`);
+      try {
+        // -exist: the entry is usually gone already, it only lasts zssids' --block-timeout
+        await execFile("sudo", ["ipset", "-exist", "del", setName, entry]);
+      } catch (err) {
+        log.error(`Policy ${policy.pid}: failed to remove ${entry} from ${setName}`, err.message);
+      }
+    }
+  }
+
   async _unenforce(policy) {
     log.info(`Unenforce policy ${policy.pid}:`, policy.action || "block", policy.type, policy.target, policy.scope, policy.tag);
 
     await this._removeActivatedTime(policy);
 
+    // zssids blocked the server on its own until this rule took over; lift that too, or undo would wait for its timeout
+    if (policy.isZssidsBlock()) {
+      await this.removeZssidsBlockEntry(policy);
+    }
+
     const type = policy["i.type"] || policy["type"]; //backward compatibility
 
     let { pid, scope, target, targets, action = "block", tag, remotePort, localPort, protocol, direction, upnp, trafficDirection, rateLimit,
       priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes, wanUUID, owanUUID, origDst, origDport, snatIP, routeType,
-      guids, parentRgId, targetRgId, resolver, flowIsolation, dscpClass, increaseLatency, dropPacketRate } = policy;
+      guids, parentRgId, targetRgId, ipttl, resolver, flowIsolation, dscpClass, increaseLatency, dropPacketRate } = policy;
     const qosRef = { pid, subKey: policy.qosSubKey };
 
     if (action === "app_block")
@@ -2462,15 +2604,9 @@ class PolicyManager2 {
       return this._unenforceBypass(policy);
     }
 
-    let { intfs, tags } = this.parseTags(tag)
-    // do not check for interface validity here as some of them might not be ready during enforcement. e.g. VPN
-    const tagExistenceChecks = await Promise.all(tags.map(t => tagManager.tagUidExists(t)))
-    tags = tags.filter((_, index) => tagExistenceChecks[index])
-    // invalid tag should not continue
-    if (tag && tag.length && !tags.length && !intfs.length) {
-      log.error(`Unknown policy tags format policy id: ${pid}, stop unenforce policy`);
-      return;
-    }
+    const ruleScope = await this.resolveRuleScope(tag, pid, "unenforce");
+    if (!ruleScope) return;
+    let { intfs, tags } = ruleScope;
 
     const devOpts = { tags, intfs, scope, guids };
 
@@ -2587,7 +2723,11 @@ class PolicyManager2 {
       case "domain":
       case "dns":
         if (platform.isTLSBlockSupport() || platform.isUdpTLSBlockSupport()) { // default on
-          if (!policy.domainExactMatch && !target.startsWith("*."))
+          // mirrors _enforce: a target that is not a plain domain never got a TLS rule, so leave
+          // tlsHost null here too, otherwise the delete is issued without its --tls-host match
+          if (!isDomainTargetValid(target))
+            log.error(`Target of policy ${pid} is not a valid domain, skip TLS rule`, target);
+          else if (!policy.domainExactMatch && !target.startsWith("*."))
             tlsHost = `*.${target}`;
           else
             tlsHost = target;
@@ -2595,7 +2735,10 @@ class PolicyManager2 {
 
         if (action === "allow" && policy.trust) {
           const finalTarget = (policy.domainExactMatch || target.startsWith("*.")) ? target : `*.${target}`;
-          await tm.removeDomain(finalTarget);
+          if (isDomainTargetValid(finalTarget))
+            await tm.removeDomain(finalTarget);
+          else
+            log.error(`Target of policy ${pid} is not a valid domain, skip trust domain`, target);
         }
 
         if (!policy.dnsmasq_only) {
@@ -2617,7 +2760,8 @@ class PolicyManager2 {
           return;
         remoteSet4 = Block.getDstSet(pid);
         remoteSet6 = Block.getDstSet6(pid);
-        if (!_.isEmpty(tags) || !_.isEmpty(scope) || !_.isEmpty(intfs) || !_.isEmpty(guids) || parentRgId || localPortSet || remotePortSet || owanUUID || origDst || origDport || action === "qos" || action === "route" || action === "alarm" || action == "snat" || (seq !== Constants.RULE_SEQ_REG && !security)) {
+        if (!_.isEmpty(tags) || !_.isEmpty(scope) || !_.isEmpty(intfs) || !_.isEmpty(guids) || parentRgId || localPortSet || remotePortSet || owanUUID || origDst || origDport || action === "qos" || action === "route" || action === "alarm" || action == "snat"
+          || Number.isInteger(ipttl) || (seq !== Constants.RULE_SEQ_REG && !security)) {
           if (isBlockOrdisturb && policy.dnsmasq_only) {
             connSet4 = Block.getConnSet(pid);
             connSet6 = Block.getConnSet6(pid);
@@ -2970,12 +3114,14 @@ class PolicyManager2 {
       await qos.deallocateQoSHandlerForPolicy({ pid, subKey: policy.qosSubKey });
   }
 
-  async match(alarm) {
+  // excludePid: a rule that does not count, the one the alarm itself stands for
+  async match(alarm, excludePid = null) {
     log.verbose("Checking policies against", alarm.type, alarm.device, alarm['p.device.id']);
     const policies = await this.loadActivePoliciesAsync()
 
     const matchedPolicies = policies
       .filter(policy =>
+        String(policy.pid) !== String(excludePid) &&
         // excludes pbr and qos, lagacy blocking rule might not have action
         (!policy.action || ["allow", "block", "app_block"].includes(policy.action)) &&
         // low priority rule should not mute alarms
@@ -3077,7 +3223,7 @@ class PolicyManager2 {
     try {
       let cmdResult = await exec("sudo iptables -w -S | grep -E 'FW_FIREWALL'");
       let iptableFW = cmdResult.stdout.toString().trim(); // iptables content
-      cmdResult = await exec(`sudo ipset -S`);
+      cmdResult = await execFile("sudo", ["ipset", "-S"]);
       let cmdResultContent = cmdResult.stdout.toString().trim().split('\n');
       for (const line of cmdResultContent) {
         const splitCurrent = line.split(" ");
@@ -3235,111 +3381,6 @@ class PolicyManager2 {
     result.polices = _.uniqWith(polices, _.isEqual);
     result.crossIps = _.uniqWith(crossIps, _.isEqual);
     return result;
-  }
-
-  async checkRunPolicies(initialFlag) {
-    const disableAllFlag = await rclient.hgetAsync(policyDisableAllKey, "flag");
-    if (this.disableAllTimer) {
-      clearTimeout(this.disableAllTimer);
-    }
-
-    if (disableAllFlag == "on") {
-      // just firemain started, not need unenforce all
-      if (!initialFlag) {
-        this.unenforceAllPolicies();
-      }
-      const startTime = await rclient.hgetAsync(policyDisableAllKey, "startTime");
-      let expireMinute = await rclient.hgetAsync(policyDisableAllKey, "expire");
-      if (expireMinute) {
-        expireMinute = parseFloat(expireMinute);
-      } else {
-        expireMinute = 0;
-      }
-
-      if (startTime && expireMinute > 0) {
-        const expiredTime = parseFloat(startTime) + expireMinute * 60;
-        const timeoutSecond = expiredTime - new Date() / 1000;
-        if (timeoutSecond > 60) {
-          this.disableAllTimer = setTimeout(async () => { // set timeout(when disableAll flag expires, it will enforce all policy)
-            await this.enforceAllPolicies();
-            await rclient.hsetAsync(policyDisableAllKey, "flag", "off"); // set flag = off
-          }, timeoutSecond * 1000);
-        } else {
-          // disableAll flag expired or expire soon
-          await this.enforceAllPolicies();
-          await rclient.hsetAsync(policyDisableAllKey, "flag", "off"); // set flag = off
-        }
-      }
-    } else {
-      await this.enforceAllPolicies();
-    }
-  }
-
-  // deprecated
-  async setDisableAll(flag, expireMinute) {
-    const disableAllFlag = await rclient.hgetAsync(policyDisableAllKey, "flag");
-    const expire = await rclient.hgetAsync(policyDisableAllKey, "expire");
-    await rclient.hmsetAsync(policyDisableAllKey, {
-      flag: flag,
-      expire: expireMinute || 0,
-      startTime: Date.now() / 1000
-    });
-    if (disableAllFlag !== flag || expire !== expireMinute || (flag == "on" && expireMinute)) {
-      sem.emitEvent({
-        type: 'PolicySetDisableAll',
-        toProcess: 'FireMain',
-        message: 'Policy SetDisableAll: ' + flag
-      })
-    }
-  }
-
-  async unenforceAllPolicies() {
-    const rules = await this.loadActivePoliciesAsync();
-
-    const unEnforcement = rules.filter(rule => rule.direction !== "inbound").map((rule) => {
-      return new Promise((resolve, reject) => {
-        try {
-          if (this.queue) {
-            const job = this.queue.createJob({
-              policy: rule,
-              action: "unenforce",
-              booting: true
-            })
-            job.timeout(60000).save();
-            job.on('succeeded', resolve);
-            job.on('failed', resolve);
-          }
-        } catch (err) {
-          log.error(`Failed to queue policy ${rule.pid}`, err)
-          resolve(err)
-        }
-      })
-    })
-
-    await Promise.all(unEnforcement);
-    log.info("All policy rules are unenforced");
-  }
-
-  async isDisableAll() {
-    const disableAllFlag = await rclient.hgetAsync(policyDisableAllKey, "flag");
-    if (disableAllFlag == "on") {
-      const startTime = await rclient.hgetAsync(policyDisableAllKey, "startTime");
-      let expireMinute = await rclient.hgetAsync(policyDisableAllKey, "expire");
-      if (expireMinute) {
-        expireMinute = parseFloat(expireMinute);
-      } else {
-        expireMinute = 0;
-      }
-
-      if (startTime && expireMinute > 0 && parseFloat(startTime) + expireMinute * 60 < new Date() / 1000) { // expired
-        return false;
-      }
-      return true;
-    } else if (disableAllFlag == "off") {
-      return false
-    }
-
-    return false;
   }
 
   async _getDerivedAppTargetsForCategory(category) {
@@ -3743,28 +3784,11 @@ class PolicyManager2 {
       let { scope, target, action = "block", tag, guids } = rule;
       rule.type = rule["i.type"] || rule["type"];
       rule.direction = rule.direction || "bidirection";
-      const intfs = [];
+      let intfs = [];
       let tags = [];
       if (!_.isEmpty(tag)) {
-        let invalid = true;
-        for (const tagStr of tag) {
-          if (tagStr.startsWith(Policy.INTF_PREFIX)) {
-            invalid = false;
-            let intfUuid = tagStr.substring(Policy.INTF_PREFIX.length);
-            intfs.push(intfUuid);
-          } else {
-            for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-              const config = Constants.TAG_TYPE_MAP[type];
-              if (tagStr.startsWith(config.ruleTagPrefix)) {
-                invalid = false;
-                const tagUid = tagStr.substring(config.ruleTagPrefix.length);
-                tags.push(tagUid);
-              }
-            }
-            tags = _.uniq(tags);
-          }
-        }
-        if (invalid) {
+        ({ intfs, tags } = this.parseTags(tag));
+        if (intfs.length === 0 && tags.length === 0) {
           rule.rank = -1;
           return rule;
         }
@@ -3862,7 +3886,7 @@ class PolicyManager2 {
         if (remoteVal)
           remoteIpsToCheck = (await dnsTool.getIPsByDomain(remoteVal)) || [];
         if (remoteIpsToCheck.length === 0) // domain exact match not found, try matching domain pattern
-          remoteIpsToCheck.push.apply(remoteIpsToCheck, (await dnsTool.getIPsByDomainPattern(remoteVal)));
+          remoteIpsToCheck = remoteIpsToCheck.concat(await dnsTool.getIPsByDomainPattern(remoteVal));
         break;
       default:
     }
@@ -4199,7 +4223,7 @@ class PolicyManager2 {
         if (remoteVal)
           remoteIpsToCheck = (await dnsTool.getIPsByDomain(remoteVal)) || [];
         if (remoteIpsToCheck.length === 0) // domain exact match not found, try matching domain pattern
-          remoteIpsToCheck.push.apply(remoteIpsToCheck, (await dnsTool.getIPsByDomainPattern(remoteVal)));
+          remoteIpsToCheck = remoteIpsToCheck.concat(await dnsTool.getIPsByDomainPattern(remoteVal));
         break;
       default:
     }

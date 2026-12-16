@@ -22,10 +22,13 @@ const Alarm = require('../alarm/Alarm.js');
 const AM2 = require('../alarm/AlarmManager2.js');
 const am2 = new AM2();
 const sysManager = require('../net2/SysManager.js');
-const util = require('util');
+const HostManager = require('../net2/HostManager.js');
+const hostManager = new HostManager();
+const HostTool = require('../net2/HostTool.js');
+const hostTool = new HostTool();
+const IdentityManager = require('../net2/IdentityManager.js');
 const net = require('net')
-const cp = require('child_process');
-const execFileAsync = util.promisify(cp.execFile);
+const { execFile } = require('child-process-promise');
 
 const _ = require('lodash');
 
@@ -44,7 +47,7 @@ class AuthLogPlugin extends Sensor {
       try {
         log.debug("Start to check ssh login attempts");
         let sshLoginFailIPs;
-        const loginFailStr = await execFileAsync('sudo', ['journalctl', '-t', 'sshd', '-t', 'sshd-session', '-o', 'cat', '--since', `-${interval}min`])
+        const loginFailStr = await execFile('sudo', ['journalctl', '-t', 'sshd', '-t', 'sshd-session', '-o', 'cat', '--since', `-${interval}min`])
           .then(result => result.stdout.trim()).catch(() => null);
         if (loginFailStr) {
             sshLoginFailIPs = loginFailStr.split("\n").filter(line => line.includes('Failed password')).map(line => {
@@ -83,7 +86,7 @@ class AuthLogPlugin extends Sensor {
       if (!intf || intf.type == 'wan') {
         if (intf) {
           alarmPayload["p.device.ip"] = fam == 4 ? intf.ip_address : intf.ip6_addresses && intf.ip6_addresses[0]
-          if (_.isString(alarmPayload["p.device.mac"]))
+          if (_.isString(intf.mac_address))
             alarmPayload["p.device.mac"] = intf.mac_address.toUpperCase()
         }
 
@@ -91,6 +94,13 @@ class AuthLogPlugin extends Sensor {
         alarmPayload["p.device.name"] = await f.getBoxName() || "Firewalla";
         alarmPayload["p.local_is_client"] = "0";
       } else {
+        // fail open, a failed check must not hide the alarm
+        try {
+          const monitorable = (fam == 4 ? hostManager.getHostFast(ip) : hostManager.getHostFast6(ip)) || IdentityManager.getIdentityByIP(ip)
+          if (!await hostTool.isRecordingOn(monitorable, intf.uuid)) return
+        } catch (err) {
+          log.error('Failed to check monitor state of', ip, err.message)
+        }
         alarmPayload["p.device.ip"] = ip;
         alarmPayload["p.dest.ip"] = fam == 4 ? intf.ip_address : intf.ip6_addresses && intf.ip6_addresses[0]
         alarmPayload["p.dest.name"] = await f.getBoxName() || "Firewalla";

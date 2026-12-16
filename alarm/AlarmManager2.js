@@ -52,6 +52,10 @@ let instance = null;
 const alarmPendingKey = "alarm_pending";
 const alarmActiveKey = "alarm_active";
 const alarmArchiveKey = "alarm_archive";
+// activated event-only alarms, never archived
+const eventAlarmActiveKey = "event_alarm_active";
+// the zset a query type of loadActiveAlarmsAsync reads, any other type reads the archive
+const queryTypeKeys = { active: alarmActiveKey, event: eventAlarmActiveKey };
 // alarms of the last 30 calendar days are kept on box, today included, same as MSP, i.e. the
 // window begins at midnight of (today - 29 days)
 const ALARM_WINDOW_DAYS = 30;
@@ -59,6 +63,7 @@ const ALARM_WINDOW_DAYS = 30;
 // keys have to outlive that, otherwise a counted alarm would have no data behind it. 2 hours is
 // the largest DST offset in the timezone database
 const ALARM_EXPIRE_SLACK = 2 * 60 * 60;
+const EVENT_WINDOW_DAYS = 14;
 const ExceptionManager = require('./ExceptionManager.js');
 const exceptionManager = new ExceptionManager();
 
@@ -84,8 +89,53 @@ const Queue = require('bee-queue')
 const LRU = require('lru-cache');
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
+const era = require('../event/EventRequestApi.js');
 
 const alarmDetailPrefix = "_alarmDetail:";
+
+// per pointer field on an alarm: how to delete the rule or exception it names, and how to tell it
+// still exists (a stats writer can re-create the hash of a deleted one, so look for the id field)
+const RESULT_REFS = {
+  result_policy: {
+    key: id => pm2.getPolicyKey(id), idField: 'pid',
+    remove: id => pm2.disableAndDeletePolicy(id)
+  },
+  result_exception: {
+    key: id => exceptionManager.getExceptionKey(id), idField: 'eid',
+    remove: id => exceptionManager.deleteException(id)
+  },
+};
+
+// the pointer a result stands on, nothing for results that are not backed by a rule or an exception.
+// An allow stands on its exception, or on its rule when it came from alarm:addRule
+function resultRefOf(alarm) {
+  switch (alarm.result) {
+    case 'block': return 'result_policy';
+    case 'allow': return alarm.result_exception ? 'result_exception' : 'result_policy';
+  }
+}
+
+// compares before deleting: a newer block or allow may have rewritten the alarm since the pointer was read.
+// result_revoked keeps what the alarm was handled as, so a reader can tell "revoked" from "never handled"
+const CLEAR_RESULT_LUA = `
+if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] and redis.call('HGET', KEYS[1], 'result') == ARGV[3] then
+  local n = redis.call('HDEL', KEYS[1], 'result', ARGV[1], 'result_method')
+  redis.call('HSET', KEYS[1], 'result_revoked', ARGV[3])
+  return n
+end
+return 0`;
+
+// HDEL and HMSET in one step. ARGV: how many fields to delete, those fields, then the field/value pairs
+const WRITE_ALARM_LUA = `
+local n = tonumber(ARGV[1])
+redis.call('HDEL', KEYS[1], unpack(ARGV, 2, n + 1))
+return redis.call('HMSET', KEYS[1], unpack(ARGV, n + 2))`;
+
+function setAlarmResult(alarm, result, ref, refId, auto) {
+  alarm[ref] = refId;
+  alarm.result = result;
+  if (auto) alarm.result_method = "auto";
+}
 
 const _ = require('lodash');
 
@@ -99,9 +149,18 @@ const { extractIP } = require('../net2/FlowUtil.js')
 const TimeUsageTool = require('../flow/TimeUsageTool.js');
 
 const sysManager = require('../net2/SysManager.js');
+const net = require('net');
 
 const featureName = 'msp_sync_alarm';
 const featureSkipDeviceInfoEnrich = 'alarm_skip_device_info_enrich';
+
+// box's own interface MACs rarely change, cache OUI lookups to avoid reading OUI file on every alarm
+const selfMacVendorCache = new Map();
+
+// ipv6Addr of a host:mac entry is a JSON array, the last one is the newest
+function ipOfMacEntry(entry) {
+  return entry.ipv4 || entry.ipv4Addr || JSON.parse(entry.ipv6Addr || '[]').pop();
+}
 
 // TODO: Support suppress alarm for a while
 
@@ -315,6 +374,10 @@ module.exports = class {
   }
 
   async __updateCache(aid) {
+    if (await this.isEventAlarm(aid)) {
+      await this.indexCache.remove(aid);
+      return;
+    }
     const r = await rclient.hmgetAsync(alarmPrefix + aid, 'type', 'aid', 'state', 'alarmTimestamp');
     const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
     if (await rclient.zscoreAsync(alarmArchiveKey, aid) !== null) a.archived = 1;
@@ -362,6 +425,14 @@ module.exports = class {
     return false;
   }
 
+  // a pending alarm can be activated as an event while a cache fill runs, after __updateCache
+  // already removed it. Nothing is awaited between the check and the add, so a later activation's
+  // removal still lands after this add
+  async _addLoadedToCache(a, data) {
+    if (data.pendingAlarmIDs.includes(a.aid) && await this.isEventAlarm(a.aid)) return;
+    await this.indexCache.add(a);
+  }
+
   async _syncUnseenAlarmCache() {
     // only check alarms not been cached
     const data = await this.loadAlarmIDs();
@@ -380,7 +451,7 @@ module.exports = class {
       }
       const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
       if (data.archivedAlarmIDs.indexOf(r[1]) >= 0) a.archived = 1;
-      await this.indexCache.add(a);
+      await this._addLoadedToCache(a, data);
     }
   }
 
@@ -417,7 +488,7 @@ module.exports = class {
           const a = {type: r[0], aid: r[1], state: r[2] || '', ts: Number(r[3]) || 0};
           // archived alarms need additional mark
           if (data.archivedAlarmIDs.indexOf(r[1]) >= 0) a.archived = 1;
-          await this.indexCache.add(a);
+          await this._addLoadedToCache(a, data);
         }
         this.indexCache._disabled = 0;
         log.info(`Refresh alarm index ${this.indexCache.length()} items finished in ${Math.floor(Date.now()-start)/1000} (io ${rs_rt}) seconds (approximate size ${this.indexCache.size()} bytes)`)
@@ -656,12 +727,17 @@ module.exports = class {
     callback(null, this.jsonToAlarm(json));
   }
 
-  async updateAlarm(alarm) {
+  // dropFields: removed in the same atomic write, since HMSET never removes a field
+  async updateAlarm(alarm, dropFields = []) {
     if (!alarm instanceof Alarm.Alarm) alarm = this.jsonToAlarm(alarm)
     if (!alarm) throw new Error('Failed to create Alarm object')
 
     const alarmKey = alarmPrefix + alarm.aid;
-    await rclient.hmsetAsync(alarmKey, alarm.redisfy())
+    if (dropFields.length) {
+      await rclient.evalAsync(WRITE_ALARM_LUA, 1, alarmKey, dropFields.length, ...dropFields, ..._.flatten(Object.entries(alarm.redisfy())))
+    } else {
+      await rclient.hmsetAsync(alarmKey, alarm.redisfy())
+    }
     pclient.publishAsync("alarm:updateCache", JSON.stringify({aid:alarm.aid}));
     return alarm
   }
@@ -687,7 +763,7 @@ module.exports = class {
     if (!alarm) {
       throw new Error(`Invalid alarm id: ${alarmID}`)
     }
-    if (matchAll) {
+    if (matchAll && !await this.isEventAlarm(alarm.aid)) {
       const relatedAlarmIds = await this.loadRelatedAlarms(alarm, userInput);
       for (const aid of relatedAlarmIds) {
         await this.archiveAlarm(aid)
@@ -738,9 +814,11 @@ module.exports = class {
     return { basic: alarmCopy, extended: extendedInfo };
   }
 
-  async saveAlarm(alarm) {
+  // eventOnly: whether the alarm gets the event TTL, decided from the alarm itself by default
+  async saveAlarm(alarm, eventOnly) {
     if (!(alarm instanceof Alarm.Alarm)) alarm = this.jsonToAlarm(alarm)
     if (!alarm) return
+    if (eventOnly === undefined) eventOnly = alarm.isEventOnly()
     // covnert to string to make it consistent
     if (!alarm.aid) alarm.aid = await this.getNextID() + ""
 
@@ -768,7 +846,7 @@ module.exports = class {
 
     await rclient.hmsetAsync(alarmKey, basic)
 
-    let expiring = (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS) + ALARM_EXPIRE_SLACK;  // a month
+    let expiring = (eventOnly ? this.getEventExpires() : (fConfig.sensors.OldDataCleanSensor.alarm.expires || 24 * 60 * 60 * ALARM_WINDOW_DAYS)) + ALARM_EXPIRE_SLACK;  // a month, 14 days for an event
     await rclient.expireatAsync(alarmKey, parseInt((+new Date) / 1000) + expiring);
 
     // add extended info, extended info are optional
@@ -798,21 +876,25 @@ module.exports = class {
   async removeAlarmAsync(alarmID) {
     await rclient.zremAsync(alarmPendingKey, alarmID);
     await rclient.zremAsync(alarmArchiveKey, alarmID);
+    await rclient.zremAsync(eventAlarmActiveKey, alarmID);
     await this.removeFromActiveQueueAsync(alarmID);
     await this.deleteExtendedAlarm(alarmID);
     await rclient.unlinkAsync(alarmPrefix + alarmID);
     pclient.publishAsync("alarm:removeCache", JSON.stringify({aid:alarmID}));
   }
 
-  async deleteMacRelatedAlarms(mac) {
-    let alarms = await this.loadRecentAlarmsAsync(60 * 60 * 24 * 7);
+  // macs: a mac or guid, or an array of them
+  async deleteMacRelatedAlarms(macs) {
+    const macSet = new Set([].concat(macs).map(mac => mac.toUpperCase()))
+    let alarms = await this.loadRecentAlarmsAsync(60 * 60 * 24 * 7, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey]);
     let related = alarms
       .filter(alarm => _.isString(alarm['p.device.mac']) &&
-        alarm['p.device.mac'].toUpperCase() === mac.toUpperCase())
+        macSet.has(alarm['p.device.mac'].toUpperCase()))
       .map(alarm => alarm.aid);
 
     if (related.length) {
       await rclient.zremAsync(alarmActiveKey, related);
+      await rclient.zremAsync(eventAlarmActiveKey, related);
       await rclient.unlinkAsync(related.map(id => alarmDetailPrefix + id));
       await rclient.unlinkAsync(related.map(id => alarmPrefix + id));
       pclient.publishAsync("alarm:removeCache", JSON.stringify({aids:related}));
@@ -824,7 +906,7 @@ module.exports = class {
     let duration = profile && profile.cooldown || alarm.getExpirationTime() || 15 * 60; // 15 minutes
     log.debug('dedup', duration, profile)
 
-    const existingAlarms = await this.loadRecentAlarmsAsync(duration)
+    const existingAlarms = await this.loadRecentAlarmsAsync(duration, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey])
 
     let dups = existingAlarms
       .filter((a) => a != null && alarm.isDup(a));
@@ -894,6 +976,7 @@ module.exports = class {
     }
   }
 
+  // resolves to whether the job was saved, a failure is logged and not thrown
   async enqueueAlarm(alarm, retry = true, profile) {
     if (this.queue) {
       const job = this.queue.createJob({
@@ -903,6 +986,7 @@ module.exports = class {
       })
       try {
         await job.timeout(60000).save();
+        return true;
       } catch (err) {
         log.error("Failed to create alarm job", err.message);
         if (err.message && err.message.includes("NOSCRIPT")) {
@@ -912,11 +996,12 @@ module.exports = class {
           await this.setupAlarmQueue();
           if (retry) {
             log.info("Retry creating alarm ...", alarm);
-            await this.enqueueAlarm(alarm, false, profile);
+            return await this.enqueueAlarm(alarm, false, profile);
           }
         }
       }
     }
+    return false;
   }
 
   applyConfig(alarm, excludes=[]) {
@@ -978,7 +1063,8 @@ module.exports = class {
     try {
       alarm['applyTimestamp'] = Date.now()/1000;
       alarm['type'] = orig_alarm.type;
-      await this.saveAlarm(alarm);
+      // a partial update, so the stored alarm decides the TTL
+      await this.saveAlarm(alarm, this.jsonToAlarm(orig_alarm).isEventOnly());
     } catch (err) {
       log.warn('fail to save alarm changes', alarm, err.message);
     }
@@ -1091,12 +1177,24 @@ module.exports = class {
     }
 
     const devicePolicy = _.get(await alarm.getDevice(), 'policy', {})
+    const NetworkProfileManager = require('../net2/NetworkProfileManager.js');
+    const networkPolicy = _.get(alarm['p.intf.id'] && NetworkProfileManager.getNetworkProfile(alarm['p.intf.id']), 'policy', {})
+    const HostManager = require('../net2/HostManager.js');
+    const systemPolicy = new HostManager().policy || {}
 
     // don't do policy match for emergency access and customized alarm
+    // emergency access on the device, its network or the whole box bypasses rule enforcement, so a rule must not mute the alarm;
+    // each test mirrors the acl() of that level: Host/Identity/NetworkProfile enforce only on true, HostManager bypasses on == false
     if ((!devicePolicy.hasOwnProperty('acl') || devicePolicy.acl === true)
+      && (!networkPolicy.hasOwnProperty('acl') || networkPolicy.acl === true)
+      && systemPolicy.acl != false
       && alarm.type !== "ALARM_CUSTOMIZED"
     ) {
-      const policyMatch = await pm2.match(alarm)
+      // an IDS alarm carrying the rule of its own block would be covered by that very rule; the user's own rules still count
+      let ownRule = null;
+      if (alarm["p.ips.action"] === "blocked" && alarm.result_policy)
+        ownRule = alarm.result_policy;
+      const policyMatch = await pm2.match(alarm, ownRule)
 
       if (policyMatch) {
         // already matched some policy
@@ -1114,7 +1212,7 @@ module.exports = class {
       throw trustErr;
     }
 
-    const arbitrationResult = await bone.arbitration(alarm);
+    const arbitrationResult = alarm.needCloudArbitration() ? await bone.arbitration(alarm) : alarm;
 
     if (!arbitrationResult) {
       throw new Error("invalid alarm, failed to pass cloud verification");
@@ -1154,14 +1252,14 @@ module.exports = class {
     return alarmID
   }
 
-  async _activateAlarm(alarm, unarchive = false) {
+  async _activateAlarm(alarm, unarchive = false, key = alarmActiveKey) {
     let score = parseFloat(alarm.alarmTimestamp) || new Date() / 1000;
     if (unarchive) {
       await rclient.zremAsync(alarmArchiveKey, alarm.aid);
     }
     return await rclient.multi()
       .zrem(alarmPendingKey, alarm.aid)
-      .zadd(alarmActiveKey, 'NX', score, alarm.aid)
+      .zadd(key, 'NX', score, alarm.aid)
       .execAsync();
   }
 
@@ -1194,12 +1292,21 @@ module.exports = class {
 
     const orig_alarm = await rclient.hgetallAsync(alarmKey);
     alarm = Object.assign({}, orig_alarm, alarm);
-    const result  = await this._activateAlarm(alarm, unarchive);
+    const alarmObj = this.jsonToAlarm(alarm);
+    const eventOnly = alarmObj.isEventOnly();
+    const result  = await this._activateAlarm(alarm, unarchive, eventOnly ? eventAlarmActiveKey : alarmActiveKey);
     pclient.publishAsync("alarm:updateCache", JSON.stringify({aid:alarm.aid}));
-    // result[1] is the reply of `zadd alarm_active NX`, 1 only when the alarm actually entered the active queue.
+    // result[1] is the reply of `zadd NX`, 1 only when the alarm actually entered the active or event queue.
+    const activated = result && result[1] == 1;
     const mspDecided = _.get(options, 'origin.state') == Constants.ST_PENDING && options['p.msp.decision'] != 'timeout';
-    if (result && result[1] == 1 && !mspDecided) {
+    if (activated && !mspDecided) {
       pclient.publishAsync("alarm:activated", JSON.stringify({aid: alarm.aid}));
+    }
+    // keyed on the transition, not alarm:activated, so MSP-decided and pending-timeout activations log it too
+    if (activated) {
+      this._addActionEvent(alarm).catch((err) => {
+        log.error(`Failed to add action event for alarm ${alarm.aid}`, err);
+      });
     }
 
     // check alarm state change results
@@ -1212,7 +1319,7 @@ module.exports = class {
       }
     }
     // record security alarm count on hostInfo
-    if (alarm['p.device.mac'] && Alarm.isSecurityAlarm(alarm.type)) {
+    if (!eventOnly && alarm['p.device.mac'] && Alarm.isSecurityAlarm(alarm.type)) {
       const mac = alarm['p.device.mac'].toUpperCase();
       try {
         await hostTool.incrFieldInMAC(mac, 'security_alarm', 1);
@@ -1249,12 +1356,25 @@ module.exports = class {
     } catch (err) {
       log.error('Failed on alarm autoblock', err)
     } finally {
-      this.notifAlarm(alarm.aid);
+      if (alarmObj.shouldNotify())
+        this.notifAlarm(alarm.aid);
     }
   }
 
+  async _addActionEvent(alarm) {
+    const a = this.jsonToAlarm(alarm);
+    if (!a || !a.shouldGenerateEvent())
+      return;
+    const event = a.toActionEvent();
+    // one event per alarm, an MSP re-decision re-activates the same aid
+    if (await rclient.hsetnxAsync(alarmPrefix + alarm.aid, 'eventLogged', 1) != 1)
+      return;
+    await era.addActionEvent(event.action_type, event.action_value, event.labels, Math.round(parseFloat(alarm.alarmTimestamp) * 1000));
+  }
+
   _genAlarm(a = {}) {
-    let proto = Alarm.mapping[Alarm.alias2alarmType(a.type)];
+    const alarmType = Alarm.alias2alarmType(a.type);
+    let proto = Alarm.mapping[alarmType];
     if (!proto) {
       return null
     }
@@ -1359,6 +1479,17 @@ module.exports = class {
     return results[0];
   }
 
+  async getValidAlarm(alarmID) {
+    const alarm = await this.getAlarm(alarmID)
+
+    if (!alarm) {
+      log.error("Invalid alarm ID:", alarmID);
+      throw new Error("Invalid alarm ID: " + alarmID);
+    }
+
+    return alarm
+  }
+
   async idsToAlarmsAsync(ids, withDetails = false) {
     if (!Array.isArray(ids)) throw new Error('Non-array ID input')
 
@@ -1376,6 +1507,8 @@ module.exports = class {
 
     const results = await multi.execAsync()
 
+    await this.removeStaleResults(results.slice(0, ids.length))
+
     if (withDetails) {
       for (let i = 0; i < ids.length; i++) {
         if (!results[ids.length + i]) continue;
@@ -1388,6 +1521,35 @@ module.exports = class {
 
     // don't filter result and keep the original id to alarm mapping
     return results.slice(0, ids.length).map(r => this.jsonToAlarm(r))
+  }
+
+  // Runs on the raw hashes, before jsonToAlarm builds the message from the result fields. Fails open:
+  // when the check fails the alarms stay as stored and the next read tries again.
+  async removeStaleResults(hashes) {
+    try {
+      const probes = [];
+      for (const ref of Object.keys(RESULT_REFS)) {
+        const byId = _.groupBy(hashes.filter(h => h && resultRefOf(h) === ref && h[ref]), ref);
+        for (const id of Object.keys(byId)) probes.push({ ref, id, alarms: byId[id] });
+      }
+      if (probes.length === 0) return;
+
+      const replies = await rclient.pipelineAndLog(probes.map(({ ref, id }) =>
+        ['hexists', RESULT_REFS[ref].key(id), RESULT_REFS[ref].idField]));
+
+      // an Error reply is not 0
+      const stale = probes.filter((p, i) => replies[i] === 0);
+      for (const ref of Object.keys(RESULT_REFS)) {
+        const alarms = _.flatMap(stale.filter(p => p.ref === ref), 'alarms');
+        if (alarms.length === 0) continue;
+
+        for (const a of alarms) log.verbose(`Alarm ${a.aid} points to ${ref} ${a[ref]}, which no longer exists`);
+        await this.clearAlarmResults(alarms, ref);
+        log.info(`Cleared the result of ${alarms.length} alarm(s) whose ${ref} no longer exists`);
+      }
+    } catch (err) {
+      log.error('Failed to remove stale alarm results', err);
+    }
   }
 
   idsToAlarms(ids, callback = function () { }) {
@@ -1438,7 +1600,7 @@ module.exports = class {
     return alarms;
   }
 
-  async loadRecentAlarmsAsync(duration) {
+  async loadRecentAlarmsAsync(duration, keys = [alarmPendingKey, alarmActiveKey]) {
     duration = duration || 10 * 60;
 
     let scoreMax = new Date() / 1000 + 1;
@@ -1450,28 +1612,17 @@ module.exports = class {
     }
 
     let recentResults = [];
-    let alarmIDs, results;
 
-    try {
-      alarmIDs = await rclient.zrevrangebyscoreAsync(alarmPendingKey, scoreMax, scoreMin);
-      results = await this.idsToAlarmsAsync(alarmIDs);
-      if (results) {
-        results = results.filter((a) => a != null);
-        recentResults = recentResults.concat(results);
+    for (const key of keys) {
+      try {
+        const alarmIDs = await rclient.zrevrangebyscoreAsync(key, scoreMax, scoreMin);
+        const results = await this.idsToAlarmsAsync(alarmIDs);
+        if (results) {
+          recentResults = recentResults.concat(results.filter((a) => a != null));
+        }
+      } catch (err) {
+        log.warn(`cannot get alarms from ${key}`, err.message);
       }
-    } catch (err) {
-      log.warn("cannot get pending alarms", err.message);
-    }
-
-    try {
-      alarmIDs = await rclient.zrevrangebyscoreAsync(alarmActiveKey, scoreMax, scoreMin);
-      results = await this.idsToAlarmsAsync(alarmIDs);
-      if (results) {
-        results = results.filter((a) => a != null);
-        recentResults = recentResults.concat(results);
-      }
-    } catch (err) {
-      log.warn("cannot get active alarms", err.message);
     }
     return recentResults;
   }
@@ -1512,7 +1663,14 @@ module.exports = class {
     return alarms
   }
 
+  // membership rather than the class decides, so an alarm activated before it became event-only still archives
+  async isEventAlarm(alarmID) {
+    return await rclient.zscoreAsync(eventAlarmActiveKey, alarmID) !== null;
+  }
+
+  // an event stays in its own zset, results set on it included
   async archiveAlarm(alarmID) {
+    if (await this.isEventAlarm(alarmID)) return;
     const result = await rclient.multi()
       .zrem(alarmActiveKey, alarmID)
       .zadd(alarmArchiveKey, 'nx', new Date() / 1000, alarmID)
@@ -1523,12 +1681,11 @@ module.exports = class {
 
   async archiveAlarmByExceptionAsync(exceptionID) {
     const exception = await exceptionManager.getException(exceptionID);
-    const alarms = await this.findSimilarAlarmsByException(exception);
+    // only archives, which an event never is, so a result there would only keep it from a later block or mute
+    const alarms = await this.findSimilarAlarmsByException(exception, undefined, false);
     for (const alarm of alarms) {
-      alarm.result_exception = exception.eid;
-      alarm.result = "archiveByException";
-      await this.updateAlarm(alarm);
-      await this.archiveAlarm(alarm.aid);
+      // not a block or an allow, so resultRefOf leaves it alone
+      await this.resolveAlarm(alarm, { result: 'archiveByException', ref: 'result_exception', refId: exception.eid });
     }
     return alarms;
   }
@@ -1583,6 +1740,19 @@ module.exports = class {
 
   async getActiveAlarmCount(beginTs = this.getAlarmWindowBeginTs()) {
     return rclient.zcountAsync(alarmActiveKey, beginTs, '+inf');
+  }
+
+  getEventExpires() {
+    return fConfig.sensors.OldDataCleanSensor.alarm.eventExpires || 24 * 60 * 60 * EVENT_WINDOW_DAYS;
+  }
+
+  // the calendar days an event is kept, same as its TTL
+  getEventAlarmWindowBeginTs() {
+    return this.getAlarmWindowBeginTs(Math.round(this.getEventExpires() / 86400));
+  }
+
+  async getEventAlarmCount(beginTs = this.getEventAlarmWindowBeginTs()) {
+    return rclient.zcountAsync(eventAlarmActiveKey, beginTs, '+inf');
   }
 
   async getPendingAlarmCount(beginTs = this.getAlarmWindowBeginTs()) {
@@ -1659,17 +1829,20 @@ module.exports = class {
     ({ count = 50, ts = Date.now() / 1000, ts2, asc = false, type = 'active', filters, withDetails = false } = options);
 
     // ts2 is the other end of the query window, default to the begin of the last 30 days in
-    // calendar date, so that alarms returned are consistent with alarm counts in init data
-    ts2 = !_.isNil(ts2) && !isNaN(ts2) ? Number(ts2) : (asc ? Infinity : this.getAlarmWindowBeginTs());
+    // calendar date (the event window for events), so that alarms returned are consistent
+    // with alarm counts in init data
+    const windowBeginTs = type == 'event' ? this.getEventAlarmWindowBeginTs() : this.getAlarmWindowBeginTs();
+    ts2 = !_.isNil(ts2) && !isNaN(ts2) ? Number(ts2) : (asc ? Infinity : windowBeginTs);
     const scoreBound = _.isFinite(ts2) ? ts2 : (asc ? '+inf' : '-inf');
 
     let ids;
-    if (filters && this.indexCache._disabled != 1 && !await this._fallbackAlarmCache(filters.types)) {
+    // the index cache never holds events
+    if (filters && type != 'event' && this.indexCache._disabled != 1 && !await this._fallbackAlarmCache(filters.types)) {
       log.debug("query from cache, cached keys", this.indexCache.keys());
       ids = this._queryCachedAlarmIds(count, ts, asc, type, filters, ts2);
     } else {
       log.debug(`query from redis, cache fallback ${this.indexCache.keys()} disabled ${this.indexCache._disabled}` );
-      let key = type == 'active' ? alarmActiveKey : alarmArchiveKey;
+      const key = queryTypeKeys[type] || alarmArchiveKey;
       let query = asc ?
         rclient.zrangebyscoreAsync(key, '(' + ts, scoreBound, 'limit', 0, count) :
         rclient.zrevrangebyscoreAsync(key, '(' + ts, scoreBound, 'limit', 0, count);
@@ -1709,8 +1882,17 @@ module.exports = class {
 
   // }
 
+  // the alarms a rule is compared against: the latest active alarms and events. Resolving one archives
+  // a regular alarm, archiveAlarm leaves an event in place
+  async loadSimilarCandidates(withEvents = true) {
+    const active = await this.loadActiveAlarmsAsync(200);
+    if (!withEvents) return active;
+    const events = await this.loadActiveAlarmsAsync({ count: 200, type: 'event' });
+    return active.concat(events);
+  }
+
   async findSimilarAlarmsByPolicy(policy) {
-    let alarms = await this.loadActiveAlarmsAsync(200); // load 200 alarms for comparison
+    let alarms = await this.loadSimilarCandidates();
     return alarms.filter((alarm) => {
       if (alarm.result && alarm.result !== "") {
         return false
@@ -1724,29 +1906,55 @@ module.exports = class {
     })
   }
 
-  async blockAlarmByPolicy(alarm, policy, info) {
-    if (!alarm || !policy) {
-      return
-    }
+  // sets the result of an alarm and archives it
+  async resolveAlarm(alarm, { result, ref, refId, auto = false, archive = true }) {
+    // every other pointer goes in the same atomic write: a concurrent resolve may have set one since this
+    // alarm was read, and the readers pick one of the pointers, so a leftover would stand next to the wrong result
+    const others = Object.keys(RESULT_REFS).filter(r => r !== ref);
+    others.forEach(r => delete alarm[r]);
 
-    log.info(`Alarm to block: ${alarm.aid}`)
+    setAlarmResult(alarm, result, ref, refId, auto);
 
-    alarm.result_policy = policy.pid;
-    alarm.result = "block";
+    await this.updateAlarm(alarm, others);
 
-    if (info && info.method === "auto") {
-      alarm.result_method = "auto";
-    }
-
-    await this.updateAlarm(alarm);
-
-    await this.archiveAlarm(alarm.aid);
-
-    log.info(`Alarm ${alarm.aid} is blocked successfully`)
+    if (archive) await this.archiveAlarm(alarm.aid);
   }
 
-  async findSimilarAlarmsByException(exception, curAlarmID) {
-    let alarms = await this.loadActiveAlarmsAsync(200);
+  // one alarm at a time, so a failure leaves out that alarm only. Returns the alarms that went through
+  async resolveRelatedAlarms(alarms, resolve, by) {
+    const resolved = [];
+    for (const a of alarms) {
+      try {
+        await resolve(a);
+        resolved.push(a);
+      } catch (err) {
+        log.error(`Failed to resolve alarm ${a.aid} with ${by}: ${err}`);
+      }
+    }
+    return resolved;
+  }
+
+  // the flags of a rule request, from the duplicate status that checkAndSave reports
+  ruleSaveFlags(status) {
+    return { alreadyExists: status === "duplicated", updated: status === "duplicated_and_updated" };
+  }
+
+  // FIXME: make it transactional
+  // saves the rule and sets the result of the alarm it came from, which stays active for an auto block.
+  // The result is the action of the saved rule unless the caller names one.
+  // archive: alarm:block leaves an alarm that is, or was, auto blocked active
+  async saveAlarmRule(alarm, p, { result, auto = false, archive = !(auto || alarm.result_method === "auto") } = {}) {
+    const { policy, alreadyExists } = await pm2.checkAndSaveAsync(p)
+
+    await this.resolveAlarm(alarm, {
+      result: result || policy.action, ref: 'result_policy', refId: policy.pid, auto, archive
+    });
+
+    return { policy, alreadyExists }
+  }
+
+  async findSimilarAlarmsByException(exception, curAlarmID, withEvents = true) {
+    let alarms = await this.loadSimilarCandidates(withEvents);
     return alarms.filter((alarm) => {
       if (alarm.aid === curAlarmID) {
         return false // ignore current alarm id, since it's already blocked
@@ -1764,53 +1972,17 @@ module.exports = class {
     })
   }
 
-  async allowAlarmByException(alarm, exception, info, needArchive) {
-    if (!alarm || !exception) {
-      return
-    }
-
-    log.info(`Alarm to allow: ${alarm.aid}`)
-
-    alarm.result_exception = exception.eid;
-    alarm.result = "allow";
-
-    if (info.method === "auto") {
-      alarm.result_method = "auto";
-    }
-
-    await this.updateAlarm(alarm);
-
-    if (needArchive) {
-      await this.archiveAlarm(alarm.aid);
-    } else {
-      await this.removeAlarmAsync(alarm.aid);
-    }
-
-    log.info(`Alarm ${alarm.aid} is allowed successfully`)
-  }
-
   blockFromAlarm(alarmID, info, callback) {
     return util.callbackify(this.blockFromAlarmAsync).bind(this)(alarmID, info, callback || function () { })
   }
 
-  async blockFromAlarmAsync(alarmID, value) {
-    log.info("Going to block alarm " + alarmID);
-    log.info("value: ", value);
-
-    let info = value.info;
-
-    const alarm = await this.getAlarm(alarmID)
-
-    log.info("Alarm to block:", alarm);
-
-    if (!alarm) {
-      log.error("Invalid alarm ID:", alarmID);
-      throw new Error("Invalid alarm ID: " + alarmID);
-    }
+  // the rule an alarm turns into, from the alarm and the info of the request
+  async buildPolicyFromAlarm(alarm, value) {
+    const info = value.info;
 
     let p = {
       alarm_type: alarm.type,
-      aid: alarmID,
+      aid: alarm.aid,
       reason: alarm.type,
     };
 
@@ -2036,35 +2208,33 @@ module.exports = class {
 
     log.info("Policy object:", p);
 
-    // FIXME: make it transactional
-    // set alarm handle result + add policy
-    const { policy, alreadyExists } = await pm2.checkAndSaveAsync(p)
-    alarm.result_policy = policy.pid;
-    alarm.result = "block";
+    return p;
+  }
 
-    if (value.method === "auto") {
-      alarm.result_method = "auto";
-    }
+  async blockFromAlarmAsync(alarmID, value) {
+    log.info("Going to block alarm " + alarmID);
+    log.info("value: ", value);
 
-    await this.updateAlarm(alarm)
+    const info = value.info;
 
-    if (alarm.result_method != "auto") {
-      // archive alarm unless it's auto block
-      await this.archiveAlarm(alarm.aid)
-    }
+    const alarm = await this.getValidAlarm(alarmID)
+
+    log.info("Alarm to block:", alarm);
+
+    const p = await this.buildPolicyFromAlarm(alarm, value);
+
+    // alarm:block records block even for a rule that allows
+    const { policy, alreadyExists } = await this.saveAlarmRule(alarm, p, { result: 'block', auto: value.method === "auto" });
 
     log.info("Trying to find if any other active alarms are covered by this new policy")
     const alarms = await this.findSimilarAlarmsByPolicy(p)
-    const blockedAlarms = []
-    for (const a of alarms) {
-      if (a.aid == alarm.aid) continue
-      try {
-        await this.blockAlarmByPolicy(a, policy, info)
-        blockedAlarms.push(a)
-      } catch (err) {
-        log.error(`Failed to block alarm ${a.aid} with policy ${policy.pid}: ${err}`)
-      }
-    }
+    const blockedAlarms = await this.resolveRelatedAlarms(alarms.filter(a => a.aid != alarm.aid), async a => {
+      log.info(`Alarm to block: ${a.aid}`)
+      await this.resolveAlarm(a, {
+        result: 'block', ref: 'result_policy', refId: policy.pid, auto: info && info.method === "auto"
+      });
+      log.info(`Alarm ${a.aid} is blocked successfully`)
+    }, `policy ${policy.pid}`)
     return { policy, blockedAlarms, alreadyExists }
   }
 
@@ -2073,14 +2243,9 @@ module.exports = class {
 
     let userInput = info.info;
 
-    const alarm = await this.getAlarm(alarmID)
+    const alarm = await this.getValidAlarm(alarmID)
 
     log.info("Alarm to allow: ", alarm);
-
-    if (!alarm) {
-      log.error("Invalid alarm ID:", alarmID);
-      throw new Error("Invalid alarm ID: " + alarmID)
-    }
 
     const e = await this.createException(alarm, userInput);
 
@@ -2089,28 +2254,75 @@ module.exports = class {
 
     const { exception, alreadyExists } = await exceptionManager.checkAndSave(e)
 
-    alarm.result_exception = exception.eid;
-    alarm.result = "allow";
-
-    await this.updateAlarm(alarm)
-    await this.archiveAlarm(alarm.aid)
+    await this.resolveAlarm(alarm, { result: 'allow', ref: 'result_exception', refId: exception.eid });
     log.info("Trying to find if any other active alarms are covered by this new exception")
     let alarms = await this.findSimilarAlarmsByException(exception, alarm.aid)
     if (alarms && alarms.length > 0) {
-      let allowedAlarms = []
-      for (const alarm of alarms) {
-        try {
-          await this.allowAlarmByException(alarm, exception, info, true);
-          allowedAlarms.push(alarm)
-        } catch (err) {
-          log.error(`Failed to allow alarm ${alarm.aid} with exception ${exception.eid}: ${err}`)
-        }
-      }
+      const allowedAlarms = await this.resolveRelatedAlarms(alarms, async a => {
+        log.info(`Alarm to allow: ${a.aid}`)
+        await this.resolveAlarm(a, {
+          result: 'allow', ref: 'result_exception', refId: exception.eid, auto: info.method === "auto"
+        });
+        log.info(`Alarm ${a.aid} is allowed successfully`)
+      }, `exception ${exception.eid}`)
       return { exception, allowedAlarms, alreadyExists }
     } else {
       log.info("No similar alarms are found")
       return { exception, alreadyExists }
     }
+  }
+
+  // what a rule from an alarm can not be, checked on the built rule before anything is saved
+  checkAlarmRule(alarm, p, info) {
+    if (!["block", "allow"].includes(p.action))
+      throw { code: 400, msg: `Unsupported action ${p.action}` };
+
+    // the types createException can express, which is how the related alarms are found.
+    // It builds its own matcher for a bro notice, whatever the rule is
+    if (!["dns", "ip", "category", "country"].includes(p.type) || alarm.type === "ALARM_BRO_NOTICE")
+      throw { code: 400, msg: `Unsupported rule type ${p.type} for ${alarm.type}` };
+
+    // the builder leaves a rule without a scope global, which would make an allow cover every device
+    if (!(p.scope || p.guids || p.tag || info.matchAllDevice))
+      throw { code: 400, msg: "A device, a network, a group or matchAllDevice is required" };
+
+    if (p.type === "ip" && p.target !== alarm["p.dest.ip"])
+      throw { code: 400, msg: "The target of an ip rule has to be the destination ip of the alarm" };
+
+    if (info.exactMatch && !p.domainExactMatch)
+      throw { code: 400, msg: "exactMatch needs info.type dns" };
+  }
+
+  // saves a block or an allow rule from an alarm, and resolves the other active alarms the rule covers
+  async addRuleFromAlarm(alarmID, value) {
+    log.info("Going to add a rule from alarm " + alarmID);
+    log.info("value: ", value);
+
+    const info = value.info || {};
+    // the Policy constructor throws a plain error for internet, which the app would get as a 500
+    if (info.type === "internet")
+      throw { code: 400, msg: "Unsupported rule type internet" };
+
+    const alarm = await this.getValidAlarm(alarmID)
+
+    const p = await this.buildPolicyFromAlarm(alarm, value);
+    this.checkAlarmRule(alarm, p, info);
+
+    // the user decided on this alarm, so it is archived even when an auto block left it active
+    const { policy, alreadyExists } = await this.saveAlarmRule(alarm, p, { archive: true });
+
+    log.info("Trying to find if any other active alarms are covered by this new policy")
+    // from the saved rule, a duplicate returns the one in place. The exception is only a matcher and is not saved
+    const e = await this.createException(alarm, {
+      type: policy.type, target: policy.target, device: _.head(policy.scope) || _.head(policy.guids), tag: policy.tag
+    }, { exactDomain: !!policy.domainExactMatch });
+    const alarms = await this.findSimilarAlarmsByException(e, alarm.aid)
+    const otherAlarms = await this.resolveRelatedAlarms(alarms.filter(a => policy.matchesDirection(a, true)), async a => {
+      await this.resolveAlarm(a, { result: policy.action, ref: 'result_policy', refId: policy.pid });
+      log.verbose(`Alarm ${a.aid} is resolved by policy ${policy.pid}`)
+    }, `policy ${policy.pid}`)
+
+    return { policy, otherAlarms: otherAlarms.map(a => ({ aid: a.aid })), ...this.ruleSaveFlags(alreadyExists) }
   }
 
   unblockFromAlarm(alarmID, info, callback) {
@@ -2122,27 +2334,7 @@ module.exports = class {
 
   async unblockFromAlarmAsync(alarmID, info) {
     log.info("Going to unblock alarm " + alarmID);
-
-    let alarmInfo = info.info; // not used by now
-
-    let alarm = await this.getAlarm(alarmID)
-
-    if (!alarm) {
-      log.error("Invalid alarm ID:", alarmID);
-      throw new Error("Invalid alarm ID: " + alarmID);
-    }
-
-    let pid = alarm.result_policy;
-
-    // FIXME: make it transactional
-    // set alarm handle result + add policy
-
-    await pm2.disableAndDeletePolicy(pid)
-
-    alarm.result = "";
-    alarm.result_policy = "";
-    alarm.result_method = "";
-    await this.updateAlarm(alarm)
+    await this.unhandleAlarm(alarmID, () => 'result_policy');
   }
 
   unallowFromAlarm(alarmID, info, callback) {
@@ -2154,38 +2346,84 @@ module.exports = class {
 
   async unallowFromAlarmAsync(alarmID, info) {
     log.info("Going to unallow alarm " + alarmID);
+    // a stray unallow on a block follows the exception, so it never touches the rule of the block
+    await this.unhandleAlarm(alarmID, alarm => alarm.result === 'allow' ? resultRefOf(alarm) : 'result_exception');
+  }
 
-    let alarmInfo = info.info; // not used by now
+  // pickRef: which pointer of the alarm to follow
+  async unhandleAlarm(alarmID, pickRef) {
+    const alarm = await this.getValidAlarm(alarmID)
 
-    let alarm = await this.getAlarm(alarmID)
-
-    if (!alarm) {
-      log.error("Invalid alarm ID:", alarmID);
-      throw new Error("Invalid alarm ID: " + alarmID);
-    }
-
-    let eid = alarm.result_exception;
+    const ref = pickRef(alarm);
 
     // FIXME: make it transactional
-    // set alarm handle result + add policy
+    // the rule or exception goes first, so a failed clear is healed by the next read
+    await RESULT_REFS[ref].remove(alarm[ref]);
+    await this.clearAlarmResults([alarm], ref);
+  }
 
-    await exceptionManager.deleteException(eid);
-    alarm.result = "";
-    alarm.result_policy = "";
-    await this.updateAlarm(alarm);
+  // HDEL, not '' and updateAlarm: redisfy() drops empty fields and HMSET never removes a field
+  async clearAlarmResults(alarms, ref) {
+    const withRef = alarms.filter(a => a[ref] && resultRefOf(a) === ref);
+    if (withRef.length === 0) return;
+
+    const replies = await rclient.pipelineAndLog(withRef.map(a =>
+      ['eval', CLEAR_RESULT_LUA, 1, alarmPrefix + a.aid, ref, a[ref], a.result]));
+
+    // a 0 or an Error reply: the alarm in redis was not cleared, so the copy in hand is left as read
+    withRef.forEach((a, i) => {
+      if (!(replies[i] > 0)) return;
+      a.result_revoked = a.result;
+      delete a.result;
+      delete a[ref];
+      delete a.result_method;
+    });
   }
 
   async _alignAlarmInfo(alarm) { // alarm object
     if (!alarm.hasOwnProperty("p.device.ip") && alarm["p.device.mac"]) {
       const device = await dnsManager.resolveMac(alarm['p.device.mac'].toUpperCase());
       if (device) {
-        alarm["p.device.ip"] = device.ipv4 || device.ipv4Addr || JSON.parse(device.ipv6Addr || '[]').pop() || '';
+        alarm["p.device.ip"] = ipOfMacEntry(device) || '';
       }
     }
     if (!alarm.hasOwnProperty("p.dest.name") && alarm["p.dest.ip"]) {
       alarm["p.dest.name"] = await dnsTool.getDns(alarm["p.dest.ip"]);
     }
     return alarm
+  }
+
+  async getSelfMacVendor(mac) {
+    const cached = selfMacVendorCache.get(mac);
+    // retry miss after a while, OUI file may not be ready yet
+    if (cached && (cached.vendor || Date.now() - cached.ts < 3600 * 1000))
+      return cached.vendor;
+    const WlanVendorInfo = require('../util/WlanVendorInfo.js');
+    const vendor = await WlanVendorInfo.lookupMacVendor(mac);
+    selfMacVendorCache.set(mac, { vendor, ts: Date.now() });
+    return vendor;
+  }
+
+  // device ip, mac and VPN guid of an alarm from a mac or guid and/or an ip, enrichDeviceInfo fills in the rest.
+  // null when it is neither a known host nor an identity
+  // withIntf adds p.intf.id, which a network-scoped mute matches on. It is opt-in so that the alarms of other callers keep their payload
+  async getDeviceAlarmFields({ ip, mac, withIntf = false }) {
+    const macEntry = mac && await hostTool.getMACEntry(mac);
+    if (macEntry) {
+      // the entry's ipv4 first, then the event's source ip, which beats the entry's address lists (a host can have several)
+      const fields = { "p.device.ip": macEntry.ipv4 || ip || ipOfMacEntry(macEntry), "p.device.mac": mac };
+      if (withIntf && macEntry.intf) fields["p.intf.id"] = macEntry.intf;
+      return fields;
+    }
+    const identity = ip ? IdentityManager.getIdentityByIP(ip) : mac && IdentityManager.getIdentityByGUID(mac);
+    if (!identity) return null;
+    const guid = identity.getGUID();
+    // identity ips may carry a subnet mask
+    const identityIP = (identity.getIPs()[0] || '').split('/')[0];
+    const fields = { "p.device.ip": ip || identityIP || undefined, "p.device.mac": guid, "p.device.guid": guid };
+    const intf = withIntf && identity.getNicUUID();
+    if (intf) fields["p.intf.id"] = intf;
+    return fields;
   }
 
   async enrichDeviceInfo(alarm) {
@@ -2209,7 +2447,22 @@ module.exports = class {
     }
 
     if (sysManager.isMyIP(deviceIP, false) || sysManager.isMyIP6(deviceIP, false)) {
-      // device is the router itself, do nothing
+      // device is the router itself, fill in from interface info directly,
+      // host:* records of the box itself may be missing or polluted by other devices
+      let mac = net.isIPv4(deviceIP) ? sysManager.myMACViaIP4(deviceIP) : sysManager.myMACViaIP6(deviceIP);
+      // the app shows a MAC it doesn't list as a removed device, e.g. a VPN interface's placeholder or a WAN port
+      if (mac && !await hostTool.getMACEntry(mac)) mac = null;
+      alarm["p.device.name"] = "Firewalla";
+      if (mac) {
+        Object.assign(alarm, {
+          "p.device.id": mac,
+          "p.device.mac": mac,
+          "p.device.macVendor": await this.getSelfMacVendor(mac) || "Unknown",
+        });
+      } else {
+        // a caller may have filled in the interface MAC already, e.g. AuthLogPlugin for a WAN port
+        for (const key of ["p.device.id", "p.device.mac", "p.device.macVendor"]) delete alarm[key];
+      }
       return alarm;
     }
 
@@ -2359,7 +2612,8 @@ module.exports = class {
     return alarmIDs;
   }
 
-  async createException(alarm, userInput) {
+  // exactDomain: the rule it stands for is exact, so a dns exception keeps the name without the *. that covers subdomains
+  async createException(alarm, userInput, { exactDomain = false } = {}) {
     let i_target = null;
     let i_type = null;
     //IGNORE
@@ -2413,6 +2667,14 @@ module.exports = class {
         i_type = 'broNotice'
         i_target = userInput.target || 'ALARM_BRO_NOTICE'
         break;
+      case "ALARM_ACA":
+        // a finding without a destination, like a scan of many hosts, is muted for its device and detector
+        if (!alarm["p.dest.ip"] && !alarm["p.dest.name"]) {
+          i_type = "acaType";
+          i_target = alarm["p.aca.type"];
+          break;
+        }
+        // falls through: one with a destination is muted by it, like the other alarms
       default:
         if (alarm["p.dest.name"] === alarm["p.dest.ip"]) {
           i_type = "ip";
@@ -2478,17 +2740,25 @@ module.exports = class {
         e["target_name"] = alarm["p.device.name"];
         e["target_ip"] = alarm["p.device.ip"];
         break;
+      case "acaType":
+        e["p.aca.type"] = alarm["p.aca.type"];
+        e["p.device.mac"] = alarm["p.device.mac"];
+        e["target_name"] = alarm["p.device.name"];
+        e["target_ip"] = alarm["p.device.ip"];
+        break;
       case "ip":
         e["p.dest.ip"] = alarm["p.dest.ip"];
         e["target_name"] = alarm["p.dest.name"] || alarm["p.dest.ip"];
         e["target_ip"] = alarm["p.dest.ip"];
         break;
       case "domain":
-      case "dns":
-        e["p.dest.name"] = `*.${i_target}` // add *. prefix to domain for dns matching
-        e["target_name"] = `*.${i_target}`
+      case "dns": {
+        const name = exactDomain ? i_target : `*.${i_target}` // add *. prefix to domain for dns matching
+        e["p.dest.name"] = name
+        e["target_name"] = name
         e["target_ip"] = alarm["p.dest.ip"];
         break;
+      }
       case "category":
         e["p.dest.category"] = i_target;
         e["target_name"] = i_target;
@@ -2550,18 +2820,13 @@ module.exports = class {
       if (!userInput.device && e["p.device.mac"])
         delete e["p.device.mac"];
       for (const tagStr of userInput.tag) {
-        if (tagStr.startsWith(Policy.INTF_PREFIX)) {
-          let intfUuid = tagStr.substring(Policy.INTF_PREFIX.length);
-          e["p.intf.id"] = intfUuid;
-        } else {
-          for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-            const config = Constants.TAG_TYPE_MAP[type];
-            if (tagStr.startsWith(config.ruleTagPrefix)) {
-              const tagUid = tagStr.substring(config.ruleTagPrefix.length);
-              e[config.alarmIdKey] = [tagUid];
-            }
-          }
-        }
+        const parsed = Policy.parseTagStr(tagStr);
+        if (!parsed)
+          continue;
+        if (parsed.type === "intf")
+          e["p.intf.id"] = parsed.uid;
+        else
+          e[Constants.TAG_TYPE_MAP[parsed.type].alarmIdKey] = [parsed.uid];
       }
     }
 
