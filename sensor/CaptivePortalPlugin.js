@@ -566,4 +566,7 @@ function setName(intf) {
   return `c_ok_${intf.replace(/[^A-Za-z0-9]/g, '_')}`.slice(0, 27);
 }
 
+// a LAN with the portal on, for the RADIUS AD mapping check
+CaptivePortalPlugin.networkPolicy = networkPolicy;
+
 module.exports = CaptivePortalPlugin;

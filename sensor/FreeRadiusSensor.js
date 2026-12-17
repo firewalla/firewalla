@@ -21,6 +21,7 @@ const f = require('../net2/Firewalla.js');
 const fsp = require('fs').promises;
 const { execFile } = require('child-process-promise');
 const log = require('../net2/logger.js')(__filename);
+const util = require('../util/util.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const rclient = require('../util/redis_manager.js').getRedisClient();
@@ -35,6 +36,8 @@ const HostManager = require("../net2/HostManager.js");
 const hostManager = new HostManager();
 const tagManager = require('../net2/TagManager.js');
 const fwapc = require('../net2/fwapc.js');
+const fr = require('../net2/FireRouter.js');
+const CaptivePortalPlugin = require('./CaptivePortalPlugin.js');
 
 const extensionManager = require('./ExtensionManager.js');
 const Constants = require('../net2/Constants.js');
@@ -42,6 +45,13 @@ const featureName = 'freeradius_server';
 const policyKeyName = 'freeradius_server';
 const LOCK_APPLY_FREERADIUS_SERVER_POLICY = "LOCK_APPLY_FREERADIUS_SERVER_POLICY";
 const LOCK_DEVICE_TAG_PREFIX = "LOCK_FREERADIUS_DEVICE_TAG_";
+const LOCK_AD = "LOCK_FREERADIUS_AD";
+const AD_DOMAIN_RE = /^[A-Za-z0-9.-]{1,253}$/;
+// a DC given by name; never starts with "-", it ends up in command arguments only as the resolved address
+const AD_DC_NAME_RE = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+// sAMAccountName or DOMAIN\name; a Wi-Fi sign-in may also be a UPN, name@domain
+const AD_USER_RE = /^[^\s\\/@]{1,256}$|^[A-Za-z0-9_.-]{1,15}\\[^\s\\/@]{1,256}$/;
+const AD_LOGIN_RE = /^[^\s\\/@]{1,256}@[A-Za-z0-9.-]{1,253}$/;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // radius auth failures for debug are recorded once per mac and reason in a window
 const RADIUS_EVENT_WINDOW = 15 * 1000;
@@ -162,6 +172,48 @@ class FreeRadiusSensor extends Sensor {
       return resp;
     });
 
+    // Active Directory: one operation at a time; passwords only go to the container on stdin
+    extensionManager.onCmd("adTestFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adTest(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    extensionManager.onCmd("adJoinFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adJoin(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    extensionManager.onCmd("adLeaveFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adLeave(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    // status plus the saved group rows and their rev, which adSaveGroupsFreeRadius needs
+    extensionManager.onGet("getFreeRadiusAdStatus", async (msg, data) => {
+      const r = await freeradius.adCommand(["ad-status"], "", await this.loadOptionsAsync(), 30000);
+      if (!r.ok) return { success: false, error: r.error };
+      const ad = _.get(await this._getHostPolicy(), ["radius", "ad"]) || {};
+      return { success: true, ...r.data, groups: ad.groups || [], rev: this._adGroupsRev(ad) };
+    });
+
+    extensionManager.onGet("getFreeRadiusAdDirectory", async (msg, data) => {
+      const r = await freeradius.adCommand(["ad-directory"], "", await this.loadOptionsAsync(), 150000);
+      return r.ok ? { success: true, ...r.data } : { success: false, error: r.error };
+    });
+
+    extensionManager.onCmd("adTestUserFreeRadius", async (msg, data) => {
+      return this._adTestUser(data).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    extensionManager.onCmd("adImportGroupsFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adImportGroups(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    extensionManager.onCmd("adSaveGroupsFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adSaveGroups(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
+    extensionManager.onCmd("adRemoveGroupFreeRadius", async (msg, data) => {
+      return lock.acquire(LOCK_AD, () => this._adRemoveGroup(data)).catch((e) => ({ success: false, error: e.message }));
+    });
+
     extensionManager.onCmd("saveFreeRadiusCerts", async (msg, data) => {
       const result = await freeradius.saveCerts(data).then(r => r || { ok: false, error: "Failed to save certs" }).catch((e) => { return { ok: false, error: e.message } });
       const resp = {
@@ -170,6 +222,230 @@ class FreeRadiusSensor extends Sensor {
       if (result.error) { resp.error = result.error; }
       return resp;
     });
+  }
+
+  _adCheckInput(data, needDc, upn = false) {
+    const d = data || {};
+    // the DC by address or by a name the box resolves; dc2 is an optional second DC
+    const isDc = (v) => typeof v === "string" && (require('net').isIP(v) || AD_DC_NAME_RE.test(v));
+    if (needDc && (!AD_DOMAIN_RE.test(d.domain || "") || !isDc(d.dc)
+      || d.dc2 != null && d.dc2 !== "" && (!isDc(d.dc2) || d.dc2.toLowerCase() === d.dc.toLowerCase())))
+      return "domain or dc is invalid";
+    // a control character makes node or net fail with the value in its error, which gets logged
+    if (d.username != null && (typeof d.username !== "string" || /[\x00-\x1f\x7f]/.test(d.username)
+      || !(AD_USER_RE.test(d.username) || upn && AD_LOGIN_RE.test(d.username))))
+      return "username is invalid";
+    if (d.password != null && (typeof d.password !== "string" || /[\x00-\x1f\x7f]/.test(d.password)))
+      return "password is invalid";
+    return null;
+  }
+
+  // a DC name becomes its IPv4 address through the box's own DNS; the container only takes addresses
+  async _adResolveDc(dc) {
+    if (require('net').isIP(dc)) return dc;
+    const lookup = require('dns').promises.lookup(dc, { family: 4 }).then((r) => r.address).catch(() => null);
+    return Promise.race([lookup, new Promise((resolve) => setTimeout(() => resolve(null), 5000))]);
+  }
+
+  // one DC; the container takes the domain or its short name and reports the full one in foundDomain
+  async _adTestDc(domain, dcInput, credentials) {
+    const dc = await this._adResolveDc(dcInput);
+    if (!dc)
+      return { success: true, ok: false, domain, dc: dcInput, netbios: "", dcName: "", foundDomain: "", skewSec: null,
+        checks: { dc: "not_resolved", clock: "skipped", admin: "skipped" } };
+    const r = await freeradius.adCommand(["ad-test", domain, dc], credentials, await this.loadOptionsAsync(), 60000);
+    return r.ok ? { success: true, ...r.data } : { success: false, error: r.error };
+  }
+
+  // the second DC must answer for the same domain with a good clock; the admin is checked on the first only
+  async _adTest(data) {
+    const error = this._adCheckInput(data, true);
+    if (error) return { success: false, error };
+    const t = await this._adTestDc(data.domain, data.dc, data.username && data.password ? this._adCredentials(data) : "");
+    if (!t.success || !data.dc2) return t;
+    const s = await this._adTestDc(t.foundDomain || data.domain, data.dc2, "");
+    if (!s.success) return s;
+    t.secondary = _.pick(s, ["dc", "dcName", "foundDomain", "skewSec", "checks"]);
+    t.ok = t.ok && s.checks.dc === "ok" && s.checks.clock === "ok";
+    return t;
+  }
+
+  // test first, then save radius.ad (keeping its group mapping) and join with the admin account
+  async _adJoin(data) {
+    const error = this._adCheckInput(data, true) || (!data.username || !data.password ? "username and password are required" : null);
+    if (error) return { success: false, error };
+    const test = await this._adTest(data);
+    if (!test.success || !test.ok) return { success: false, error: test.error || "test failed", test };
+    const policy = await this._getHostPolicy() || {};
+    const old = _.get(policy, ["radius", "ad"]);
+    // the full name also when the short one was typed
+    const domain = (test.foundDomain || data.domain).toLowerCase();
+    // the rows map groups of one domain: another domain starts with none
+    const keep = { groups: old && old.domain === domain ? old.groups || [] : [] };
+    // the address the test reached, also when the DC was given by name
+    const dc = test.dc;
+    const dcs = test.secondary ? [dc, test.secondary.dc] : [dc];
+    _.set(policy, ["radius", "ad"], { ...(old || {}), enabled: true, domain, workgroup: test.netbios, dcs, ...keep });
+    await hostManager.setPolicyAsync(policyKeyName, policy);
+    const r = await freeradius.adCommand(["ad-join"], this._adCredentials(data), await this.loadOptionsAsync(), 120000);
+    log.info(`AD join ${domain} via ${dc}: ${r.ok ? "ok" : r.error}`);
+    if (r.ok) return { success: true, test };
+    // a failed join leaves the box as it was
+    if (old) _.set(policy, ["radius", "ad"], old);
+    else _.unset(policy, ["radius", "ad"]);
+    await hostManager.setPolicyAsync(policyKeyName, policy);
+    return { success: false, error: r.error, test };
+  }
+
+  // leave with the admin account so the computer account is removed from AD, then drop radius.ad and its groups
+  async _adLeave(data) {
+    const error = this._adCheckInput(data, false) || (!data || !data.username || !data.password ? "username and password are required" : null);
+    if (error) return { success: false, error };
+    const policy = await this._getHostPolicy() || {};
+    if (!_.get(policy, ["radius", "ad"])) return { success: false, error: "not joined to a domain" };
+    const r = await freeradius.adCommand(["ad-leave"], this._adCredentials(data), await this.loadOptionsAsync(), 120000);
+    log.info(`AD leave ${_.get(policy, ["radius", "ad", "domain"])}: ${r.ok ? "ok" : r.error}`);
+    if (!r.ok) return { success: false, error: r.error };
+    const domain = policy.radius.ad.domain;
+    delete policy.radius.ad;
+    await hostManager.setPolicyAsync(policyKeyName, policy);
+    let deleted = 0;
+    for (const tag of this._adGroupTags(domain)) {
+      await tagManager.removeTag(tag.getUniqueId());
+      deleted++;
+    }
+    return { success: true, deleted };
+  }
+
+  // a change of the domain or rows since the app read them makes a save stale
+  _adGroupsRev(ad) {
+    const v = ad ? [ad.domain, ad.groups || []] : [];
+    return require('crypto').createHash('sha1').update(JSON.stringify(v)).digest('hex').slice(0, 12);
+  }
+
+  // the container CLI reads "<user>\n<password>\n": both stay off command lines
+  _adCredentials(data) {
+    return `${data.username}\n${data.password}\n`;
+  }
+
+  async _adJoinedPolicy() {
+    const policy = await this._getHostPolicy() || {};
+    const ad = _.get(policy, ["radius", "ad"]);
+    if (!ad || !ad.enabled) throw new Error("not joined to a domain");
+    return { policy, ad };
+  }
+
+  // device groups made by an import from this domain: an AD group is many people, so a Group, not a User
+  _adGroupTags(domain) {
+    return Object.values(tagManager.tags || {}).filter((t) => t.getTagType() === Constants.TAG_TYPE_GROUP
+      && t.o.adDomain && t.o.adDomain === domain);
+  }
+
+  // LAN networks by firerouter uuid; captive when the network or an SSID on it has a captive portal
+  async _adNetworks() {
+    const [frConfig, apConfig] = await Promise.all([fr.getConfig(true), fwapc.getConfig().catch(() => ({}))]);
+    const captiveProfiles = new Set(Object.entries(_.get(apConfig, "profile", {})).filter(([, p]) => p && p.captivePortal).map(([id]) => id));
+    const captiveIntfs = new Set();
+    const wifiNetworks = [].concat(_.get(apConfig, ["assets_template", "ap_default", "wifiNetworks"], []),
+      ...Object.values(_.get(apConfig, "assets", {})).map((a) => (a && a.wifiNetworks) || []));
+    for (const n of wifiNetworks)
+      if (n && n.intf && [].concat(n.ssidProfiles || []).some((p) => captiveProfiles.has(_.isObject(p) ? p.id : p)))
+        captiveIntfs.add(n.intf);
+    const networks = new Map();
+    // VPN servers (wg_ap included) are no network for a Wi-Fi user, same classes the container skips
+    for (const [cls, intfs] of Object.entries(_.get(frConfig, "interface", {})))
+      for (const [name, c] of Object.entries(["wireguard", "openvpn", "amneziawg"].includes(cls) ? {} : intfs || {}))
+        if (c && c.enabled !== false && _.get(c, "meta.type") === "lan" && _.get(c, "meta.uuid"))
+          networks.set(c.meta.uuid, { name, captive: captiveIntfs.has(name) });
+    for (const [uuid, n] of networks)
+      if (!n.captive && await CaptivePortalPlugin.networkPolicy(uuid)) n.captive = true;
+    return networks;
+  }
+
+  // one Firewalla group per AD group, named "<group> (<domain>)" when the plain name is taken
+  async _adImportGroups(data) {
+    const names = _.get(data, "groups");
+    if (!_.isArray(names) || !names.length || names.some((n) => typeof n !== "string" || !n))
+      return { success: false, error: "groups is invalid" };
+    const { policy, ad } = await this._adJoinedPolicy();
+    const dir = await freeradius.adCommand(["ad-directory"], "", await this.loadOptionsAsync(), 150000);
+    if (!dir.ok) return { success: false, error: dir.error };
+    const known = new Map((dir.data.groups || []).map((g) => [g.name.toLowerCase(), g]));
+    ad.groups = ad.groups || [];
+    const done = [], skipped = [];
+    for (const name of names) {
+      const g = known.get(name.toLowerCase());
+      if (!g) { skipped.push({ adGroup: name, reason: "not_in_directory" }); continue; }
+      if (ad.groups.some((r) => String(r.adGroup).toLowerCase() === g.name.toLowerCase())) { skipped.push({ adGroup: g.name, reason: "already_imported" }); continue; }
+      // a Group of this domain that lost its row (a save that dropped it) is used again, with its policies
+      let tag = this._adGroupTags(ad.domain).find((t) => String(t.o.adGroup).toLowerCase() === g.name.toLowerCase());
+      if (!tag) {
+        const label = g.label || g.name;
+        let groupName = label;
+        // createTag would overwrite a group of the same name
+        if (tagManager.getTagByName(groupName, Constants.TAG_TYPE_GROUP)) groupName = `${label} (${ad.domain})`;
+        if (tagManager.getTagByName(groupName, Constants.TAG_TYPE_GROUP)) { skipped.push({ adGroup: g.name, reason: "name_taken" }); continue; }
+        tag = await tagManager.createTag(groupName, { type: Constants.TAG_TYPE_GROUP, adDomain: ad.domain, adGroup: g.name, adGroupSid: g.sid || "" });
+        if (!tag) { skipped.push({ adGroup: g.name, reason: "create_failed" }); continue; }
+      }
+      ad.groups.push({ adGroup: g.name, sid: g.sid || "", tag: String(tag.getUniqueId()) });
+      done.push({ adGroup: g.name, name: tag.getTagName(), tag: String(tag.getUniqueId()) });
+    }
+    if (done.length) await hostManager.setPolicyAsync(policyKeyName, policy);
+    log.info(`AD import ${ad.domain}: ${done.length} imported, ${skipped.length} skipped`);
+    return { success: true, done, skipped, rev: this._adGroupsRev(ad) };
+  }
+
+  // rows in match order; a network must be a LAN of this box without a captive portal, none means the SSID's own
+  async _adSaveGroups(data) {
+    const rows = _.get(data, "groups");
+    if (!_.isArray(rows) || rows.some((g) => !_.isObject(g) || typeof g.adGroup !== "string" || !g.adGroup || !g.tag))
+      return { success: false, error: "groups is invalid" };
+    const { policy, ad } = await this._adJoinedPolicy();
+    if (data.rev !== this._adGroupsRev(ad)) return { success: false, error: "stale", rev: this._adGroupsRev(ad) };
+    const networks = await this._adNetworks();
+    for (const g of rows) {
+      if (!g.network) continue;
+      const n = networks.get(String(g.network));
+      if (!n) return { success: false, error: `network of ${g.adGroup} is not on this box` };
+      if (n.captive) return { success: false, error: `network of ${g.adGroup} has a captive portal` };
+    }
+    ad.groups = rows.filter((g) => {
+      const tag = tagManager.getTagByUid(String(g.tag));
+      return tag && tag.getTagType() === Constants.TAG_TYPE_GROUP;
+    }).map((g) => _.omitBy({ adGroup: g.adGroup, sid: g.sid ? String(g.sid) : undefined, tag: String(g.tag),
+      group: g.group ? String(g.group) : undefined, network: g.network ? String(g.network) : undefined }, _.isUndefined));
+    await hostManager.setPolicyAsync(policyKeyName, policy);
+    return { success: true, rev: this._adGroupsRev(ad) };
+  }
+
+  // drop a row and the group its import made
+  async _adRemoveGroup(data) {
+    const uid = data && data.tag != null ? String(data.tag) : "";
+    if (!uid) return { success: false, error: "tag is required" };
+    const { policy, ad } = await this._adJoinedPolicy();
+    const rows = ad.groups || [];
+    ad.groups = rows.filter((r) => String(r.tag) !== uid);
+    await hostManager.setPolicyAsync(policyKeyName, policy);
+    const tag = tagManager.getTagByUid(uid);
+    let deleted = false;
+    // only a group this domain imported and still maps, so a stale request can't delete another one
+    if (rows.length > ad.groups.length && tag && tag.getTagType() === Constants.TAG_TYPE_GROUP
+      && tag.o.adDomain === ad.domain) {
+      await tagManager.removeTag(uid);
+      deleted = true;
+    }
+    return { success: true, deleted, rev: this._adGroupsRev(ad) };
+  }
+
+  // what an AD Wi-Fi sign-in would get; the user's password only goes to the container on stdin
+  async _adTestUser(data) {
+    const error = this._adCheckInput(data, false, true) || (!data || !data.username || !data.password ? "username and password are required" : null);
+    if (error) return { success: false, error };
+    const r = await freeradius.adCommand(["ad-test-user"], this._adCredentials(data), await this.loadOptionsAsync(), 60000);
+    if (!r.ok) return { success: false, error: r.error };
+    const tag = r.data.tag ? tagManager.getTagByUid(r.data.tag) : null;
+    return { success: true, ...r.data, groupName: tag ? tag.getTagName() : "" };
   }
 
   async run() {
@@ -235,6 +511,8 @@ class FreeRadiusSensor extends Sensor {
     await this.refreshMabDeviceTags().catch((err) => {
       log.error(`Failed to refresh mab device tags`, err.message);
     });
+    // a sign-in after this snapshot is newer than what it says
+    const snapshotTs = Date.now();
     const staStatus = await fwapc.getAllSTAStatus(true).catch((err) => {
       log.error(`Failed to get STA status from fwapc`, err.message);
       return null;
@@ -246,7 +524,7 @@ class FreeRadiusSensor extends Sensor {
         const options = { wpax: staInfo.wpax, auth: "dot1x" };
         if (staInfo.dvlanVlanId != null)
           options.dvlanId = String(staInfo.dvlanVlanId);
-        await this.setDeviceTag(mac, staInfo.dot1xUserName, staInfo.ssid, options);
+        await this.setDeviceTag(mac, staInfo.dot1xUserName, staInfo.ssid, options, snapshotTs);
       }
     }
   }
@@ -261,7 +539,7 @@ class FreeRadiusSensor extends Sensor {
         if (!await hostTool.getWirelessDeviceTagCandidate(mac))
           return;
         const parsed = await this._loadAutoGroup(mac);
-        if (!parsed || parsed.auth !== "mab" || !parsed.tag)
+        if (!parsed || (parsed.auth !== "mab" && parsed.src !== "ad") || !parsed.tag)
           return;
         if (!await hostManager.getHostAsync(mac))
           return;
@@ -284,9 +562,19 @@ class FreeRadiusSensor extends Sensor {
     return hostTool.getWirelessAutoGroup(mac);
   }
 
-  async setDeviceTag(mac, username, ssid, options = {}) {
+  // snapshotTs: when a refresh read the station list; a group assigned after it is kept
+  async setDeviceTag(mac, username, ssid, options = {}, snapshotTs = null) {
     await this._withDeviceTagLock(mac, async () => {
       const userTag = tagManager.getTagByRadiusUser(username);
+      if (!userTag || snapshotTs) {
+        const autoGroup = await this._loadAutoGroup(mac, await hostManager.getHostAsync(mac));
+        if (snapshotTs && Number(_.get(autoGroup, "ts")) > snapshotTs)
+          return;
+        // an AD group came with the Access-Accept: only a new sign-in replaces it, never a refresh,
+        // whose station data can still carry the previous user name or SSID
+        if (_.get(autoGroup, "src") === "ad" && (snapshotTs || !autoGroup.ssid || autoGroup.ssid === ssid))
+          return;
+      }
       await this._applyDeviceTag(mac, userTag, ssid, options, `radius user`);
     });
   }
@@ -424,7 +712,7 @@ class FreeRadiusSensor extends Sensor {
     return true;
   }
 
-  // mac no longer in any group's mab list, only undo a group that mab itself assigned
+  // mac no longer in any group's mab list or AD group, only undo a group that mab or AD itself assigned
   async removeMabAutoGroup(mac) {
     await this._withDeviceTagLock(mac, () => this._removeMabAutoGroup(mac));
   }
@@ -434,7 +722,7 @@ class FreeRadiusSensor extends Sensor {
     const monitorable = await hostManager.getHostAsync(mac);
     if (!autoGroup)
       autoGroup = await this._loadAutoGroup(mac, monitorable);
-    if (!autoGroup || autoGroup.auth !== "mab")
+    if (!autoGroup || (autoGroup.auth !== "mab" && autoGroup.src !== "ad"))
       return;
     if (!monitorable) {
       await hostTool.resetWirelessAutoGroup(mac);
@@ -574,6 +862,20 @@ class FreeRadiusSensor extends Sensor {
           await this.setDeviceTagByUid(mac, tagUid, ssid, options);
           return;
         }
+        // AD users: the event tag is the tag uid of the mapped AD group (the reply has no Filter-Id)
+        if (msg.src === "ad") {
+          if (msg.result && msg.result !== "Access-Accept")
+            return;
+          const options = { auth: "dot1x", src: "ad" };
+          if (msg.vlan || msg.vlan_id)
+            options.dvlanId = String(msg.vlan || msg.vlan_id);
+          const tagUid = msg.tag;
+          if (tagUid)
+            await this.setDeviceTagByUid(mac, tagUid, ssid, options);
+          else // accepted with no mapped group: drop an earlier AD group
+            await this.removeMabAutoGroup(mac);
+          return;
+        }
         await this.setDeviceTag(mac, msg.user_name, ssid, { auth: "dot1x" });
       }
     } catch (err) {
@@ -658,6 +960,7 @@ class FreeRadiusSensor extends Sensor {
     log.debug("freeradius options", freeradius.maskLog(JSON.stringify(this._options)));
     await freeradius.prepare(this._options); // prepare in background
     await freeradius.recoverImageMismatch(this._options); // restart if container branch not matching image tag
+    if (_.get(this._policy, ["0.0.0.0", "radius", "ad", "enabled"])) await this._warnAdUnsupported();
     // check if need to start server
     if (this.policyReady() && await freeradius.ready() && !await freeradius.isListening()) {
       await freeradius.startServer(this._options);
@@ -812,8 +1115,18 @@ class FreeRadiusSensor extends Sensor {
       // 3. save current policy
       this._policy[target] = JSON.parse(_policy);
       this._options = options;
+      if (radius && radius.ad && radius.ad.enabled) await this._warnAdUnsupported();
     } catch (err) {
       log.error("failed to apply policy", err.message);
+    }
+  }
+
+  // AD logins need image 1.1.8 or later, an older image ignores radius.ad
+  async _warnAdUnsupported() {
+    const info = await freeradius.getImageInfo().catch(() => null);
+    const version = info && /^[0-9]+\.[0-9]+\.[0-9]+/.test(String(info.version)) ? String(info.version) : null;
+    if (version && util.versionCompare(version, "1.1.8")) {
+      log.warn(`freeradius image ${version} does not support AD logins, needs 1.1.8 or later`);
     }
   }
 

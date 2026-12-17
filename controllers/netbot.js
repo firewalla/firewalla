@@ -163,6 +163,8 @@ const {logApiStats, getApiStats, API_STATS_KEY_EXCLUDE_LIST} = require('./stats.
 const util = require('util')
 const crypto = require('crypto')
 const LRU = require('lru-cache')
+// cmds never synced to MSP: what they carry is no app operation, or a secret
+const noMspSyncCmds = new Set(["captivePortal:login", "adTestFreeRadius", "adJoinFreeRadius", "adLeaveFreeRadius", "adTestUserFreeRadius"]);
 
 const restartUPnPTask = {};
 
@@ -4558,8 +4560,8 @@ class netBot extends ControllerBot {
                 if (msg.data.item == "ping")
                   syncToMspDefaultVal = false;
                 // a guest login the captive portal page server reports on the box is no app operation,
-                // and carries the guest's MAC and IP: never synced, whatever the caller asks
-                const syncToMsp = msg.data.item != "captivePortal:login" && (_.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal);
+                // and carries the guest's MAC and IP; the AD commands carry a password: never synced, whatever the caller asks
+                const syncToMsp = !noMspSyncCmds.has(msg.data.item) && (_.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal);
                 if (syncToMsp) {
                   const gs = sl.getSensor('GuardianSensor');
                   if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {
