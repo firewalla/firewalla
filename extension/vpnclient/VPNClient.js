@@ -646,20 +646,40 @@ class VPNClient {
   async _raiseVpnAlarm(restore) {
     if (!fc.isFeatureOn(restore ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT))
       return;
-    const Alarm = require('../../alarm/Alarm.js');
-    const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-    const HostManager = require('../../net2/HostManager.js');
-    const deviceCount = await new HostManager().getVpnActiveDeviceCount(this.profileId);
-    const alarm = new (restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm)(new Date() / 1000, null, {
-      'p.vpn.profileid': this.profileId,
-      'p.vpn.subtype': this.settings && this.settings.subtype,
-      'p.vpn.devicecount': deviceCount,
-      'p.vpn.displayname': this.getDisplayName(),
-      'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-      'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-      'p.vpn.protocol': this.constructor.getProtocol()
-    });
-    new AlarmManager2().enqueueAlarm(alarm);
+    try {
+      const Alarm = require('../../alarm/Alarm.js');
+      const AlarmManager2 = require('../../alarm/AlarmManager2.js');
+      const HostManager = require('../../net2/HostManager.js');
+      const deviceCount = await new HostManager().getVpnActiveDeviceCount(this.profileId);
+      const alarm = new (restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm)(new Date() / 1000, null, {
+        'p.vpn.profileid': this.profileId,
+        'p.vpn.subtype': this.settings && this.settings.subtype,
+        'p.vpn.devicecount': deviceCount,
+        'p.vpn.displayname': this.getDisplayName(),
+        'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
+        'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
+        'p.vpn.protocol': this.constructor.getProtocol()
+      });
+      new AlarmManager2().enqueueAlarm(alarm);
+    } catch (err) {
+      log.error(`Failed to raise the ${restore ? "restore" : "disconnect"} alarm of VPN client ${this.profileId}`, err.message);
+    }
+  }
+
+  // the alarms for an internet loss exist for the fallback: a strictVPN client keeps its kill switch and never falls back
+  _alarmsInternetLoss() {
+    return this.settings.autoFallbackOnInternetLoss === true && !this.settings.strictVPN;
+  }
+
+  // A tunnel that is up but has lost its internet alarms like a disconnect, once, and again when the internet is back. Routes and the tunnel are not touched.
+  async _alarmInternetState(internet) {
+    if (internet === false && this._alarmsInternetLoss() && !this._alarmedDown) {
+      this._alarmedDown = true;
+      await this._raiseVpnAlarm(false);
+    } else if (internet === true && this._alarmedDown) {
+      this._alarmedDown = false;
+      await this._raiseVpnAlarm(true);
+    }
   }
 
   hookLinkStateChange() {
@@ -667,7 +687,11 @@ class VPNClient {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
           await this._clearLinkRoutes();
-          await this._raiseVpnAlarm(false);
+          // an internet loss that was alarmed already is the same outage
+          if (!this._alarmedDown) {
+            this._alarmedDown = true;
+            await this._raiseVpnAlarm(false);
+          }
         }
         const autoReconnectNeeded = await this._autoReconnectNeeded();
         if (autoReconnectNeeded)
@@ -680,7 +704,11 @@ class VPNClient {
       if (this._started === true && this._currentState === false && this.profileId === event.profileId) {
         // populate soft route ipset
         this._scheduleRefreshRoutes();
-        await this._raiseVpnAlarm(true);
+        // the link is back but the internet is still lost: the outage goes on, until the internet is back
+        if (!(this._alarmsInternetLoss() && event.internet === false)) {
+          this._alarmedDown = false;
+          await this._raiseVpnAlarm(true);
+        }
         this._currentState = true;
       }
     };
@@ -693,8 +721,11 @@ class VPNClient {
           await onLinkBroken(event);
         else if (this._currentState === false)
           await onLinkEstablished(event);
-        else if (this.settings.autoFallbackOnInternetLoss === true || this._preferredRoutesSuspended !== false)
-          await this._syncPreferredRoutes({ internet: event.internet });
+        else {
+          await this._alarmInternetState(event.internet);
+          if (this.settings.autoFallbackOnInternetLoss === true || this._preferredRoutesSuspended !== false)
+            await this._syncPreferredRoutes({ internet: event.internet });
+        }
       } catch (err) {
         log.error(`Failed to handle link state for VPN client ${this.profileId}`, err.message);
       }
@@ -730,8 +761,11 @@ class VPNClient {
 
     sem.on("VPNClient:Stopped", async (event) => {
       const profileId = event.profileId;
-      if (profileId === this.profileId)
+      if (profileId === this.profileId) {
         this._started = false;
+        // stop() ran in FireApi when the App stopped the client, so FireMain resets its own alarm state
+        this._alarmedDown = false;
+      }
     })
 
     sem.on("VPNClient:Started", async (event) => {
@@ -1277,6 +1311,7 @@ class VPNClient {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    this._alarmedDown = false;
     await this._resetRouteMarkInRedis();
     await VPNClient.ensureCreateEnforcementEnv(this.profileId);
     await vpnClientEnforcer.flushVPNClientRoutes(intf);

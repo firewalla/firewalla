@@ -631,8 +631,104 @@ describe('Test vpnClient link_state_change listener', function() {
     expect(calls.filter(c => c.includes(VPNClient.getRouteIpsetName(client.profileId)) || /^_(en|dis)ableDNSRoute /.test(c))).to.eql([]);
   });
 
+  it('should forget an alarmed outage when FireApi stops the client', async() => {
+    const client = newStubClient({ autoFallbackOnInternetLoss: true });
+    client._alarmedDown = true;
+    const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+    try {
+      await hooked.added['VPNClient:Stopped'][0]({ profileId: client.profileId });
+    } finally {
+      hooked.remove();
+    }
+    expect(client._started).to.equal(false);
+    expect(client._alarmedDown).to.equal(false);
+  });
 
 
+  describe('alarms of an internet loss', () => {
+    const alarms = [];
+    beforeEach(() => {
+      alarms.length = 0;
+      fc.isFeatureOn = () => true;
+    });
+    function alarming(settings) {
+      const client = newStubClient(settings);
+      const onChange = hook(client);
+      client._raiseVpnAlarm = async(restore) => { alarms.push(restore ? 'restore' : 'disconnect'); };
+      return [client, onChange];
+    }
+
+    it('should alarm once for the loss and once for the recovery, without touching routes or the tunnel', async() => {
+      const [client, onChange] = alarming({ autoFallbackOnInternetLoss: true });
+      await onChange(state(client, true, false));
+      await onChange(state(client, true, false));
+      expect(alarms).to.eql(['disconnect']);
+      await onChange(state(client, true, true));
+      await onChange(state(client, true, true));
+      expect(alarms).to.eql(['disconnect', 'restore']);
+      expect(client.restarts).to.equal(0);
+      expect(client._currentState).to.equal(true);
+    });
+
+    it('should not alarm with the switch off', async() => {
+      const [client, onChange] = alarming({ autoFallbackOnInternetLoss: false });
+      await onChange(state(client, true, false));
+      await onChange(state(client, true, true));
+      expect(alarms).to.eql([]);
+    });
+
+    it('should alarm once for a link break after an internet loss, and once when both are over', async() => {
+      const [client, onChange] = alarming({ autoFallbackOnInternetLoss: true });
+      await onChange(state(client, true, false));
+      await onChange(state(client, false, false));
+      expect(alarms).to.eql(['disconnect']);
+      await onChange(state(client, true, false));
+      expect(alarms).to.eql(['disconnect']);
+      await onChange(state(client, true, true));
+      expect(alarms).to.eql(['disconnect', 'restore']);
+    });
+
+    it('should not alarm a strictVPN client for an internet loss, but for a link break and its restore at once', async() => {
+      const [client, onChange] = alarming({ autoFallbackOnInternetLoss: true, strictVPN: true });
+      await onChange(state(client, true, false));
+      await onChange(state(client, true, true));
+      expect(alarms).to.eql([]);
+      await onChange(state(client, false, false));
+      expect(alarms).to.eql(['disconnect']);
+      await onChange(state(client, true, false));
+      expect(alarms).to.eql(['disconnect', 'restore']);
+    });
+
+    it('should count a link that is back with its internet as the restore', async() => {
+      const [client, onChange] = alarming({ autoFallbackOnInternetLoss: true });
+      await onChange(state(client, true, false));
+      await onChange(state(client, false, false));
+      await onChange(state(client, true, true));
+      expect(alarms).to.eql(['disconnect', 'restore']);
+    });
+
+    it('should build the existing disconnect and restore alarms', async() => {
+      const Alarm = require('../alarm/Alarm.js');
+      const AlarmManager2 = require('../alarm/AlarmManager2.js');
+      const HostManager = require('../net2/HostManager.js');
+      const origEnqueue = AlarmManager2.prototype.enqueueAlarm;
+      const origCount = HostManager.prototype.getVpnActiveDeviceCount;
+      const built = [];
+      AlarmManager2.prototype.enqueueAlarm = function(alarm) { built.push(alarm); };
+      HostManager.prototype.getVpnActiveDeviceCount = async() => 3;
+      try {
+        const client = newStubClient({ autoFallbackOnInternetLoss: true });
+        client.getDisplayName = () => 'test vpn';
+        await client._raiseVpnAlarm(false);
+        await client._raiseVpnAlarm(true);
+      } finally {
+        AlarmManager2.prototype.enqueueAlarm = origEnqueue;
+        HostManager.prototype.getVpnActiveDeviceCount = origCount;
+      }
+      expect(built.map(a => a.constructor)).to.eql([Alarm.VPNDisconnectAlarm, Alarm.VPNRestoreAlarm]);
+      expect(built[0]['p.vpn.devicecount']).to.equal(3);
+    });
+  });
 
   it('should serialize an outage behind a running refresh', async() => {
     const client = newStubClient({ autoFallbackOnInternetLoss: true });
@@ -732,6 +828,29 @@ describe('Test vpnClient link_state_change listener', function() {
 
 
 
+  it('should say restore once when the switch is turned off during an alarmed outage of a Direct client', async() => {
+    const client = newStubClient({ autoFallbackOnInternetLoss: true, overrideDefaultRoute: false });
+    const onChange = hook(client);
+    const alarms = [];
+    fc.isFeatureOn = () => true;
+    client._raiseVpnAlarm = async(restore) => { alarms.push(restore ? 'restore' : 'disconnect'); };
+    await onChange(state(client, true, false));
+    // the same event reaches FireMain from the App and from a policy:system set with inline settings
+    const off = Object.assign({}, client.settings, { autoFallbackOnInternetLoss: false });
+    client.loadSettings = async() => client.settings = off;
+    client._prepareRoutes = async() => {};
+    const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+    try {
+      await hooked.added['VPNClient:SettingsChanged'][0]({ profileId: client.profileId, settings: off });
+    } finally {
+      hooked.remove();
+    }
+    expect(client._alarmedDown).to.equal(true);
+    // no longer probed: the verdict follows the link
+    await onChange(state(client, true, true));
+    await onChange(state(client, true, true));
+    expect(alarms).to.eql(['disconnect', 'restore']);
+  });
 
   describe('side effects of a broken link', () => {
     async function breakLink(settings) {
