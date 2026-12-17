@@ -51,6 +51,11 @@ const SEEN_TTL = 30 * 86400;
 const SPEEDTEST_RESULT_KEY = 'internet_speedtest_results';
 const SPEEDTEST_MEMORY = 30 * 86400;
 
+// traceroute and mtr send each probe to the next udp port from 33434 on, up to 30 hops with 3 probes each
+const TRACEROUTE_PORTS = { first: 33434, last: 33534 };
+// the zones of firewalla's own DDNS names, which FireRouter and the VPN clients resolve at their name servers directly
+const FIREWALLA_ZONES = ['firewalla.org', 'firewalla.com'];
+
 const DEFAULTS = {
   // seconds between checks of the WAN addresses, the VPN ports and the upstream DNS
   refreshInterval: 300,
@@ -70,6 +75,8 @@ class BoxEgressSensor extends Sensor {
     this.watchers = new Map();
     this.upstreamDnses = [];
     this.vpnPorts = [];
+    // name servers of the firewalla zones, as the box's own DNS answers listed them
+    this.firewallaNameServers = new Set();
   }
 
   getSettings() {
@@ -228,7 +235,28 @@ class BoxEgressSensor extends Sensor {
     return answers;
   }
 
+  // the name servers an NS answer lists for a firewalla zone, e.g. "q: NS? dd.firewalla.org. 4/0/1 dd.firewalla.org. NS ns-203.awsdns-25.com., ..."
+  parseFirewallaNameServers(line) {
+    const servers = [];
+    const recordPattern = /(\S+?)\.? NS (\S+?)\.?(?=[,\s]|$)/g;
+    let record = recordPattern.exec(line);
+    while (record) {
+      const zone = record[1].toLowerCase();
+      for (const firewallaZone of FIREWALLA_ZONES) {
+        if (zone === firewallaZone || zone.endsWith(`.${firewallaZone}`)) {
+          servers.push(record[2].toLowerCase());
+          break;
+        }
+      }
+      record = recordPattern.exec(line);
+    }
+    return servers;
+  }
+
   async processDnsLine(line) {
+    for (const server of this.parseFirewallaNameServers(line)) {
+      this.firewallaNameServers.add(server);
+    }
     for (const answer of this.parseDnsLine(line)) {
       for (const name of answer.names) {
         await dnsTool.addDns(answer.ip, name);
@@ -369,6 +397,24 @@ class BoxEgressSensor extends Sensor {
     return false;
   }
 
+  // a DNS query to a name server of a firewalla zone: FireRouter and the VPN clients ask them directly for a fresh address of a
+  // firewalla DDNS name, all of them at once, so it is the box's own; the names of these servers are random, so no list can hold them
+  isFirewallaNameServerQuery(conn, domains) {
+    if (conn.dport !== 53) {
+      return false;
+    }
+    for (const domain of domains) {
+      if (this.firewallaNameServers.has(domain)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isTracerouteProbe(conn) {
+    return conn.proto === 'udp' && conn.dport >= TRACEROUTE_PORTS.first && conn.dport <= TRACEROUTE_PORTS.last;
+  }
+
   async getNames(ip) {
     const names = await dnsTool.getAllDns(ip);
     return names.map((name) => String(name).toLowerCase());
@@ -383,6 +429,14 @@ class BoxEgressSensor extends Sensor {
       return;
     }
     if (!this.isOnInternet(conn.dst)) {
+      return;
+    }
+    // one traceroute is dozens of probes on as many ports, so every run, whatever it traced, counts as one thing the box did;
+    // no wait for a name either, which would hold every probe of a long run in memory at once
+    if (this.isTracerouteProbe(conn)) {
+      const tracerouteKey = 'udp/traceroute';
+      await this.recordSeen(tracerouteKey, conn, []);
+      await this.publishFinding(conn, [], tracerouteKey);
       return;
     }
 
@@ -402,6 +456,9 @@ class BoxEgressSensor extends Sensor {
       return;
     }
     if (await this.isOwnSpeedtestServer(conn, domains)) {
+      return;
+    }
+    if (this.isFirewallaNameServerQuery(conn, domains)) {
       return;
     }
 

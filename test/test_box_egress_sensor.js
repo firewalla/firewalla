@@ -32,6 +32,9 @@ const WAN = '192.168.201.140';
 // lines as conntrack -E -e NEW -o extended prints them
 const LINES = {
   tcp: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=120.48.56.97 sport=40312 dport=59484 [UNREPLIED] src=120.48.56.97 dst=${WAN} sport=59484 dport=40312`,
+  traceroute: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=8.8.8.8 sport=43030 dport=33434 [UNREPLIED] src=8.8.8.8 dst=${WAN} sport=33434 dport=43030`,
+  tracerouteOther: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=223.254.189.145 sport=57390 dport=33461 [UNREPLIED] src=223.254.189.145 dst=${WAN} sport=33461 dport=57390`,
+  nameServerQuery: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=205.251.196.210 sport=48920 dport=53 [UNREPLIED] src=205.251.196.210 dst=${WAN} sport=53 dport=48920`,
   sshReply: `    [NEW] ipv4     2 tcp      6 300 ESTABLISHED src=${WAN} dst=114.55.128.117 sport=22 dport=45563 [UNREPLIED] src=114.55.128.117 dst=${WAN} sport=45563 dport=22`,
   dns: `    [NEW] ipv4     2 udp     17 30 src=${WAN} dst=192.168.203.1 sport=36932 dport=53 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=53 dport=36932`,
   ping: `    [NEW] ipv4     2 icmp     1 30 src=${WAN} dst=1.1.1.1 type=8 code=0 id=38340 [UNREPLIED] src=1.1.1.1 dst=${WAN} type=0 code=0 id=38340`,
@@ -187,6 +190,31 @@ describe('BoxEgressSensor', function () {
     expect(sensor.parseDnsLine(ipv6)).to.deep.equal([{ ip: '2606:4700:10::ac42:9ded', names: ['example.org'] }]);
     expect(sensor.parseDnsLine('    192.168.203.1.53 > 192.168.201.140.40191: [udp sum ok] 7589 q: AAAA? api.ipify.org. 0/0/0 (31)')).to.deep.equal([]);
     expect(sensor.parseDnsLine('15:52:45.921351 IP (tos 0x0, ttl 64, id 50247, offset 0, flags [DF], proto UDP (17), length 107)')).to.deep.equal([]);
+  });
+
+  it('counts every traceroute probe, whatever its port or target, as one thing the box did', async () => {
+    await sensor.processLine(LINES.traceroute);
+    await sensor.processLine(LINES.tracerouteOther);
+    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['udp/traceroute', 'udp/traceroute']);
+    expect(JSON.parse(seen.get('udp/traceroute')).count).to.equal(2);
+  });
+
+  it('knows a DNS query to a name server of a firewalla zone, once an NS answer listed it', async () => {
+    const answer = '    192.168.203.1.53 > 192.168.201.140.43954: [udp sum ok] 9414 q: NS? dd.firewalla.org. 4/0/1 dd.firewalla.org. NS ns-203.awsdns-25.com., dd.firewalla.org. NS ns-2012.awsdns-59.co.uk., dd.firewalla.org. NS ns-1405.awsdns-47.org., dd.firewalla.org. NS ns-957.awsdns-55.net. ar: . OPT UDPsize=1232 (185)';
+    expect(sensor.parseFirewallaNameServers(answer)).to.deep.equal(['ns-203.awsdns-25.com', 'ns-2012.awsdns-59.co.uk', 'ns-1405.awsdns-47.org', 'ns-957.awsdns-55.net']);
+    const otherZone = '    192.168.203.1.53 > 192.168.201.140.43955: [udp sum ok] 9415 q: NS? example.com. 1/0/1 example.com. NS a.iana-servers.net. ar: . OPT UDPsize=1232 (80)';
+    expect(sensor.parseFirewallaNameServers(otherZone)).to.deep.equal([]);
+    const soaOnly = '    192.168.203.1.53 > 192.168.201.140.40561: [udp sum ok] 44340 q: NS? d.firewalla.org. 0/1/1 ns: firewalla.org. SOA ns-55.awsdns-06.com. awsdns-hostmaster.amazon.com. 1 7200 900 1209600 86400 ar: . OPT UDPsize=1232 (127)';
+    expect(sensor.parseFirewallaNameServers(soaOnly)).to.deep.equal([]);
+
+    domainsByIp['205.251.196.210'] = ['ns-1234.awsdns-26.org'];
+    await sensor.processLine(LINES.nameServerQuery);
+    expect(published.map((p) => p.finding.evidence.key)).to.deep.equal(['udp/53/ns-1234.awsdns-26.org']);
+
+    published = [];
+    await sensor.processDnsLine('    192.168.203.1.53 > 192.168.201.140.43956: [udp sum ok] 9416 q: NS? firewalla.org. 1/0/1 firewalla.org. NS ns-1234.awsdns-26.org. ar: . OPT UDPsize=1232 (90)');
+    await sensor.processLine(LINES.nameServerQuery);
+    expect(published).to.have.lengthOf(0);
   });
 
   it('waits a moment for a name that has not landed yet', async () => {
