@@ -955,6 +955,7 @@
       "knownServices": [
         { "name": "firewalla cloud", "domains": ["firewalla.com", "firewalla.net", "firewalla.org", "encipher.io"], "protocols": ["tcp"], "ports": [80, 443] },
         { "name": "firewalla upgrades on s3", "domains": ["fireupgrade.s3.amazonaws.com", "fireupgrade.s3.us-west-2.amazonaws.com", "firewalla-ap-update-xyz.s3.amazonaws.com", "firewalla-ap-update-xyz.s3.us-west-2.amazonaws.com"], "protocols": ["tcp"], "ports": [443] },
+        { "name": "firewalla version config on s3", "domains": ["s3-us-west-2.amazonaws.com"], "protocols": ["tcp"], "ports": [443] },
         { "name": "ubuntu updates", "domains": ["ubuntu.com", "canonical.com", "launchpad.net"], "protocols": ["tcp"], "ports": [80, 443] },
         { "name": "docker", "domains": ["docker.com", "docker.io", "ecr.aws"], "protocols": ["tcp"], "ports": [443] },
         { "name": "npm", "domains": ["npmjs.org"], "protocols": ["tcp"], "ports": [443] },
