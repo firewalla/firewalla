@@ -329,7 +329,27 @@ class BoxEgressSensor extends Sensor {
     if (sysManager.isLocalIP(ip)) {
       return false;
     }
+    if (this.getPublicIps().includes(ip)) {
+      return false;
+    }
     return ipUtil.isPublic(ip);
+  }
+
+  // the addresses the internet sees the box at, its own or those of the router in front of it: traffic to them comes back to
+  // the box's own side, like a lookup of its own DDNS name sent to the address it resolves to
+  getPublicIps() {
+    let ips = [];
+    if (sysManager.publicIp) {
+      ips.push(sysManager.publicIp);
+    }
+    // one per WAN, by interface name
+    if (sysManager.publicIps) {
+      ips = ips.concat(Object.values(sysManager.publicIps));
+    }
+    if (Array.isArray(sysManager.publicIp6s)) {
+      ips = ips.concat(sysManager.publicIp6s);
+    }
+    return ips.map((ip) => String(ip).toLowerCase());
   }
 
   // the known service the destination belongs to, by its names in the box's DNS cache or its address, or null
