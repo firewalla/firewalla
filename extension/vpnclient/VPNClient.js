@@ -629,29 +629,31 @@ class VPNClient {
     }
   }
 
+  async _raiseVpnAlarm(restore) {
+    if (!fc.isFeatureOn(restore ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT))
+      return;
+    const Alarm = require('../../alarm/Alarm.js');
+    const AlarmManager2 = require('../../alarm/AlarmManager2.js');
+    const HostManager = require('../../net2/HostManager.js');
+    const deviceCount = await new HostManager().getVpnActiveDeviceCount(this.profileId);
+    const alarm = new (restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm)(new Date() / 1000, null, {
+      'p.vpn.profileid': this.profileId,
+      'p.vpn.subtype': this.settings && this.settings.subtype,
+      'p.vpn.devicecount': deviceCount,
+      'p.vpn.displayname': this.getDisplayName(),
+      'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
+      'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
+      'p.vpn.protocol': this.constructor.getProtocol()
+    });
+    new AlarmManager2().enqueueAlarm(alarm);
+  }
+
   hookLinkStateChange() {
     const onLinkBroken = async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
           await this._clearLinkRoutes();
-          if (fc.isFeatureOn(Constants.FEATURE_VPN_DISCONNECT)) {
-            const Alarm = require('../../alarm/Alarm.js');
-            const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-            const alarmManager2 = new AlarmManager2();
-            const HostManager = require('../../net2/HostManager.js');
-            const hostManager = new HostManager();
-            const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-            const alarm = new Alarm.VPNDisconnectAlarm(new Date() / 1000, null, {
-              'p.vpn.profileid': this.profileId,
-              'p.vpn.subtype': this.settings && this.settings.subtype,
-              'p.vpn.devicecount': deviceCount,
-              'p.vpn.displayname': this.getDisplayName(),
-              'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-              'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-              'p.vpn.protocol': this.constructor.getProtocol()
-            });
-            alarmManager2.enqueueAlarm(alarm);
-          }
+          await this._raiseVpnAlarm(false);
         }
         const autoReconnectNeeded = await this._autoReconnectNeeded();
         if (autoReconnectNeeded)
@@ -664,24 +666,7 @@ class VPNClient {
       if (this._started === true && this._currentState === false && this.profileId === event.profileId) {
         // populate soft route ipset
         this._scheduleRefreshRoutes();
-        if (fc.isFeatureOn(Constants.FEATURE_VPN_RESTORE)) {
-          const Alarm = require('../../alarm/Alarm.js');
-          const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-          const alarmManager2 = new AlarmManager2();
-          const HostManager = require('../../net2/HostManager.js');
-          const hostManager = new HostManager();
-          const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-          const alarm = new Alarm.VPNRestoreAlarm(new Date() / 1000, null, {
-            'p.vpn.profileid': this.profileId,
-            'p.vpn.subtype': this.settings && this.settings.subtype,
-            'p.vpn.devicecount': deviceCount,
-            'p.vpn.displayname': this.getDisplayName(),
-            'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-            'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-            'p.vpn.protocol': this.constructor.getProtocol()
-          });
-          alarmManager2.enqueueAlarm(alarm);
-        }
+        await this._raiseVpnAlarm(true);
         this._currentState = true;
       }
     };
