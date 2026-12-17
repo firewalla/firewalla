@@ -1434,6 +1434,10 @@ class FreeRadius {
   mask(jsonStr) {
     return jsonStr.replace(/"(secret|passwd|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
   }
+
+  maskLog(jsonStr) {
+    return this.mask(jsonStr).replace(/"(username|user_name)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
+  }
 }
 
 module.exports = new FreeRadius();
