@@ -564,12 +564,14 @@ class netBot extends ControllerBot {
     }
   }
 
-  async _precedeRecord(msgid, orig, value) {
+  // recordedOrigin replaces the changed fields as the recorded origin, the diff is still taken from orig
+  async _precedeRecord(msgid, orig, value, recordedOrigin) {
     try {
       const data = {};
       if (value !== undefined && _.isObject(orig) && _.isObject(value)) {
         data.origin = _.pick(orig, Object.keys(value));
         data.diff = difference(value, data.origin);
+        if (recordedOrigin) data.origin = recordedOrigin;
       } else {
         data.origin = orig;
       }
@@ -2732,7 +2734,9 @@ class netBot extends ControllerBot {
         if (_.isArray(samePolicies) && samePolicies.filter(p => p.pid != pid).length > 0) {
           throw { code: 409, msg: "policy already exists", data: samePolicies[0] }
         } else {
-          await this._precedeRecord(msg.id, oldPolicy, policy);
+          // the whole rule, so the record still names it after the rule is deleted (#11892),
+          // without the raw flow of its last hit
+          await this._precedeRecord(msg.id, oldPolicy, policy, oldPolicy && _.omit(oldPolicy, 'lastHitFlow'));
           policy.updatedTime = Date.now() / 1000;
           await pm2.updatePolicyAsync(policy)
           const newPolicy = await pm2.getPolicy(pid)

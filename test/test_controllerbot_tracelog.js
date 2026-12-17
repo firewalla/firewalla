@@ -173,3 +173,129 @@ describe('Test ControllerBot.recordTracelog msp.data', function () {
     });
   }
 });
+
+describe('Test ControllerBot.recordTracelog objectId', function () {
+  this.timeout(30000);
+
+  const appInfo = { eid: 'test-eid', appID: 'test-app', platform: 'ios', version: '1.71(23)' };
+  let events;
+  let originalEmit;
+
+  const record = async (item, value, data, code = 200) => {
+    traced.length = 0; events = [];
+    const bot = Object.create(ControllerBot.prototype);
+    const msg = { id: `tracelog-test-objectid-${item}`, mtype: 'cmd', target: '0.0.0.0', appInfo, data: { item, value } };
+    await bot.recordTracelog(msg, { code, data, message: code == 200 ? '' : 'failed' });
+    return events.filter(e => e.type === 'RecordAction').map(e => e.action);
+  };
+
+  before(() => {
+    originalEmit = sem.emitEvent;
+    sem.emitEvent = (event) => { events.push(event); };
+  });
+
+  after(() => {
+    sem.emitEvent = originalEmit;
+  });
+
+  // responses as the netbot handlers return them, values made up
+  const cases = [
+    // a copied rule: the request carries the source rule's pid, the response the new one
+    { item: 'policy:create', value: { pid: '12', type: 'dns', target: 'a.com' }, data: { pid: '13943', type: 'dns', target: 'a.com' }, expected: { pid: '13943' } },
+    { item: 'alarm:block', value: { alarmID: '7' }, data: { pid: '20' }, expected: { pid: '20', aid: '7' } },
+    { item: 'alarm:block', value: { alarmID: '7', matchAll: true }, data: { policy: { pid: '21' }, otherAlarms: [] }, expected: { pid: '21', aid: '7' } },
+    { item: 'alarm:addRule', value: { alarmID: '7' }, data: { policy: { pid: '22' }, otherAlarms: [] }, expected: { pid: '22', aid: '7' } },
+    { item: 'tag:create', value: { name: 'g1' }, data: { uid: '5', name: 'g1' }, expected: { uid: '5' } },
+    { item: 'tag:create', value: { name: 'u1', affiliated: { name: 'u1-devices' } }, data: { uid: '6', affiliatedTag: { uid: '7' } }, expected: { uid: '6', affiliatedUid: '7' } },
+    // handlers return Policy / Exception instances, not plain objects
+    { item: 'exception:create', value: { type: 'ALARM_NEW_DEVICE' }, data: new (class Exception { constructor() { this.eid = '30'; } })(), expected: { eid: '30' } },
+    { item: 'alarm:block', value: { alarmID: '8' }, data: new (class Policy { constructor() { this.pid = '23'; } })(), expected: { pid: '23', aid: '8' } },
+    { item: 'alarm:allow', value: { alarmID: '7', matchAll: true }, data: { exception: { eid: '31' }, otherAlarms: [] }, expected: { eid: '31', aid: '7' } },
+    // an updated user returns the affiliated group's uid as saved in its metadata
+    { item: 'tag:create', value: { name: 'u1', affiliated: { name: 'u1-devices' } }, data: { uid: '6', affiliatedTag: '8' }, expected: { uid: '6', affiliatedUid: '8' } },
+    // affiliatedTag the app put in obj itself is not a group the box created or resolved
+    { item: 'tag:create', value: { name: 'u2', obj: { affiliatedTag: '5' } }, data: { uid: '10', affiliatedTag: '5' }, expected: { uid: '10' } },
+    // a policy's own fields can include a custom `policy`, the saved pid is the top-level one
+    { item: 'alarm:block', value: { alarmID: '9' }, data: { pid: '24', policy: { pid: '99' } }, expected: { pid: '24', aid: '9' } },
+    // ids the box assigns, from the response
+    { item: 'createOrUpdateRuleGroup', value: { obj: { name: 'rg' } }, data: { uuid: 'rg-1', name: 'rg' }, expected: { uuid: 'rg-1' } },
+    { item: 'createOrUpdateCustomizedCategory', value: { obj: { name: 'c' } }, data: { category: 'cat-1', name: 'c' }, expected: { category: 'cat-1' } },
+    { item: 'vipProfile:create', value: { name: 'v', uid: 'vip-1' }, data: { name: 'v', uid: 'vip-1' }, expected: { uid: 'vip-1' } },
+    { item: 'policy:batch', value: { actions: { create: [{ type: 'dns' }, { type: 'ip' }], update: [{ pid: '41', disabled: '1' }], delete: ['42'] } },
+      data: { create: [{ pid: '40' }, 'duplicated'], update: [{ pid: '41' }], delete: [{ pid: '42' }] }, expected: { pid: ['40', '41', '42'] } },
+    // rejected ones are left out
+    { item: 'policy:batch', value: { actions: { update: [{ pid: '41' }, { pid: '43' }], delete: ['42', '44'] } },
+      data: { create: [], update: [{ pid: '41' }, 'duplicated'], delete: [{ pid: '42' }, 'invalid policy'] }, expected: { pid: ['41', '42'] } },
+    // ids the request carries, and handlers that return nothing
+    { item: 'policy:update', value: { pid: '1300', disabled: '1' }, data: { pid: '1300' }, expected: { pid: '1300' } },
+    { item: 'policy:toggle', value: { pid: 1300 }, data: { pid: '1300' }, expected: { pid: 1300 } },
+    { item: 'policy:enable', value: { policyID: '5' }, data: { pid: '5' }, expected: { pid: '5' } },
+    { item: 'policy:disable', value: { policyID: '5' }, data: { pid: '5' }, expected: { pid: '5' } },
+    { item: 'policy:delete', value: { policyID: '5' }, data: { pid: '5', deleted: true }, expected: { pid: '5' } },
+    { item: 'policy:delete', value: { policyIDs: ['5', '6', '7'] }, data: { 5: { pid: '5' }, 6: { pid: '6' }, 7: 'invalid policy' }, expected: { pid: ['5', '6'] } },
+    { item: 'policy:resetStats', value: { policyIDs: ['5'] }, data: undefined, expected: { pid: ['5'] } },
+    { item: 'alarm:unblock', value: { alarmID: '7' }, data: undefined, expected: { aid: '7' } },
+    { item: 'alarm:unallow', value: { alarmID: '7' }, data: undefined, expected: { aid: '7' } },
+    { item: 'alarm:unblock_and_allow', value: { alarmID: '7' }, data: undefined, expected: { aid: '7' } },
+    { item: 'alarm:ignore', value: { alarmID: '7' }, data: { ignoreIds: ['7'] }, expected: { aid: '7' } },
+    { item: 'alarm:ignore', value: { alarmID: '7', matchAll: true }, data: { ignoreIds: ['7', '9'] }, expected: { aid: ['7', '9'] } },
+    { item: 'alarm:report', value: { alarmID: '7', feedback: {} }, data: undefined, expected: { aid: '7' } },
+    { item: 'alarm:delete', value: { alarmIDs: ['7', '8'] }, data: undefined, expected: { aid: ['7', '8'] } },
+    { item: 'alarm:archiveByException', value: { exceptionID: '30' }, data: [{ aid: '7' }, { aid: '9' }], expected: { eid: '30', aid: ['7', '9'] } },
+    { item: 'alarm:archiveByException', value: { exceptionID: '30' }, data: [], expected: { eid: '30' } },
+    { item: 'exception:update', value: { eid: '30', type: 'ALARM_INTEL' }, data: { eid: '30' }, expected: { eid: '30' } },
+    { item: 'exception:delete', value: { exceptionID: '30' }, data: undefined, expected: { eid: '30' } },
+    { item: 'tag:remove', value: { uid: '5' }, data: undefined, expected: { uid: '5' } },
+    { item: 'removeRuleGroup', value: { uuid: 'rg-1' }, data: undefined, expected: { uuid: 'rg-1' } },
+    { item: 'removeCustomizedCategory', value: { category: 'cat-1' }, data: undefined, expected: { category: 'cat-1' } },
+    { item: 'deleteCategory', value: { category: 'games' }, data: undefined, expected: { category: 'games' } },
+    { item: 'reloadCategoryFromBone', value: { category: 'games' }, data: undefined, expected: { category: 'games' } },
+    { item: 'createOrUpdateVirtWanGroup', value: { uuid: 'vw-1', name: 'w', wans: [], type: 'primary_standby' }, data: undefined, expected: { uuid: 'vw-1' } },
+    { item: 'removeVirtWanGroup', value: { uuid: 'vw-1' }, data: undefined, expected: { uuid: 'vw-1' } },
+    { item: 'vipProfile:delete', value: { uid: 'vip-1' }, data: undefined, expected: { uid: 'vip-1' } },
+    { item: 'host:create', value: { host: { mac: 'aa:bb:cc:dd:ee:ff' } }, data: undefined, expected: { mac: 'aa:bb:cc:dd:ee:ff' } },
+    { item: 'host:pin', value: { mac: 'aa:bb:cc:dd:ee:ff' }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'host:unpin', value: { mac: 'aa:bb:cc:dd:ee:ff' }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'host:delete', value: { mac: 'aa:bb:cc:dd:ee:ff' }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'host:identify', value: { mac: ['AA:BB:CC:DD:EE:FF', 'AA:BB:CC:DD:EE:00'] }, data: undefined, expected: { mac: ['AA:BB:CC:DD:EE:FF', 'AA:BB:CC:DD:EE:00'] } },
+    { item: 'host:classifyDetails', value: { mac: 'AA:BB:CC:DD:EE:FF' }, data: {}, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'host:detect', value: { mac: 'AA:BB:CC:DD:EE:FF' }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'host:syncAppTimeUsageToTags', value: { mac: 'wg_peer:abc', begin: 1, end: 2 }, data: undefined, expected: { mac: 'wg_peer:abc' } },
+    { item: 'setManualSpoof', value: { mac: 'AA:BB:CC:DD:EE:FF', manualSpoof: true }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'staBssSteer', value: { staMAC: 'AA:BB:CC:DD:EE:FF', targetAP: '20:6D:31:00:00:01' }, data: undefined, expected: { mac: 'AA:BB:CC:DD:EE:FF' } },
+    { item: 'addIncludeDomain', value: { category: 'cat-1', domain: 'a.com' }, data: undefined, expected: { category: 'cat-1' } },
+    { item: 'removeIncludeDomain', value: { category: 'cat-1', domain: 'a.com' }, data: undefined, expected: { category: 'cat-1' } },
+    { item: 'addExcludeDomain', value: { category: 'games', domain: 'a.com' }, data: undefined, expected: { category: 'games' } },
+    { item: 'removeExcludeDomain', value: { category: 'games', domain: 'a.com' }, data: undefined, expected: { category: 'games' } },
+    { item: 'updateIncludedElements', value: { category: 'cat-1', elements: ['a.com'] }, data: undefined, expected: { category: 'cat-1' } },
+  ];
+
+  for (const c of cases) {
+    it(`records the object's id for ${c.item} ${JSON.stringify(c.value)}`, async () => {
+      const [action] = await record(c.item, c.value, c.data);
+      expect(action.action.objectId).to.deep.equal(c.expected);
+      expect(action).to.not.have.property('objectId');
+      // the request is recorded as sent
+      expect(action.action.value).to.deep.equal(c.value);
+      expect(traced[0].tracelog.action.objectId).to.deep.equal(c.expected);
+    });
+  }
+
+  it('records no objectId when the command failed', async () => {
+    const [action] = await record('policy:create', { type: 'dns' }, { pid: '13943' }, 409);
+    expect(action.action).to.not.have.property('objectId');
+  });
+
+  it('records no objectId without an id, or for other commands', async () => {
+    // a matchAll ignore that found nothing ignored no alarm
+    for (const [item, value, data] of [['tag:remove', { name: 'g1' }], ['policy:delete', {}], ['policy:batch', { actions: { create: [{}] } }, { create: ['duplicated'] }],
+      ['alarm:ignore', { alarmID: '7', matchAll: true }, { ignoreIds: [] }]]) {
+      const [action] = await record(item, value, data);
+      expect(action.action, item).to.not.have.property('objectId');
+    }
+    for (const item of ['policy:search', 'constructor', 'toString']) {
+      const [action] = await record(item, { pid: '1' }, { pid: '1' });
+      expect(action.action, item).to.not.have.property('objectId');
+    }
+  });
+});
