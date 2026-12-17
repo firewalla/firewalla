@@ -282,7 +282,7 @@ class FreeRadiusSensor extends Sensor {
   async setDeviceTag(mac, username, ssid, options = {}) {
     await this._withDeviceTagLock(mac, async () => {
       const userTag = tagManager.getTagByRadiusUser(username);
-      await this._applyDeviceTag(mac, userTag, ssid, options, `username ${username}`);
+      await this._applyDeviceTag(mac, userTag, ssid, options, `radius user`);
     });
   }
 
@@ -514,13 +514,13 @@ class FreeRadiusSensor extends Sensor {
       const reason = msg.root_reason || msg.reason;
       if (!this._isNewRadiusEvent(`${mac}|${reason}`))
         return;
-      log.warn(`radius auth failure, mac ${mac}, auth ${authMethod}, user ${msg.user_name}, ssid ${msg.ssid}, nas ${msg.nas_ip}, reason ${reason}`);
+      log.warn(`radius auth failure, mac ${mac}, auth ${authMethod}, ssid ${msg.ssid}, nas ${msg.nas_ip}, reason ${reason}`);
       const event = { type: "auth_failure", ts: Number(msg.ts) || Math.floor(Date.now() / 1000), mac, auth: authMethod, user: msg.user_name, ssid: msg.ssid, nas: msg.nas_ip, reason };
       this._saveRadiusEvent(event).catch((err) => {
         log.warn("failed to save radius auth failure event", err.message);
       });
     } catch (err) {
-      log.error("parse radius_auth_failure message error", err.message, message);
+      log.error("parse radius_auth_failure message error", err.message, freeradius.maskLog(message));
     }
   }
 
@@ -529,13 +529,13 @@ class FreeRadiusSensor extends Sensor {
     message = message.trim();
     if (!message.startsWith("{"))
       message = "{" + message + "}"
-    log.info("radius auth event", freeradius.mask(message));
+    log.info("radius auth event", freeradius.maskLog(message));
     try {
       const msg = JSON.parse(message);
       if (msg) {
         const mac = this._normalizeMac(msg.mac || msg.calling_station_id);
         if (!mac) {
-          log.warn("skip radius auth event, invalid mac", freeradius.mask(message));
+          log.warn("skip radius auth event, invalid mac", freeradius.maskLog(message));
           return;
         }
         const ssid = msg.ssid || msg.called_station_ssid;
@@ -567,7 +567,7 @@ class FreeRadiusSensor extends Sensor {
         await this.setDeviceTag(mac, msg.user_name, ssid, { auth: "dot1x" });
       }
     } catch (err) {
-      log.error("parse radius_auth_event message error", err.message, message);
+      log.error("parse radius_auth_event message error", err.message, freeradius.maskLog(message));
       return;
     }
   }
@@ -579,7 +579,7 @@ class FreeRadiusSensor extends Sensor {
       try {
         return JSON.parse(data);
       } catch (err) {
-        log.warn(`fail to load policy, invalid json ${freeradius.mask(JSON.stringify(data))}`);
+        log.warn(`fail to load policy, invalid json ${freeradius.maskLog(JSON.stringify(data))}`);
         return {};
       };
     }
@@ -644,8 +644,8 @@ class FreeRadiusSensor extends Sensor {
     await this.addCronJobs();
     this._policy = await this.loadPolicyAsync();
     this._options = await this.loadOptionsAsync();
-    log.debug("freeradius policy", freeradius.mask(JSON.stringify(this._policy)));
-    log.debug("freeradius options", freeradius.mask(JSON.stringify(this._options)));
+    log.debug("freeradius policy", freeradius.maskLog(JSON.stringify(this._policy)));
+    log.debug("freeradius options", freeradius.maskLog(JSON.stringify(this._options)));
     await freeradius.prepare(this._options); // prepare in background
     await freeradius.recoverImageMismatch(this._options); // restart if container branch not matching image tag
     // check if need to start server
@@ -783,7 +783,7 @@ class FreeRadiusSensor extends Sensor {
       }
 
       // 1. apply to radius-server
-      log.info("start to apply freeradius policy", freeradius.mask(JSON.stringify(radius)), options);
+      log.info("start to apply freeradius policy", freeradius.maskLog(JSON.stringify(radius)), options);
       // generate options
       await this.generateOptions(options);
       log.debug("configured options", options);
@@ -810,14 +810,14 @@ class FreeRadiusSensor extends Sensor {
   // policy: {options:{},radius:{clients:[{"name":"","ipaddr":"","require_msg_auth":"yes|no|auto"}], users:[{username:""}]}}
   async applyPolicy(host, ip, policy) {
     if (!this.featureOn) {
-      log.info("skip to apply policy freeradius, feature freeradius is disabled", host.constructor.name, ip, freeradius.mask(JSON.stringify(policy)));
+      log.info("skip to apply policy freeradius, feature freeradius is disabled", host.constructor.name, ip, freeradius.maskLog(JSON.stringify(policy)));
       return;
     }
     if (!policy) {
       log.info("skip to apply empty policy freeradius", host.constructor.name, ip);
       return;
     }
-    log.info("start to apply policy freeradius", host.constructor.name, ip, freeradius.mask(JSON.stringify(policy)));
+    log.info("start to apply policy freeradius", host.constructor.name, ip, freeradius.maskLog(JSON.stringify(policy)));
     try {
       await this._applyPolicy(policy, ip);
     } catch (err) {
@@ -898,7 +898,7 @@ class FreeRadiusSensor extends Sensor {
       }
 
       const status = await freeradius.getStatus(this._options);
-      log.info("freeradius policy applied, freeradius server status", freeradius.mask(JSON.stringify(status)));
+      log.info("freeradius policy applied, freeradius server status", freeradius.maskLog(JSON.stringify(status)));
     } catch (err) {
       log.error("failed to apply policy", err.message);
     } finally {
