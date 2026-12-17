@@ -37,10 +37,22 @@ const Ipset = require('../../net2/Ipset.js');
 const openssl = require('../../util/openssl.js');
 
 const dockerDir = `${f.getRuntimeInfoFolder()}/docker/freeradius`
+// freeradius-server writes the result of applying generated config here
+const applyStatusFile = `${dockerDir}/config/.apply_status`;
 const configDir = `${f.getUserConfigFolder()}/freeradius`
 const logDir = `${f.getUserHome()}/.forever/freeradius`
 const certsDir = `${f.getHiddenFolder()}/certs/freeradius`
 const fwrcFile = `${f.getUserHome()}/.fwrc`
+// .fwrc is sourced by bash, so the last assignment wins
+function parseFwrc(lines, name) {
+  const re = new RegExp(`^\\s*(?:export\\s+)?${name}=(.*)$`);
+  let value;
+  for (const line of lines) {
+    const m = line.trimEnd().match(re);
+    if (m) value = m[1].split(/\s+#/, 1)[0].trimEnd().replace(/^(['"])(.*)\1$/, '$2');
+  }
+  return value;
+}
 
 // shared with scripts/update_freeradius.sh so cron and firemain honor the same backoff window
 const PULL_BACKOFF_KEY = "freeradius:image:pull:backoff";
@@ -58,6 +70,7 @@ class FreeRadius {
       this.config = config || {};
       this.running = false;
       this.watcher = null;
+      this.watching = false;
       this.pid = null;
       this.featureOn = false;
       this.pullBackoff = null; // in-memory backoff, survives redis/disk failure within this process
@@ -83,13 +96,20 @@ class FreeRadius {
   }
 
   async getFreeRadiusDataForInit(options = {}) {
-    return {
-      certHash: await this.getCertsHash(false),
-    };
+    const [certHash, image] = await Promise.all([
+      this.getCertsHash(false),
+      this.getImageInfo().catch((e) => {
+        log.warn("Failed to get freeradius image info,", e.message);
+        return null;
+      }),
+    ]);
+    const data = { certHash };
+    if (image) data.image = image;
+    return data;
   }
 
   async _prepare(options = {}) {
-    await this.watchContainer(60000, false);
+    await this.watchContainer(60, false);
     await this.startDockerDaemon(options);
     await this.generateDockerCompose(options);
     await this.prepareImage(options);
@@ -108,7 +128,33 @@ class FreeRadius {
     await exec("sudo netstat -tulpn | egrep -qw '1812'").then(() => { this.running = true }).catch((err) => { this.running = false });
   }
 
+  // check the status directly instead of waiting for the next watcher round
+  async _waitRunning(expected, timeout) {
+    const deadline = Date.now() + timeout;
+    while (true) {
+      await this._watchStatus();
+      if (this.running === expected)
+        return true;
+      if (Date.now() >= deadline)
+        return false;
+      await sleep(1000);
+    }
+  }
+
   async _watch(container = false) {
+    if (this.watching) {
+      log.debug("previous freeradius watch still running, skip this round");
+      return;
+    }
+    this.watching = true;
+    try {
+      await this._doWatch(container);
+    } finally {
+      this.watching = false;
+    }
+  }
+
+  async _doWatch(container = false) {
     await this._watchStatus();
     if (this.running && container) {
       await sleep(1000);
@@ -126,7 +172,7 @@ class FreeRadius {
     try {
       const data = await this.getIpset(name);
       if (!await fs.accessAsync(`${dockerDir}/config`).then(() => true).catch(() => false)) {
-        await exec(`mkdir -p ${dockerDir}/config`).catch((e) => {
+        await execFile("mkdir", ["-p", `${dockerDir}/config`]).catch((e) => {
           log.warn(`Failed to create directory ${dockerDir}/config,`, e.message);
         });
       }
@@ -139,25 +185,27 @@ class FreeRadius {
   async watchContainer(interval, force = false) {
     if (this.watcher) {
       clearInterval(this.watcher);
+      this.watcher = null;
     }
-
+    this.watcher = setInterval(() => {
+      this._watch(force).catch((err) => {
+        log.warn("freeradius watch failed", err.message);
+      });
+    }, interval * 1000 || 60000);
     await this._watch(force);
-    this.watcher = setInterval(async () => {
-      await this._watch(force);
-    }, interval * 1000 || 60000); // every 60s by default
   }
 
   async startDockerDaemon(options = {}) {
     let dockerRunning = false;
-    if (await exec(`sudo systemctl -q is-active docker`).then(() => true).catch((err) => false)) {
+    if (await execFile("sudo", ["systemctl", "-q", "is-active", "docker"]).then(() => true).catch((err) => false)) {
       dockerRunning = true;
       return true;
     }
     log.info("Starting docker service...")
     const watcher = setInterval(() => {
-      exec(`sudo systemctl -q is-active docker`).then(() => { dockerRunning = true }).catch((err) => { dockerRunning = false });
+      execFile("sudo", ["systemctl", "-q", "is-active", "docker"]).then(() => { dockerRunning = true }).catch((err) => { dockerRunning = false });
     }, 10000);
-    await exec(`sudo systemctl start docker`).catch((err) => { });
+    await execFile("sudo", ["systemctl", "start", "docker"]).catch((err) => { });
     await util.waitFor(_ => dockerRunning === true, 60000).then(() => true).catch((err) => false);
     clearInterval(watcher);
     return dockerRunning
@@ -181,11 +229,13 @@ class FreeRadius {
     }
     log.info("Starting container freeradius-server...");
     try {
+      // compose may still name the previous image if the selected one changed since it was written
+      await this.generateDockerCompose(options);
       await this.generateOptions(options);
       if (!await this._start()) {
         return false;
       }
-      await util.waitFor(_ => this.running === true, options.timeout * 1000 || 120000).catch((err) => { });
+      await this._waitRunning(true, options.timeout * 1000 || 120000);
       if (!this.running && !await this.isListening()) {
         log.warn("Container freeradius-server is not started.")
         return false;
@@ -203,7 +253,7 @@ class FreeRadius {
       log.error("Docker daemon is not running.");
       return false;
     }
-    await exec("sudo systemctl start docker-compose@freeradius").catch((e) => {
+    await execFile("sudo", ["systemctl", "start", "docker-compose@freeradius"]).catch((e) => {
       log.warn("Cannot start freeradius,", e.message);
       return false;
     });
@@ -294,7 +344,7 @@ class FreeRadius {
   }
 
   async _getLegacyKepass() {
-    const eid = await exec(`redis-cli hget sys:ept eid`).then(r => r.stdout.trim()).catch((err) => {
+    const eid = await execFile("redis-cli", ["hget", "sys:ept", "eid"]).then(r => r.stdout.trim()).catch((err) => {
       log.warn(`legacy keypass: failed to get seed,`, err.message);
       return;
     });
@@ -377,13 +427,13 @@ class FreeRadius {
       log.info(`Moving certs to target path ${targetPath}...`);
 
       // ensure old stale files are deleted
-      await exec(`sudo find ${targetPath} -mindepth 1 -delete`).catch((err) => {
+      await execFile("sudo", ["find", targetPath, "-mindepth", "1", "-delete"]).catch((err) => {
         log.warn(`Failed to delete stale certs in ${targetPath},`, err.message);
       });
 
       // ensure target dir exists, then move all files from tmpPath into it
       await fs.mkdirAsync(targetPath, { recursive: true }).catch(() => { });
-      const moved = await exec(`find ${tmpPath} -mindepth 1 -maxdepth 1 -exec mv -f {} ${targetPath}/ \\;`).then(() => true).catch((e) => {
+      const moved = await execFile("find", [tmpPath, "-mindepth", "1", "-maxdepth", "1", "-exec", "mv", "-f", "{}", `${targetPath}/`, ";"]).then(() => true).catch((e) => {
         log.warn("Failed to move certs to target path,", e.message);
         return false;
       });
@@ -398,7 +448,7 @@ class FreeRadius {
     } finally {
       if (tmpPath) {
         log.info("Removing temp directory...", tmpPath);
-        await exec(`rm -rf ${tmpPath}`).catch(() => { });
+        await execFile("rm", ["-rf", tmpPath]).catch(() => { });
       }
     }
   }
@@ -436,7 +486,7 @@ class FreeRadius {
       if (!result) { msgs.push("Failed to save custom certs"); }
     } else {
       // delete custom certs files
-      await exec(`sudo find ${f.getUserConfigFolder()}/freeradius/certs -mindepth 1 -delete`).catch((err) => {
+      await execFile("sudo", ["find", `${f.getUserConfigFolder()}/freeradius/certs`, "-mindepth", "1", "-delete"]).catch((err) => {
         log.warn(`Failed to delete custom certs files,`, err.message);
       });
     }
@@ -451,7 +501,7 @@ class FreeRadius {
   async _rotate(logPath, maxSize = 256 * 1024) {
     const stats = await fs.statAsync(logPath).catch(() => null);
     if (stats && stats.size > maxSize) {
-      await exec(`mv ${logPath} ${logPath}.1`).catch(() => null).catch((e) => {
+      await execFile("mv", [logPath, `${logPath}.1`]).catch(() => null).catch((e) => {
         log.warn("Failed to rotate freeradius log,", e.message);
         return false;
       });
@@ -505,12 +555,13 @@ class FreeRadius {
       await fs.unlinkAsync(configPath);
     }
     if (!await fs.accessAsync(`${dockerDir}/config`).then(() => true).catch(() => false)) {
-      await exec(`mkdir -p ${dockerDir}/config`).catch((e) => {
+      await execFile("mkdir", ["-p", `${dockerDir}/config`]).catch((e) => {
         log.warn("Failed to create config directory,", e.message);
       });
     }
     // generate new file
-    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret').map(([key, value]) => `${key}=${value}`);
+    // fwrc_image_tag is a local override from ~/.fwrc, keep it out of .env
+    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret' && key !== 'fwrc_image_tag').map(([key, value]) => `${key}=${value}`);
     const content = lines.join("\n");
     await fs.writeFileAsync(configPath, content, 'utf8');
     return true;
@@ -518,7 +569,7 @@ class FreeRadius {
 
   async generateRadiusConfig(options = {}) {
     try {
-      await exec(`mkdir -p ${dockerDir}/config`).catch((e) => {
+      await execFile("mkdir", ["-p", `${dockerDir}/config`]).catch((e) => {
         log.warn("Failed to create config directory,", e.message);
       });
       await this.prepareIptables().catch((e) => {
@@ -528,13 +579,13 @@ class FreeRadius {
       await this.generateDockerCompose(options);
 
       // check if container is up
-      if (!await this._checkContainer(options)) {
+      if (!await this._isContainerRunning(options)) {
         log.info("container freeradius-server is not running, fallback to generate radius config from old version");
         return await this._generateRadiusConfig(options);
       }
 
       log.info("container freeradius-server is running, generating radius config...");
-      return await exec(`sudo docker-compose -f ${dockerDir}/docker-compose.yml exec -T freeradius bash -c "bash /root/freeradius/freeradius.sh generate"`)
+      return await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "exec", "-T", "freeradius", "bash", "-c", "bash /root/freeradius/freeradius.sh generate"])
         .then((r) => { return true })
         .catch(async (e) => {
           log.warn("Failed to generate radius config,", e.message);
@@ -569,12 +620,16 @@ class FreeRadius {
         const envLines = content.split('\n').filter(line =>
           line.trim() && !line.trim().startsWith('#')
         );
-        for (const line of envLines) {
-          const [key, value] = line.split('=');
-          if (key == "RADIUS_REPO" && value) {
-            options.image_repo = value;
-            break;
-          }
+        // test/debug overrides only
+        const imageRepo = parseFwrc(envLines, "RADIUS_REPO");
+        const imageTag = parseFwrc(envLines, "RADIUS_TAG");
+        if (imageRepo) {
+          options.image_repo = imageRepo;
+        }
+        if (/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(imageTag || "")) {
+          options.fwrc_image_tag = imageTag;
+        } else if (imageTag) {
+          log.warn("Ignoring invalid RADIUS_TAG in ~/.fwrc");
         }
       }
     } catch (error) {
@@ -592,7 +647,7 @@ class FreeRadius {
     }
     try {
       // check if container is running
-      if (!await this._checkContainer(options)) {
+      if (!await this._isContainerRunning(options)) {
         log.warn("container freeradius-server is not running, cannot process radius command");
         return false;
       }
@@ -660,18 +715,18 @@ class FreeRadius {
   }
 
   async generateDockerCompose(options = {}) {
-    await exec(`mkdir -p ${configDir}`).catch((e) => {
+    await execFile("mkdir", ["-p", configDir]).catch((e) => {
       log.warn("Failed to create config directory,", e.message);
     });
-    await exec(`chmod 755 ${configDir}`).catch((e) => {
+    await execFile("chmod", ["755", configDir]).catch((e) => {
       log.warn(`Failed to set permissions on ${configDir}`, e.message);
     });
 
-    await exec(`mkdir -p ${dockerDir}/config`).catch((e) => {
+    await execFile("mkdir", ["-p", `${dockerDir}/config`]).catch((e) => {
       log.warn("Failed to create config directory,", e.message);
     });
 
-    await exec(`mkdir -p ${logDir}/`).catch((e) => {
+    await execFile("mkdir", ["-p", `${logDir}/`]).catch((e) => {
       log.warn("Failed to create log directory,", e.message);
     });
 
@@ -695,7 +750,7 @@ class FreeRadius {
 
   async checkCgroupVersion() {
     try {
-      const result = await exec(`stat -fc %T /sys/fs/cgroup/`).then(r => r.stdout.trim()).catch((e) => {
+      const result = await execFile("stat", ["-fc", "%T", "/sys/fs/cgroup/"]).then(r => r.stdout.trim()).catch((e) => {
         log.warn("Failed to check cgroup version,", e.message);
         return "";
       })
@@ -711,16 +766,16 @@ class FreeRadius {
 
   async _disableComposeService() {
     // stop then disable to prevent image pull loop
-    await exec(`sudo systemctl stop docker-compose@freeradius`).catch((e) => {
+    await execFile("sudo", ["systemctl", "stop", "docker-compose@freeradius"]).catch((e) => {
       log.warn("Failed to stop docker-compose@freeradius,", e.message);
     });
-    await exec(`sudo systemctl disable docker-compose@freeradius`).catch((e) => {
+    await execFile("sudo", ["systemctl", "disable", "docker-compose@freeradius"]).catch((e) => {
       log.warn("Failed to disable docker-compose@freeradius,", e.message);
     });
   }
 
   async _enableComposeService() {
-    await exec(`sudo systemctl enable docker-compose@freeradius`).catch((e) => {
+    await execFile("sudo", ["systemctl", "enable", "docker-compose@freeradius"]).catch((e) => {
       log.warn("Failed to enable docker-compose@freeradius,", e.message);
     });
   }
@@ -833,7 +888,7 @@ class FreeRadius {
       const image = this.getImage(options);
       log.info(`Checking for new image ${image}`);
       // get current image digest using docker images (works even when container not running)
-      const currentImage = await exec(`sudo docker images --format "{{.ID}}" --filter "reference=${image}"`).then(r => r.stdout.trim()).catch(() => null);
+      const currentImage = await execFile("sudo", ["docker", "images", "--format", "{{.ID}}", "--filter", `reference=${image}`]).then(r => r.stdout.trim()).catch(() => null);
       if (!currentImage) {
         log.info("No freeradius image found, need to pull");
       }
@@ -848,7 +903,7 @@ class FreeRadius {
       await sleep(2000);
 
       // get new image digest using docker images
-      const newImage = await exec(`sudo docker images --format "{{.ID}}" --filter "reference=${image}"`).then(r => r.stdout.trim()).catch(() => null);
+      const newImage = await execFile("sudo", ["docker", "images", "--format", "{{.ID}}", "--filter", `reference=${image}`]).then(r => r.stdout.trim()).catch(() => null);
       if (!newImage) {
         log.warn("Failed to get new image digest");
         return false;
@@ -866,7 +921,7 @@ class FreeRadius {
         // stop container first
         await this._stopServer(options);
 
-        await exec(`sudo docker rmi ${currentImage}`).catch((e) => {
+        await execFile("sudo", ["docker", "rmi", currentImage]).catch((e) => {
           log.warn("Failed to remove old image,", e.message);
         });
         log.info("outdated image removed", currentImage);
@@ -892,13 +947,13 @@ class FreeRadius {
   async cleanupOldImages() {
     // remove dangling images
     log.info("Cleaning up dangling images...");
-    const data = await exec(`sudo docker images --filter "reference=public.ecr.aws/a0j1s2e9/freeradius*" -f "dangling=true" -q`).then(r => r.stdout.trim()).catch((e) => {
+    const data = await execFile("sudo", ["docker", "images", "--filter", "reference=public.ecr.aws/a0j1s2e9/freeradius*", "-f", "dangling=true", "-q"]).then(r => r.stdout.trim()).catch((e) => {
       log.warn("Failed to get dangling images,", e.message);
       return "";
     });
     const danglingImages = data.split("\n").map(i => i.trim()).filter(i => i && i !== "");
     if (danglingImages.length > 0) {
-      await exec(`sudo docker rmi ${danglingImages.join(" ")}`).catch((e) => {
+      await execFile("sudo", ["docker", "rmi", ...danglingImages]).catch((e) => {
         log.warn("Failed to remove dangling images,", e.message);
       });
     }
@@ -977,6 +1032,9 @@ class FreeRadius {
   }
 
   _getImageTag(options = {}) {
+    if (options.fwrc_image_tag) {
+      return options.fwrc_image_tag;
+    }
     if (options.image_tag) {
       return options.image_tag;
     }
@@ -1001,7 +1059,7 @@ class FreeRadius {
 
   async _checkImage(options) {
     const image = this.getImage(options);
-    const result = await exec(`sudo docker images --filter "reference=${image}" --format "{{.Repository}}:{{.Tag}} {{.ID}}"`).then(r => r.stdout.trim()).catch((e) => {
+    const result = await execFile("sudo", ["docker", "images", "--filter", `reference=${image}`, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"]).then(r => r.stdout.trim()).catch((e) => {
       log.warn("Failed to check image freeradius,", e.message)
       return false;
     });
@@ -1014,23 +1072,69 @@ class FreeRadius {
     return await this._checkImage(options);
   }
 
+  // running and on the expected image; use _isContainerRunning when any image will do
   async _checkContainer(options = {}) {
     const image = this.getImage(options);
-    const result = await exec(`sudo docker ps | grep ${image}`).then(r => r.stdout.trim()).catch((e) => {
-      log.warn("Failed to check container freeradius,", e.message)
-      return false;
-    });
-    log.info("Container freeradius-server status:", result);
-    return result && result.includes("freeradius");
+    const current = await this._getContainerImage(options);
+    log.info(`Container freeradius-server image: ${current}, expected ${image}`);
+    return current === image;
   }
 
-  // running image (repo:tag) of the freeradius container by compose service label, or null
-  async _getContainerImage(options = {}) {
-    const raw = await exec(`sudo docker ps --filter "label=com.docker.compose.service=freeradius" --format "{{.Image}}"`).then(r => r.stdout.trim()).catch((e) => {
-      log.warn("Failed to get freeradius container image,", e.message);
+  // running freeradius container {id, image} by compose service label, or null
+  async _getContainer() {
+    const raw = await execFile("sudo", ["docker", "ps", "--filter", "label=com.docker.compose.service=freeradius", "--format", "{{.ID}} {{.Image}}"]).then(r => r.stdout.trim()).catch((e) => {
+      log.warn("Failed to get freeradius container,", e.message);
       return "";
     });
-    return raw.split("\n").map(i => i.trim()).find(Boolean) || null;
+    const line = raw.split("\n").map(i => i.trim()).find(Boolean);
+    if (!line) return null;
+    const [id, image] = line.split(" ");
+    return { id, image };
+  }
+
+  // running image (repo:tag) of the freeradius container, or null
+  async _getContainerImage(options = {}) {
+    const container = await this._getContainer();
+    return container ? container.image : null;
+  }
+
+  // image info of the running container, cached per container id since init data is polled often
+  async getImageInfo() {
+    if (!await this.ready()) return null;
+    const container = await this._getContainer();
+    if (!container) return null;
+    if (this.imageInfo && this.imageInfo.containerId === container.id) return this.imageInfo.info;
+
+    // inspect the container's image id, the tag may already point to a newer pulled image
+    const inspect = await execFile("sudo", ["docker", "inspect", "--format", "{{.Image}}", container.id])
+      .then(r => execFile("sudo", ["docker", "image", "inspect", r.stdout.trim(), "--format", "{{json .}}"]))
+      .then(r => JSON.parse(r.stdout)).catch((e) => {
+        log.warn(`Failed to inspect freeradius image ${container.image},`, e.message);
+        return null;
+      });
+    if (!inspect) return null;
+    const labels = (inspect.Config && inspect.Config.Labels) || {};
+    const repoDigest = (inspect.RepoDigests || [])[0];
+    // OCI labels are set by the image build; older images only carry the VERSION file
+    let version = labels["org.opencontainers.image.version"];
+    if (!version) {
+      version = await execFile("sudo", ["docker", "exec", container.id, "cat", "/root/freeradius/VERSION"])
+        .then(r => r.stdout.trim()).catch((e) => {
+          log.warn("Failed to read freeradius VERSION,", e.message);
+          return null;
+        });
+      if (!version) return null; // e.g. container restarting, retry on next init
+    }
+    const info = {
+      name: container.image,
+      digest: repoDigest ? repoDigest.split("@")[1] : undefined,
+      created: inspect.Created,
+      version,
+      branch: labels["org.opencontainers.image.ref.name"],
+      revision: labels["org.opencontainers.image.revision"],
+    };
+    this.imageInfo = { containerId: container.id, info };
+    return info;
   }
 
   async recoverImageMismatch(options = {}) {
@@ -1044,7 +1148,7 @@ class FreeRadius {
       return false;
     }
     log.warn(`freeradius container image ${current} != expected ${expected}, restarting docker-compose@freeradius to recover`);
-    const restarted = await exec(`sudo systemctl restart docker-compose@freeradius`).then(() => true).catch((e) => {
+    const restarted = await execFile("sudo", ["systemctl", "restart", "docker-compose@freeradius"]).then(() => true).catch((e) => {
       log.warn("Failed to restart docker-compose@freeradius,", e.message);
       return false;
     });
@@ -1053,14 +1157,13 @@ class FreeRadius {
 
   async _terminateServer(options = {}) {
     log.info("Fallback to terminate container freeradius-server...");
-    await exec(`sudo docker-compose -f ${dockerDir}/docker-compose.yml down`).catch((e) => {
+    await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "down"]).catch((e) => {
       log.warn("Failed to stop docker freeradius,", e.message)
       return;
     });
     await sleep(3000);
-    await util.waitFor(_ => this.running === false, options.timeout * 1000 || 120000).catch((err) => {
-      log.warn("Container freeradius-server timeout to terminate,", err.message)
-    });
+    if (!await this._waitRunning(false, options.timeout * 1000 || 120000))
+      log.warn("Container freeradius-server timeout to terminate");
 
     if (await this.isListening()) {
       log.warn("Container freeradius-server is not terminated.")
@@ -1070,40 +1173,76 @@ class FreeRadius {
     return;
   }
 
+  // written by freeradius-server after each check round, missing in images before 1.1.5
+  async _readApplyStatus() {
+    try {
+      return JSON.parse(await fs.readFileAsync(applyStatusFile, 'utf8'));
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // pid of the serving daemon, skipping the "freeradius -C" config check that service.sh runs before a reload
+  async _getFreeradiusPid() {
+    const script = 'for p in $(pidof freeradius); do c=$(tr "\\0" " " < /proc/$p/cmdline 2>/dev/null); [ -n "$c" ] || continue; '
+      + 'case " $c " in *" -C "*) ;; *) echo $p;; esac; done';
+    const pids = await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "exec", "-T", "freeradius", "sh", "-c", script])
+      .then(r => r.stdout.trim().split(/\s+/).filter(Boolean)).catch(() => []);
+    return pids.length > 0 ? String(Math.min(...pids.map(Number))) : null;
+  }
+
+  // "applied" or "failed" for the config generated since startTs, null if not confirmed before timeout.
+  // 1.1.5+ reports it in the status file, which may appear late on a fresh container; a pid change means
+  // freeradius restarted with the new config (older images restart on every change, 1.1.5+ only after the check passed)
+  async _waitConfigApplied(startTs, pid, timeout = 120000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const status = await this._readApplyStatus();
+      if (status && status.generating_ts >= startTs)
+        return status.result;
+      const currentPid = await this._getFreeradiusPid();
+      if (currentPid && currentPid !== pid) {
+        log.info(`freeradius pid changed from ${pid} to ${currentPid}`);
+        return "applied";
+      }
+      await sleep(2000);
+    }
+    return null;
+  }
+
   // TODO: will not reload clients, need to check changes
   async _reloadServer(options = {}) {
     if (!this.featureOn) return false;
 
     try {
       await this._statusServer(options);
-      const pid = this.pid;
+      const pid = await this._getFreeradiusPid();
+      const startTs = Math.floor(Date.now() / 1000);
 
       if (!await this.generateRadiusConfig(options)) {
         log.warn("Abort starting radius-server, configuration not ready");
         return false;
       }
-      log.info("Reloading container freeradius-server...");
 
-      if (pid) {
-        log.info(`Current freeradius pid ${pid}...`);
-        // check if pid is changed in 120s, return true if changed
-        await util.waitFor(_ => this.pid && this.pid !== pid, 120000).catch((err) => {
-          log.warn(`Container freeradius-server pid ${pid} not changed, try to reload container`, err.message);
-        });
-        if (this.pid && this.pid !== pid) {
-          log.info(`Container freeradius-server pid changed, new pid ${this.pid}`);
-          return true;
-        }
+      // freeradius-server reloads (same pid) or restarts by itself, and keeps the running config if the new one fails
+      const result = await this._waitConfigApplied(startTs, pid);
+      if (result === "applied") {
+        log.info("freeradius-server applied new config");
+        return true;
       }
+      if (result === "failed") {
+        log.warn("freeradius-server failed to apply new config, keep the running config");
+        return false;
+      }
+      log.warn(`freeradius-server did not confirm new config (pid ${pid}), restart container`);
 
-      await exec(`sudo systemctl restart docker-compose@freeradius`).catch((e) => {
+      await execFile("sudo", ["systemctl", "restart", "docker-compose@freeradius"]).catch((e) => {
         log.warn("Cannot restart freeradius,", e.message)
         return false;
       });
       await sleep(3000);
-      await util.waitFor(_ => this.running === true, options.timeout * 1000 || 120000).catch((err) => {
-        log.warn("Container freeradius-server timeout to reload,", err.message)
-      });
+      if (!await this._waitRunning(true, options.timeout * 1000 || 120000))
+        log.warn("Container freeradius-server timeout to reload");
       if (this.running) {
         log.info("Container freeradius-server is reloaded successfully.");
       }
@@ -1123,13 +1262,13 @@ class FreeRadius {
       }
 
       log.debug("Checking status of container freeradius-server...");
-      await exec(`sudo docker-compose -f ${dockerDir}/docker-compose.yml ps`).catch((e) => {
+      await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "ps"]).catch((e) => {
         log.warn("Cannot get container status of freeradius by docker-compose,", e.message)
       });
 
-      const result = await exec(`sudo docker-compose -f ${dockerDir}/docker-compose.yml exec -T freeradius pidof freeradius`).then(r => r.stdout.trim()).catch(async (e) => {
+      const result = await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "exec", "-T", "freeradius", "pidof", "freeradius"]).then(r => r.stdout.trim()).catch(async (e) => {
         log.warn("Cannot get freeradius pid from container,", e.message)
-        if (!await this._checkContainer(options)) {
+        if (!await this._isContainerRunning(options)) {
           this.running = false;
           log.info("Container freeradius-server is not running");
           return;
@@ -1166,12 +1305,11 @@ class FreeRadius {
     try {
       await this._watchStatus();
       log.info("Stopping container freeradius-server...");
-      await exec("sudo systemctl stop docker-compose@freeradius").catch((e) => {
+      await execFile("sudo", ["systemctl", "stop", "docker-compose@freeradius"]).catch((e) => {
         log.warn("Cannot stop freeradius,", e.message)
       });
-      await util.waitFor(_ => this.running === false, options.timeout * 1000 || 120000).catch((err) => {
-        log.warn("Container freeradius-server timeout to stop,", err.message)
-      });
+      if (!await this._waitRunning(false, options.timeout * 1000 || 120000))
+        log.warn("Container freeradius-server timeout to stop");
       if (this.running || await this.isListening()) {
         log.warn("Container freeradius-server is not stopped.")
         await this._terminateServer(options);
@@ -1204,19 +1342,19 @@ class FreeRadius {
 
   async cleanupConfig(options = {}) {
     log.info("Cleaning up freeradius certificates...");
-    await exec(`sudo find ${certsDir} -mindepth 1 -maxdepth 1 -exec rm -rf {} +`).catch((e) => {
+    await execFile("sudo", ["find", certsDir, "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "{}", "+"]).catch((e) => {
       log.warn("Failed to cleanup certificates,", e.message);
     });
 
     // cleanup config
     log.info("Cleaning up freeradius config...");
-    await exec(`sudo find ${configDir} -mindepth 1 -maxdepth 1 -exec rm -rf {} +`).catch((e) => {
+    await execFile("sudo", ["find", configDir, "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "{}", "+"]).catch((e) => {
       log.warn("Failed to cleanup freeradius config,", e.message);
     });
 
     // cleanup docker compose folder
     log.info("Cleaning up freeradius docker files...");
-    await exec(`sudo find ${dockerDir} -mindepth 1 -maxdepth 1 -exec rm -rf {} +`).catch((e) => {
+    await execFile("sudo", ["find", dockerDir, "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "{}", "+"]).catch((e) => {
       log.warn("Failed to cleanup docker compose folder,", e.message);
     });
     log.info("Finished to cleanup freeradius server.");
@@ -1244,7 +1382,6 @@ class FreeRadius {
       }
       log.info("restarting freeradius container to apply new config...");
       await this._stopServer(options);
-      await this.generateDockerCompose(options);
       if (!await this._startServer(options)) {
         return false;
       }
@@ -1253,10 +1390,10 @@ class FreeRadius {
 
   // set proper permission for certificates
   async checkCertsPermission() {
-    await exec(`sudo chown -R pi:pi ${certsDir}`).catch(() => { });
-    await exec(`sudo find ${certsDir} -maxdepth 2 -name "*.key" -exec chmod 600 {} +`).catch(() => { });
-    await exec(`sudo find ${certsDir} -maxdepth 2 -name ".keypass" -exec chmod 600 {} +`).catch(() => { });
-    await exec(`sudo find ${certsDir} -maxdepth 2 -name "*.pem" -exec chmod 644 {} +`).catch(() => { });
+    await execFile("sudo", ["chown", "-R", "pi:pi", certsDir]).catch(() => { });
+    await execFile("sudo", ["find", certsDir, "-maxdepth", "2", "-name", "*.key", "-exec", "chmod", "600", "{}", "+"]).catch(() => { });
+    await execFile("sudo", ["find", certsDir, "-maxdepth", "2", "-name", ".keypass", "-exec", "chmod", "600", "{}", "+"]).catch(() => { });
+    await execFile("sudo", ["find", certsDir, "-maxdepth", "2", "-name", "*.pem", "-exec", "chmod", "644", "{}", "+"]).catch(() => { });
   }
 
   async reconfigServer(target = "0.0.0.0", options = {}) {
@@ -1265,9 +1402,10 @@ class FreeRadius {
       return false;
     }
 
+    let result = false;
     try {
       this.watchContainer(5, true);
-      await this._reconfigServer(target, options);
+      result = await this._reconfigServer(target, options);
     } catch (err) {
       log.warn("Failed to reconfig freeradius,", target, options, err.message);
     } finally {
@@ -1275,7 +1413,8 @@ class FreeRadius {
       this.watchContainer(60, false);
     }
 
-    return this.running;
+    // the restart path returns undefined on success
+    return result !== false && this.running;
   }
 
   // radius listens on 1812-1813
@@ -1288,10 +1427,9 @@ class FreeRadius {
     return { running: this.running, pid: this.pid };
   }
 
+  // redact secret values in a JSON string, values may contain escaped quotes
   mask(jsonStr) {
-    jsonStr = jsonStr.replace(/"secret"\s*:\s*"[^"]*"/g, '"secret":"*** redacted ***"');
-    jsonStr = jsonStr.replace(/"private_key_pass"\s*:\s*"[^"]*"/g, '"private_key_pass":"*** redacted ***"');
-    return jsonStr.replace(/"passwd"\s*:\s*"[^"]*"/g, '"passwd":"*** redacted ***"');
+    return jsonStr.replace(/"(secret|passwd|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
   }
 }
 
