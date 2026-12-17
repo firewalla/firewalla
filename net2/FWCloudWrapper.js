@@ -73,7 +73,7 @@ async function login() {
     token: eptcloud.token,
     gid: gid
   })
-  log.info("Set SYS:EPT", data,eptcloud.eid, eptcloud.token, gid);
+  log.info("Set SYS:EPT", data, eptcloud.eid, gid);
 
   return {
     eid: eptcloud.eid,
