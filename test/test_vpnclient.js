@@ -227,7 +227,8 @@ function newStubClient(settings) {
   client._setCachedState = async(state) => client.cachedLinks.push(state);
   client._setCachedInternetState = async(state) => client.cachedInternetStates.push(state);
   client._isLinkUp = async() => true;
-  client._resetInternetCounters();
+  client._preferredRoutesSuspended = false;
+  client._resetProbeCounters();
   return client;
 }
 
@@ -644,6 +645,14 @@ describe('Test vpnClient link_state_change listener', function() {
     expect(client._alarmedDown).to.equal(false);
   });
 
+  it('should keep a lost internet when a running client is started again', async() => {
+    for (const [wasStarted, cached, cleared] of [[true, false, false], [true, true, true], [true, null, true], [false, false, true]]) {
+      const client = newStubClient();
+      client._getCachedInternetState = async() => cached;
+      await client._resetCachedInternetState(wasStarted);
+      expect(client.cachedInternetStates).to.eql(cleared ? [null] : []);
+    }
+  });
 
   describe('alarms of an internet loss', () => {
     const alarms = [];
@@ -815,6 +824,8 @@ describe('Test vpnClient link_state_change listener', function() {
     client.internetSuccessCount = 0;
     client.internetUnknownCount = 3;
     client._started = false;
+    client.refreshes = 0;
+    client._scheduleRefreshRoutes = () => client.refreshes++;
     const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
     try {
       await hooked.added['VPNClient:Started'][0]({ profileId: client.profileId });
@@ -822,11 +833,67 @@ describe('Test vpnClient link_state_change listener', function() {
       hooked.remove();
     }
     expect(client._started).to.equal(true);
+    // a client that did not opt in and has nothing suspended pays no extra refresh
+    expect(client.refreshes).to.equal(0);
+    expect(client._preferredRoutesSuspended).to.equal(false);
     expect([client.internetFailureCount, client.internetSuccessCount, client.internetUnknownCount]).to.eql([0, 1, 0]);
   });
 
+  it('should refresh the routes when FireApi starts a client that opted in', async() => {
+    const client = newStubClient({ autoFallbackOnInternetLoss: true });
+    client._started = false;
+    client.refreshes = 0;
+    client._scheduleRefreshRoutes = () => client.refreshes++;
+    const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+    try {
+      await hooked.added['VPNClient:Started'][0]({ profileId: client.profileId });
+    } finally {
+      hooked.remove();
+    }
+    expect(client.refreshes).to.equal(1);
+    expect(client._preferredRoutesSuspended).to.equal(null);
+  });
 
+  it('should refill the routes when the internet is back after FireApi started a client that kept its lost internet', async() => {
+    const client = newStubClient({ autoFallbackOnInternetLoss: true });
+    const onChange = hook(client);
+    client._getCachedInternetState = async() => false;
+    await client._syncPreferredRoutes({ refresh: true, rtId: 42 });
+    expect(client._preferredRoutesSuspended).to.equal(true);
+    // the refresh the listener schedules runs as _refreshRoutes does
+    client._scheduleRefreshRoutes = () => { client.refreshes++; client._syncPreferredRoutes({ refresh: true, rtId: 42 }).then(() => client.refreshed = true); };
+    const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+    try {
+      await hooked.added['VPNClient:Started'][0]({ profileId: client.profileId });
+    } finally {
+      hooked.remove();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(client._preferredRoutesSuspended).to.equal(true);
+    client.refreshes = 0;
+    client._getCachedInternetState = async() => true;
+    await onChange(state(client, true, true));
+    expect(client.refreshes).to.equal(1);
+  });
 
+  it('should refill the routes on the next verdict when the refresh after a start was skipped', async() => {
+    const client = newStubClient({ autoFallbackOnInternetLoss: true });
+    const onChange = hook(client);
+    client._getCachedInternetState = async() => false;
+    await client._syncPreferredRoutes({ refresh: true, rtId: 42 });
+    expect(client._preferredRoutesSuspended).to.equal(true);
+    // the refresh is skipped, as _refreshRoutes does when the link is not up
+    client._scheduleRefreshRoutes = () => client.refreshes++;
+    const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+    try {
+      await hooked.added['VPNClient:Started'][0]({ profileId: client.profileId });
+    } finally {
+      hooked.remove();
+    }
+    client.refreshes = 0;
+    await onChange(state(client, true, true));
+    expect(client.refreshes).to.equal(1);
+  });
 
   it('should say restore once when the switch is turned off during an alarmed outage of a Direct client', async() => {
     const client = newStubClient({ autoFallbackOnInternetLoss: true, overrideDefaultRoute: false });

@@ -71,7 +71,8 @@ class VPNClient {
       instances[profileId] = this;
       this.profileId = profileId;
       if (f.isMain()) {
-        this._resetInternetCounters();
+        this._preferredRoutesSuspended = false;
+        this._resetProbeCounters();
         this.hookLinkStateChange();
         this.hookSettingsChange();
 
@@ -567,9 +568,15 @@ class VPNClient {
   }
 
   // a start needs 2 failed checks to be taken as down, and the first good check to be taken as up
+  // The Preferred routes of an opted-in or suspended client are unknown until the next refresh: the next verdict reconciles them.
   _resetInternetCounters() {
-    this._preferredRoutesSuspended = false;
+    if (this._routesNeedSync())
+      this._preferredRoutesSuspended = null;
     this._resetProbeCounters();
+  }
+
+  _routesNeedSync() {
+    return Boolean(this.settings && this.settings.autoFallbackOnInternetLoss === true) || this._preferredRoutesSuspended !== false;
   }
 
   _resetProbeCounters() {
@@ -723,7 +730,7 @@ class VPNClient {
           await onLinkEstablished(event);
         else {
           await this._alarmInternetState(event.internet);
-          if (this.settings.autoFallbackOnInternetLoss === true || this._preferredRoutesSuspended !== false)
+          if (this._routesNeedSync())
             await this._syncPreferredRoutes({ internet: event.internet });
         }
       } catch (err) {
@@ -773,7 +780,11 @@ class VPNClient {
       if (profileId === this.profileId) {
         this._started = true;
         this._lastStartTime = Date.now();
+        // FireApi kept the cached verdict and the routes it suspended: refresh them from the cached verdict
+        const needsSync = this._routesNeedSync();
         this._resetInternetCounters();
+        if (needsSync)
+          this._scheduleRefreshRoutes();
         // the tunnel is started in FireApi, which arms no check of its own: FireMain checks 20 s after the start, as a start done here does
         if (f.isMain()) {
           clearTimeout(this.startCheckTask);
@@ -1214,6 +1225,7 @@ class VPNClient {
 
 
   async start() {
+    const wasStarted = this._started;
     if (!this._started) {
       this._started = true;
       sem.emitEvent({
@@ -1241,7 +1253,7 @@ class VPNClient {
           establishmentTask = null;
         }
         await this._setCachedState(true);
-        await this._setCachedInternetState(null); // unknown until the first check
+        await this._resetCachedInternetState(wasStarted);
         this._scheduleRefreshRoutes();
         await this.addRemoteEndpointRoutes().catch((err) => { });
         if (f.isMain()) {
@@ -1305,6 +1317,13 @@ class VPNClient {
         }, 2000);
       }, 500);
     });
+  }
+
+  // Unknown until the first check. A running client that is started again keeps a lost internet until a probe passes,
+  // or its soft routes would refill for the first probe window.
+  async _resetCachedInternetState(wasStarted) {
+    if (!wasStarted || await this._getCachedInternetState() !== false)
+      await this._setCachedInternetState(null);
   }
 
   async stop() {
