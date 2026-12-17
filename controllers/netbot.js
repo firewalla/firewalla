@@ -18,6 +18,7 @@
 
 const net = require('net')
 const _ = require('lodash');
+const validator = require('validator');
 
 const log = require('../net2/logger.js')(__filename);
 
@@ -38,17 +39,12 @@ const SysInfo = require('../extension/sysinfo/SysInfo.js');
 
 const EptCloudExtension = require('../extension/ept/eptcloud.js');
 
-const TypeFlowTool = require('../flow/TypeFlowTool.js')
-const categoryFlowTool = new TypeFlowTool('category')
-
 const HostManager = require('../net2/HostManager.js');
 const Host = require('../net2/Host.js')
 const sysManager = require('../net2/SysManager.js');
 const networkTool = require('../net2/NetworkTool.js')();
 const moment = require('moment-timezone/moment-timezone.js');
 moment.tz.load(require('../vendor_lib/moment-tz-data.json'));
-const FlowManager = require('../net2/FlowManager.js');
-const flowManager = new FlowManager();
 const VpnManager = require("../vpn/VpnManager.js");
 const IntelManager = require('../net2/IntelManager.js');
 const intelManager = new IntelManager();
@@ -113,9 +109,6 @@ const flowTool = require('../net2/FlowTool');
 
 const i18n = require('../util/i18n');
 
-const FlowAggrTool = require('../net2/FlowAggrTool');
-const flowAggrTool = new FlowAggrTool();
-
 const NetBotTool = require('../net2/NetBotTool');
 const netBotTool = new NetBotTool();
 
@@ -148,7 +141,7 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid } = require('../util/util.js');
+const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, gc } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
@@ -161,6 +154,7 @@ const pairedAppEventTool = require('../net2/PairedAppEventTool.js');
 const { Rule } = require('../net2/Iptables.js');
 const iptc = require('../control/IptablesControl.js');
 const sl = require('../sensor/APISensorLoader.js');
+const deviceCleanup = require('../net2/DeviceCleanup.js');
 
 const Message = require('../net2/Message')
 
@@ -170,6 +164,26 @@ const crypto = require('crypto')
 const LRU = require('lru-cache')
 
 const restartUPnPTask = {};
+
+// one sendlog per box: every controller instance shares the same temp files
+let sendLogRunning = false;
+const SENDLOG_STORAGE_TIMEOUT_SEC = 60;
+const SENDLOG_TIMEOUT_SEC = 300;
+const WIFI_SWITCH_ERR_IDS = ["WRONG_KEY", "AUTH_FAILED"];
+
+// the ethernet ports a port command was asked to act on, or a 400. Shared by resetPort and
+// resetPortStats so that what a port is called, and which of them can be reset, cannot drift
+// apart between the two commands. firecommit#11022
+function resettableEthernetPorts(value) {
+  if (!_.isArray(_.get(value, "ports")) || _.isEmpty(value.ports))
+    throw { code: 400, msg: "'ports' should be a non-empty array" };
+  const ports = _.uniq(value.ports);
+  const legal = platform.getEthernetNicNames();
+  const illegal = ports.filter(p => !legal.includes(p));
+  if (!_.isEmpty(illegal))
+    throw { code: 400, msg: `not resettable ethernet ports: ${illegal.join(', ')}, valid ports are ${legal.join(', ')}` };
+  return ports;
+}
 
 class netBot extends ControllerBot {
 
@@ -213,26 +227,21 @@ class netBot extends ControllerBot {
           const json = {};
           await sysManager.updateAsync();
 
-          // fwapcOps and dapOps are optional; individual .catch(() => null) already absorbs failures.
-          const fwapcOps = Array.isArray(data.fwapcOps) ? data.fwapcOps : [];
-          const dapOps = Array.isArray(data.dapOps) ? data.dapOps : [];
-          const optionalTasks = fwapcOps.map(async (op) => {
+          // fwapcOps, dapOps and vulcanOps are optional; individual .catch(() => null) already absorbs failures.
+          const runOps = (ops, getDaemon) => (Array.isArray(ops) ? ops : []).map(async (op) => {
             if (!op || typeof op !== 'object') return;
+            const daemon = getDaemon();
+            if (!daemon) return;
             const { key, method, path, body } = op;
-            const result = await fwapc.apiCall(method || "GET", path, body).catch(() => null);
+            const result = await daemon.apiCall(method || "GET", path, body).catch(() => null);
             if (result && result.code == 200)
               json[key] = result.body;
           });
-          optionalTasks.push(...dapOps.map(async (op) => {
-            if (!op || typeof op !== 'object') return;
-            const { key, method, path, body } = op;
-            const dapSensor = sl.getSensor('DapSensor');
-            if (dapSensor) {
-              const result = await dapSensor.apiCall(method || "GET", path, body).catch(() => null);
-              if (result && result.code == 200)
-                json[key] = result.body;
-            }
-          }));
+          const optionalTasks = [
+            ...runOps(data.fwapcOps, () => fwapc),
+            ...runOps(data.dapOps, () => sl.getSensor('DapSensor')),
+            ...runOps(data.vulcanOps, () => sl.getSensor('OtaSensor')),
+          ];
           await Promise.all(optionalTasks).catch((err) => {
             log.error("Failed to run optional tasks in init", err.message);
             log.debug(err.stack);
@@ -282,6 +291,16 @@ class netBot extends ControllerBot {
             log.warn(`Failed to execute embeddedOps item ${op.item}:`, err.message);
           }
         }));
+
+        // per request, outside the init cache, so a schedule set in between is not served stale
+        const otaSensor = sl.getSensor('OtaSensor');
+        if (otaSensor) {
+          try {
+            json.otaRebootSchedule = await otaSensor.getSchedule();
+          } catch (err) {
+            log.warn("Failed to read OTA reboot schedule for init:", err.message);
+          }
+        }
 
         // rkey and volatile runtime fields are always set per-request.
         if (this.eptcloud) {
@@ -462,24 +481,50 @@ class netBot extends ControllerBot {
   }
 
   async _sendLog() {
-    let password = require('../extension/common/key.js').randomPassword(10)
-    let filename = this.primarygid + ".tar.gz.gpg";
-    const url = await util.promisify(this.eptcloud.getStorage).bind(this.eptcloud)(this.primarygid, 18000000, 0)
-    if (url == null || url.url == null) {
-      throw "Unable to get storage"
-    } else {
-      const path = URL.parse(url.url).pathname;
-      const homePath = f.getFirewallaHome();
-      let cmdline = `${homePath}/scripts/encrypt-upload-s3.sh ${filename} ${password} '${url.url}'`;
-      await execAsync(cmdline).catch(err => {
-        log.error("sendLog: unable to process encrypt-upload", err.message, err.stdout, err.stderr);
-      })
-      return { password: password, filename: path }
+    if (sendLogRunning)
+      throw { code: 409, msg: "sendlog already in progress" }
+    sendLogRunning = true
+    let url, path
+    try {
+      url = await asyncNative.timeout(
+        util.promisify(this.eptcloud.getStorage).bind(this.eptcloud)(this.primarygid, 18000000, 0),
+        SENDLOG_STORAGE_TIMEOUT_SEC
+      )
+      if (url == null || url.url == null)
+        throw "Unable to get storage"
+      path = URL.parse(url.url).pathname;
+    } catch (err) {
+      sendLogRunning = false
+      throw err
     }
+    const password = require('../extension/common/key.js').randomPassword(10)
+    const filename = this.primarygid + ".tar.gz.gpg";
+    const script = `${f.getFirewallaHome()}/scripts/encrypt-upload-s3.sh`;
+    // reply before the upload: building the bundle outlasts the API request timeout.
+    // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 40s
+    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename, password, url.url])
+    job
+      .then(() => {
+        log.info("sendLog: uploaded", path)
+      })
+      .catch(err => {
+        // not err.message: it carries the command line with the password and presigned url
+        const stderrTail = String(err.stderr || '').split('\n').filter(l => l.trim()).slice(-5).join('\n')
+        log.error("sendLog: encrypt-upload failed, code", err.code, "signal", job.childProcess.signalCode, stderrTail)
+      })
+      .finally(() => {
+        sendLogRunning = false
+      })
+    return { password: password, filename: path }
   }
 
   async _portforward(target, msg) {
     log.info("_portforward", msg);
+    // reject an invalid schedule here, the message bus gives no feedback to the app
+    const PortForward = require('../extension/portforward/portforward.js');
+    const err = PortForward.validateSchedule(msg);
+    if (err)
+      throw { code: 400, msg: err };
     this.messageBus.publish("FeaturePolicy", "Extension:PortForwarding", null, msg);
   }
 
@@ -561,9 +606,7 @@ class netBot extends ControllerBot {
 
     setInterval(() => {
       try {
-        if (global.gc) {
-          global.gc();
-        }
+        gc();
       } catch (e) {
       }
     }, 1000 * 60);
@@ -635,7 +678,7 @@ class netBot extends ControllerBot {
       const appUsedKeys = ["type", "timestamp", "p.device.name", "p.device.ip", "p.device.id", "p.dest.country", "p.device.lastSeen",
         "p.transfer.outbound.size", "p.transfer.inbound.size", // abnormal/large upload
         "p.noticeType", "p.dest.name", "p.dest.ip", "p.device.real.ip", "p.vpnType", "p.device.mac", "p.tag.names", "p.utag.names", "p.dest.app", "p.dest.app.id",
-        "p.dest.isLocal", "p.transfer.duration", "p.security.primaryReason", "p.local_is_client", "result_method", "result", "p.intf.desc",
+        "p.group", "p.dest.isLocal", "p.transfer.duration", "p.security.primaryReason", "p.local_is_client", "result_method", "result", "p.intf.desc",
         "p.active.wans", "p.iface.name", "p.wan.type", "p.ready", "p.wan.switched", // dual wan alarm
         "p.upnp.ttl", "p.upnp.description", "p.upnp.protocol", "p.upnp.public.port", "p.upnp.private.port", // upnp open port
         "p.file.type", "p.subnet.length", "p.dest.url",
@@ -1488,6 +1531,15 @@ class netBot extends ControllerBot {
         const blockStats = await this.hostManager.getBlockStatsInRange(Number(begin), Number(end));
         return { blockStats };
       }
+      case "categoryAggrCounter": {
+        //  value.key: an aggrCounter key in the block stats config, returns its stats per dimension value
+        const value = msg.data.value || {};
+        if (!_.isString(value.key) || !value.key) {
+          throw new Error('Invalid key');
+        }
+        const dimensions = await this.hostManager.getCategoryAggrCounterDimensions(value.key);
+        return { key: value.key, dimensions };
+      }
       case "dailyInboundBlockStats": {
         //  value.ts: any time in the local day to return, within the last 7 days
         const value = msg.data.value || {};
@@ -2197,6 +2249,8 @@ class netBot extends ControllerBot {
           }
           options.mac = host.o.mac;
           jsonobj = host.toJson();
+          if (platform.isFireRouterManaged())
+            await this.hostManager.validateAutoGroup(jsonobj);
         }
         break
       }
@@ -2291,7 +2345,7 @@ class netBot extends ControllerBot {
     jsonobj.hosts = {}
     const hits = msg.data.hourblock == 24 ? 24 : Math.ceil((Date.now()/1000 - options.begin) / 3600)
     promises.push(asyncNative.eachLimit(options.macs, 20, async (t) => {
-      const stats = await this.hostManager.getStats({ granularities: '1hour', hits }, t, hostMetrics)
+      const stats = await this.hostManager.getStats({ granularities: Constants.TS_GRAN_1HOUR, hits }, t, hostMetrics)
       const host = {}
       for (const m of hostMetrics) {
         host[m] = msg.data.hourblock == 24
@@ -2556,12 +2610,13 @@ class netBot extends ControllerBot {
           return {
             policy: policy,
             otherAlarms: blockedAlarms,
-            alreadyExists: alreadyExists === "duplicated",
-            updated: alreadyExists === "duplicated_and_updated"
+            ...am2.ruleSaveFlags(alreadyExists)
           }
         } else
           return policy
       }
+      case "alarm:addRule":
+        return am2.addRuleFromAlarm(value.alarmID, value)
       case "alarm:allow": {
         const { exception, allowedAlarms, alreadyExists } = await am2.allowFromAlarm(value.alarmID, value)
         if (value && value.matchAll) { // only return other matched alarms if this option is on, for better backward compatibility
@@ -2846,7 +2901,7 @@ class netBot extends ControllerBot {
               });
               await dnsmasq.flushPolicyFilters(pAudit.map(p => p.pid))
               await pm2.deletePoliciesData(pAudit)
-              await execFile(`${f.getFirewallaHome()}/control/reset_iptables_audit.sh`, [])
+              await execFile("sudo", [`${f.getFirewallaHome()}/control/reset_iptables_audit.sh`])
 
               // always recreate inbound firewall and active protect
               if (await mode.isRouterModeOn()) {
@@ -2862,7 +2917,7 @@ class netBot extends ControllerBot {
               log.info('Reseting qos policies', pQos.length)
               await dnsmasq.flushPolicyFilters(pQos.map(p => p.pid))
               await pm2.deletePoliciesData(pQos)
-              await execFile(`${f.getFirewallaHome()}/control/reset_iptables_qos.sh`, [])
+              await execFile("sudo", [`${f.getFirewallaHome()}/control/reset_iptables_qos.sh`])
 
             } else if (value.audit) {
               log.info('Reenforcing qos policies', pQos.length)
@@ -2874,7 +2929,7 @@ class netBot extends ControllerBot {
               log.info('Reseting route policies', pRoute.length)
               await dnsmasq.flushPolicyFilters(pRoute.map(p => p.pid))
               await pm2.deletePoliciesData(pRoute)
-              await execFile(`${f.getFirewallaHome()}/control/reset_iptables_route.sh`, [])
+              await execFile("sudo", [`${f.getFirewallaHome()}/control/reset_iptables_route.sh`])
 
             } else if (value.audit) {
               log.info('Reenforcing route policies', pRoute.length)
@@ -2909,9 +2964,6 @@ class netBot extends ControllerBot {
         }
         return data
       }
-      case "policy:setDisableAll":
-        await pm2.setDisableAll(value.flag, value.expireMinute);
-        return
       case "acl:check": {
         const matchedRule = await pm2.checkACL(value.localMac, value.localPort, value.remoteType, value.remoteVal, value.remotePort, value.protocol, value.direction || "outbound");
         return { matchedRule: matchedRule }
@@ -2926,7 +2978,11 @@ class netBot extends ControllerBot {
         } else {
           const resp = await FireRouter.switchWifi(value.intf, value.ssid, value.params);
           if (resp && _.isArray(resp.errors) && resp.errors.length > 0) {
-            throw { code: 400, msg: `Failed to switch wifi on ${value.intf} to ${value.ssid}`, errors: resp.errors }
+            const err = { code: 400, msg: `Failed to switch wifi on ${value.intf} to ${value.ssid}`, errors: resp.errors };
+            // firerouter puts wpa_supplicant's reason first when the credentials are rejected
+            if (WIFI_SWITCH_ERR_IDS.includes(resp.errors[0]))
+              err.errID = resp.errors[0];
+            throw err;
           } else {
             return
           }
@@ -3131,15 +3187,14 @@ class netBot extends ControllerBot {
         await f.resetBootingComplete()
         return
       case "resetPort": {
-        if (!_.isArray(value.ports) || _.isEmpty(value.ports))
-          throw { code: 400, msg: "'ports' should be a non-empty array" };
-        const ports = _.uniq(value.ports);
-        const legal = platform.getEthernetNicNames();
-        const illegal = ports.filter(p => !legal.includes(p));
-        if (!_.isEmpty(illegal))
-          throw { code: 400, msg: `not resettable ethernet ports: ${illegal.join(', ')}, valid ports are ${legal.join(', ')}` };
+        const ports = resettableEthernetPorts(value);
         log.info("Resetting link on ethernet ports", ports);
         return await networkTool.resetEthernetPorts(ports);
+      }
+      case "resetPortStats": {
+        const ports = resettableEthernetPorts(value);
+        log.info("Resetting counters on ethernet ports", ports);
+        return await this.hostManager.resetNicCounters(ports);
       }
       case "joinBeta":
         await this.switchBranch("beta")
@@ -3512,6 +3567,9 @@ class netBot extends ControllerBot {
       case "saveOvpnProfile": {
         const profileId = value.profileId;
         const settings = value.settings || {};
+        // the domain is queried by the client's DNS test, which runs it in a root shell line
+        if (settings.dnsTestDomain && !(_.isString(settings.dnsTestDomain) && validator.isFQDN(settings.dnsTestDomain)))
+          throw { code: 400, msg: "'dnsTestDomain' should be a domain name" };
         const vpnClient = await netBotTool.getVPNClient({ type: value.type || "openvpn", profileId });
         await vpnClient.checkAndSaveProfile(value);
         if (settings)
@@ -3662,6 +3720,10 @@ class netBot extends ControllerBot {
         if (!host || !host.mac) {
           throw { code: 400, msg: "'host' or 'host.mac' is not specified" }
         }
+        // the MAC becomes a redis key, ipset names and ipset members
+        if (!hostTool.isMacAddress(host.mac)) {
+          throw { code: 400, msg: `Invalid MAC address ${host.mac}` }
+        }
         // other attributes are not required, e.g., ip address, interface, stp port, they will be re-discovered later
         const savingKeysMap = {
           mac: "mac",
@@ -3726,36 +3788,9 @@ class netBot extends ControllerBot {
         log.info('host:delete', hostMac);
         const macExists = await hostTool.macExists(hostMac);
         if (macExists) {
-          const dapSensor = sl.getSensor('DapSensor');
-          if (dapSensor) {
-            const dapResult = await dapSensor.apiCall("POST", `/reset-dap/${hostMac}`);
-            if (dapResult.code !== 200) {
-              log.warn(`Failed to reset DAP for ${hostMac}`, dapResult.msg || dapResult.code);
-            }
-          }
+          await deviceCleanup.resetDap([hostMac]);
 
-          (async () => {
-            await pm2.deleteMacRelatedPolicies(hostMac);
-            await em.deleteMacRelatedExceptions(hostMac);
-            await am2.deleteMacRelatedAlarms(hostMac);
-            await dnsmasq.deleteLeaseRecord(hostMac);
-            dnsmasq.scheduleRestartDHCPService();
-
-            await categoryFlowTool.delAllTypes(hostMac);
-            await flowAggrTool.removeAggrFlowsAll(hostMac);
-            await flowManager.removeFlowsAll(hostMac);
-            await rclient.zremAsync(Constants.REDIS_KEY_HOST_ACTIVE, hostMac);
-            await rclient.sremAsync(Constants.REDIS_KEY_HOST_DHCPCONF, hostMac);
-            await rclient.sremAsync(Constants.REDIS_KEY_HOST_PINNED, hostMac);
-
-            // TODO: delete and substract timeseries data from global/intf/tag
-
-            // simply remove monitor spec directly here instead of adding reference to FlowMonitor.js
-            await rclient.unlinkAsync([
-              "monitor:flow:" + hostMac,
-              "monitor:large:" + hostMac,
-            ]);
-          })().catch((err) => {
+          deviceCleanup.deleteHostsRelatedData([hostMac]).catch((err) => {
             log.error(`Failed to delete information of host ${hostMac}`, err);
           });
           // Since HostManager.getHosts() is resource heavy, it is not invoked here. It will be invoked once every 5 minutes.
@@ -4206,16 +4241,18 @@ class netBot extends ControllerBot {
       ignoreRate = rawmsg.message.obj.data.ignoreRate;
       delete rawmsg.message.obj.data.ignoreRate;
     }
+    // metadata only, a batchAction response echoes each subrequest past redactLog's depth
+    const logResponse = (response) => log.silly('msgHandler returned', response && response.mtype, response && response.replyid, response && response.code)
     if (ignoreRate) {
       // log.info('ignore rate limit');
       const response = await this.msgHandler(gid, rawmsg)
-      log.silly('msgHandler returned', response)
+      logResponse(response)
       return response
     } else {
       try {
         await this.rateLimiter[from].consume('msg_handler')
         const response = await this.msgHandler(gid, rawmsg)
-        log.silly('msgHandler returned', response)
+        logResponse(response)
         return response
       } catch (err) {
         log.error(err)
@@ -4236,7 +4273,9 @@ class netBot extends ControllerBot {
   }
 
   async msgHandler(gid, rawmsg, cloudOptions) {
-    log.debug(gid, rawmsg, cloudOptions)
+    // metadata only, a payload nested past redactLog's depth (e.g. batchAction) would be logged unredacted
+    const obj = _.get(rawmsg, 'message.obj');
+    log.debug(gid, rawmsg.mtype, obj && obj.mtype, obj && obj.data && obj.data.item, obj && obj.id, obj && obj.target, cloudOptions)
 
     if(rawmsg.err === "decrypt_error") {
       return this.simpleTxData(rawmsg, null, { code: 412, msg: "decryption error" }, cloudOptions);
@@ -4282,24 +4321,16 @@ class netBot extends ControllerBot {
             (aplt == "ios" || aplt == "android" )
           ) {
             if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
-              log.warn('deny access from eid', eid, "with", version, JSON.stringify(rawmsg));
+              log.warn('deny access from eid', eid, "with", version, rawmsg.message.obj.mtype, msg.data.item);
               return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
             }
           }
 
-          // check whitelist, empty set allows all, only for dev
-          const notAllow = (await rclient.typeAsync('sys:eid:whitelist')) == "set" &&
-            !await rclient.sismemberAsync('sys:eid:whitelist', eid || "") && aplt != "web" && aplt != "msp";
-          if (eid && ["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && notAllow){
-            log.warn('deny access from eid', eid, "with", msg.data.item);
-            return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Contact Administrator." }, cloudOptions);
-          }
-
-          // check blacklist, only for dev
-          const forbid = (await rclient.typeAsync('sys:eid:blacklist')) == "set" &&
-            await rclient.sismemberAsync('sys:eid:blacklist', eid || "") && aplt != "web" && aplt != "msp";
+          // check blacklist, deny set/cmd from readonly eids, e.g. msp readonly access
+          const forbid = (await rclient.typeAsync(Constants.REDIS_KEY_EID_BLACKLIST)) == "set" &&
+            await rclient.sismemberAsync(Constants.REDIS_KEY_EID_BLACKLIST, eid || "") && aplt != "web" && aplt != "msp";
           if (eid && ["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && forbid){
-            log.warn('deny access from eid', eid);
+            log.warn('deny access from eid', eid, msg.data.item);
             return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Contact Administrator." }, cloudOptions);
           }
 
@@ -4692,8 +4723,7 @@ process.on('uncaughtException', (err) => {
 setInterval(() => {
   let memoryUsage = Math.floor(process.memoryUsage().rss / 1000000);
   try {
-    if (global.gc) {
-      global.gc();
+    if (gc()) {
       log.info("GC executed ", memoryUsage, " RSS is now:", Math.floor(process.memoryUsage().rss / 1000000), "MB");
     }
   } catch (e) {

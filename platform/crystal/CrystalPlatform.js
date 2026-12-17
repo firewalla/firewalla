@@ -16,6 +16,7 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js');
 const fs = require('fs');
 const log = require('../../net2/logger.js')(__filename);
@@ -117,7 +118,12 @@ class CrystalPlatform extends Platform {
   }
 
   getLSBCodeName() {
-    return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    try {
+      return execSync("lsb_release -cs", { encoding: 'utf8' }).trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
   }
 
   getSubnetCapacity() {
@@ -199,7 +205,7 @@ class CrystalPlatform extends Platform {
 
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }];

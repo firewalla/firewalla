@@ -206,6 +206,62 @@ describe('Test remotePort policy protocol match', function(){
   });
 });
 
+describe('Test domain match honours domainExactMatch', function(){
+  this.timeout(30000);
+
+  function intelAlarm(destName) {
+    return new Alarm.IntelAlarm(1648018597, 'OLIVER1', 1, {
+      'p.device.mac': '98:59:7A:48:46:08',
+      'p.dest.name': destName,
+      'p.dest.ip': '1.2.3.4',
+      'p.dest.port': '443',
+    });
+  }
+
+  it('covers subdomains and the apex without the flag', () => {
+    const policy = new Policy({ type: 'dns', target: 'example.com', action: 'block' });
+    expect(policy.match(intelAlarm('evil.example.com'))).to.be.true;
+    expect(policy.match(intelAlarm('a.b.example.com'))).to.be.true;
+    expect(policy.match(intelAlarm('example.com'))).to.be.true;
+    expect(policy.match(intelAlarm('notexample.com'))).to.be.false;
+  });
+
+  it('covers only the target itself with the flag', () => {
+    const policy = new Policy({ type: 'dns', target: 'example.com', action: 'block', domainExactMatch: '1' });
+    expect(policy.match(intelAlarm('example.com'))).to.be.true;
+    expect(policy.match(intelAlarm('evil.example.com'))).to.be.false;
+    expect(policy.match(intelAlarm('a.b.example.com'))).to.be.false;
+  });
+
+  // the whole point of the fix: matching has to read the flag the same way enforcement does
+  // (alarm/PolicyManager2.js `!policy.domainExactMatch`), or a rule mutes alarms it doesn't block
+  it('reads the flag exactly as enforcement does, for every shape it arrives in', () => {
+    for (const value of ['1', 'true', true, 1, '0', 'false', false, undefined, '']) {
+      const policy = new Policy({ type: 'dns', target: 'example.com', action: 'block', domainExactMatch: value });
+      const enforcedExact = !!policy.domainExactMatch;
+      expect(policy.matchDomain('evil.example.com'), String(value)).to.equal(!enforcedExact);
+      expect(policy.matchDomain('example.com'), String(value)).to.be.true;
+    }
+  });
+
+  it('matches a *. target against subdomains only, with or without the flag', () => {
+    for (const extra of [{}, { domainExactMatch: '1' }]) {
+      const policy = new Policy(Object.assign({ type: 'dns', target: '*.example.com', action: 'allow' }, extra));
+      const label = JSON.stringify(extra);
+      expect(policy.matchDomain('evil.example.com'), label).to.be.true;
+      expect(policy.matchDomain('a.b.example.com'), label).to.be.true;
+      expect(policy.matchDomain('example.com'), label).to.be.false;
+      expect(policy.matchDomain('notexample.com'), label).to.be.false;
+    }
+  });
+
+  it('does not match an empty domain', () => {
+    const policy = new Policy({ type: 'dns', target: 'example.com', action: 'block' });
+    expect(policy.matchDomain('')).to.be.false;
+    expect(policy.matchDomain(undefined)).to.be.false;
+  });
+});
+
 describe('Test priorityCompare', function(){
   // returns <0 if `this` outranks the arg, >0 if arg wins, 0 if equal
 
@@ -369,6 +425,233 @@ describe('Test deleteTagRelatedPolicies unenforce synchronization', function() {
     // first call = failed attempt with the reduced tag list, second = rollback restoring the old (full) tag list
     expect(enforceCalls.length).to.equal(2);
     expect(enforceCalls[1]).to.deep.equal([`tag:${uid}`, 'otherTag']);
+  });
+});
+
+// The suite above stubs pm2.unenforce/enforceOnQueue, so it never reaches the real
+// _unenforce()/_enforce()/_applyBypass() and can't see resolveRuleScope() or the guard it
+// replaced. These tests call the real functions and stub only the outermost iptables/ipset
+// seam (__applyRules / Bypass.bypassIptablesRules), matching test_bypass.js's convention of
+// stubbing Tag.ensureCreateEnforcementEnv where a case still reaches it directly.
+describe('Test _unenforce/_enforce/_applyBypass teardown when a rule\'s tag no longer exists', function() {
+  this.timeout(5000);
+
+  it('_unenforce() keeps a dead tag\'s uid in scope so teardown can still match enforcement', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagOnly';
+    const rule = new Policy({ pid: 'testDeadTagOnlyPid', type: 'intranet', action: 'block', tag: [`tag:${uid}`] });
+
+    let applyRulesOptions = null;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    pm2.__applyRules = async (options) => { applyRulesOptions = options; };
+    pm2._removeActivatedTime = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+    }
+
+    expect(applyRulesOptions).to.not.be.null;
+    expect(applyRulesOptions.tags).to.deep.equal([uid]);
+  });
+
+  it('_unenforce() keeps a dead tag\'s uid in scope alongside an interface', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagWithIntf';
+    const intfUuid = 'testIntfUuid';
+    const rule = new Policy({ pid: 'testDeadTagWithIntfPid', type: 'intranet', action: 'block', tag: [`tag:${uid}`, `intf:${intfUuid}`] });
+
+    let applyRulesOptions = null;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    pm2.__applyRules = async (options) => { applyRulesOptions = options; };
+    pm2._removeActivatedTime = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+    }
+
+    // before the fix, the guard couldn't fire here (an interface is present), but the
+    // unconditional existence filter still silently dropped the dead tag from `tags`
+    expect(applyRulesOptions).to.not.be.null;
+    expect(applyRulesOptions.tags).to.deep.equal([uid]);
+    expect(applyRulesOptions.intfs).to.deep.equal([intfUuid]);
+  });
+
+  it('_unenforce() keeps a dead tag alongside a live tag (the reenforce path)', async () => {
+    const pm2 = new PolicyManager2();
+    const deadUid = 'testDeadTagWithLive';
+    const liveUid = 'testLiveTagWithDead';
+    const rule = new Policy({ pid: 'testDeadTagWithLivePid', type: 'intranet', action: 'block', tag: [`tag:${deadUid}`, `tag:${liveUid}`] });
+
+    let applyRulesOptions = null;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    pm2.__applyRules = async (options) => { applyRulesOptions = options; };
+    pm2._removeActivatedTime = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+    }
+
+    // before the fix, deleteTagRelatedPolicies() routes this rule shape through 'reenforce',
+    // which unenforces the old policy carrying both uids; the existence filter silently
+    // dropped the dead one from `tags` even though the guard never fired
+    expect(applyRulesOptions).to.not.be.null;
+    expect(applyRulesOptions.tags).to.deep.equal([deadUid, liveUid]);
+  });
+
+  it('_unenforce() on the reported disturb/qos shape keeps the tag uid and the bypass chain name', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagDisturb';
+    const rule = new Policy({
+      pid: 'testDeadTagDisturbPid', type: 'intranet', action: 'disturb', tag: [`tag:${uid}`],
+      increaseLatency: 100, dropPacketRate: 10
+    });
+
+    let applyRulesOptions = null;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    pm2.__applyRules = async (options) => { applyRulesOptions = options; };
+    pm2._removeActivatedTime = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+    }
+
+    // this is the exact options tuple that, before the fix, produced the leaked
+    // FW_DISTURB_QOS_* jumps: a tag-scoped disturb rule rewritten to action 'qos'
+    expect(applyRulesOptions).to.not.be.null;
+    expect(applyRulesOptions.tags).to.deep.equal([uid]);
+    expect(applyRulesOptions.byPassChain).to.equal(`FW_${rule.pid}_BYPASS`);
+  });
+
+  it('_unenforce() on a rule whose target is the deleted tag itself is unaffected by the guard', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeletedTagAsTarget';
+    // deleteTagRelatedPolicies() reaches this shape via its rule.type === "tag" branch;
+    // rule.tag is empty here so the guard (which checks `tag && tag.length`) never applied,
+    // with or without the fix -- this just documents that this shape was never at risk
+    const rule = new Policy({ pid: 'testDeletedTagAsTargetPid', type: 'tag', action: 'block', target: uid });
+
+    let applyRulesOptions = null;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    const origTagEnsure = Tag.ensureCreateEnforcementEnv;
+    pm2.__applyRules = async (options) => { applyRulesOptions = options; };
+    pm2._removeActivatedTime = async () => {};
+    Tag.ensureCreateEnforcementEnv = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+      Tag.ensureCreateEnforcementEnv = origTagEnsure;
+    }
+
+    expect(applyRulesOptions).to.not.be.null;
+    expect(applyRulesOptions.tags).to.deep.equal([]);
+  });
+
+  it('_enforce() drops a dead tag and stops before __applyRules', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagEnforce';
+    const rule = new Policy({ pid: 'testDeadTagEnforcePid', type: 'intranet', action: 'block', tag: [`tag:${uid}`] });
+
+    let applyRulesCalled = false;
+    const origApplyRules = pm2.__applyRules;
+    const origRefreshActivatedTime = pm2._refreshActivatedTime;
+    pm2.__applyRules = async () => { applyRulesCalled = true; };
+    pm2._refreshActivatedTime = async () => {};
+
+    try {
+      await pm2._enforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._refreshActivatedTime = origRefreshActivatedTime;
+    }
+
+    // the enforce-side guard is unchanged: a tag that no longer exists must still be
+    // dropped, or Block.setupTagsRules would create ipsets nothing will ever clean up
+    expect(applyRulesCalled).to.be.false;
+  });
+
+  it('_unenforce() with a malformed (non-prefixed) tag field still stops before __applyRules', async () => {
+    const pm2 = new PolicyManager2();
+    const rule = new Policy({ pid: 'testMalformedTagPid', type: 'intranet', action: 'block', tag: ['garbage'] });
+
+    let applyRulesCalled = false;
+    const origApplyRules = pm2.__applyRules;
+    const origRemoveActivatedTime = pm2._removeActivatedTime;
+    pm2.__applyRules = async () => { applyRulesCalled = true; };
+    pm2._removeActivatedTime = async () => {};
+
+    try {
+      await pm2._unenforce(rule);
+    } finally {
+      pm2.__applyRules = origApplyRules;
+      pm2._removeActivatedTime = origRemoveActivatedTime;
+    }
+
+    // the format guard is untouched by the fix: a tag field that names nothing
+    // recognizable still has nothing tag-scoped to tear down
+    expect(applyRulesCalled).to.be.false;
+  });
+
+  it('_applyBypass(policy, "unenforce") keeps a dead tag\'s uid in scope', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagBypassUnenforce';
+    const bypassPolicy = new Policy({
+      pid: 'testDeadTagBypassUnenforcePid', type: 'country', target: 'US',
+      tag: [`tag:${uid}`], affectedPids: ['1']
+    });
+
+    let bypassOptions = null;
+    const origBypassIptablesRules = Bypass.bypassIptablesRules;
+    Bypass.bypassIptablesRules = async (options) => { bypassOptions = options; };
+
+    try {
+      await pm2._applyBypass(bypassPolicy, 'unenforce');
+    } finally {
+      Bypass.bypassIptablesRules = origBypassIptablesRules;
+    }
+
+    expect(bypassOptions).to.not.be.null;
+    expect(bypassOptions.tags).to.deep.equal([uid]);
+  });
+
+  it('_applyBypass(policy, "enforce") drops a dead tag and stops before bypassIptablesRules', async () => {
+    const pm2 = new PolicyManager2();
+    const uid = 'testDeadTagBypassEnforce';
+    const bypassPolicy = new Policy({
+      pid: 'testDeadTagBypassEnforcePid', type: 'country', target: 'US',
+      tag: [`tag:${uid}`], affectedPids: ['1']
+    });
+
+    let bypassCalled = false;
+    const origBypassIptablesRules = Bypass.bypassIptablesRules;
+    Bypass.bypassIptablesRules = async () => { bypassCalled = true; };
+
+    try {
+      await pm2._applyBypass(bypassPolicy, 'enforce');
+    } finally {
+      Bypass.bypassIptablesRules = origBypassIptablesRules;
+    }
+
+    expect(bypassCalled).to.be.false;
   });
 });
 
@@ -844,4 +1127,165 @@ describe('Test disturb policy bypass plumbing', function() {
     });
   });
 
+});
+
+// A one time only rule that starts in the future carries idleTs (start) and expireTs (end). expireTs
+// is absolute, unlike expire, which is relative to activatedTime and therefore gets re-based to the
+// activation moment by _refreshActivatedTime.
+describe('Test one time rule with a future start time', function() {
+  this.timeout(10000);
+
+  const now = () => Math.floor(Date.now() / 1000);
+
+  describe('expireTs is absolute', () => {
+    it('ignores activatedTime and expire', () => {
+      const end = now() + 1800;
+      const p = new Policy({ type: 'dns', target: 'a.com', expireTs: end, expire: 60,
+        timestamp: now() - 36000, activatedTime: now() - 100 });
+      expect(p.getWhenExpired()).to.equal(end);
+      expect(p.isExpired()).to.equal(false);
+      expect(p.willExpireSoon()).to.equal(false);
+    });
+
+    it('keeps the remaining window when the rule is activated', () => {
+      // created 10h before it starts, 30min window. _enforce refreshes activatedTime to the
+      // activation moment, which must not move the end of the window
+      const end = now() + 1800;
+      const p = new Policy({ type: 'dns', target: 'a.com', expireTs: end, timestamp: now() - 36000 });
+      const before = p.getExpireDiffFromNow();
+      p.activatedTime = now(); // what _refreshActivatedTime does
+      expect(p.getExpireDiffFromNow()).to.be.closeTo(before, 1);
+      expect(p.getExpireDiffFromNow()).to.be.closeTo(1800, 1);
+    });
+
+    it('reports a window that has already ended as expired', () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', expireTs: now() - 10, timestamp: now() - 7200 });
+      expect(p.isExpired()).to.equal(true);
+    });
+
+    it('parses expireTs from redis as a number and drops an empty one', () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', expireTs: '1761100200' });
+      expect(p.expireTs).to.equal(1761100200);
+      expect(new Policy({ type: 'dns', target: 'a.com', expireTs: '' })).to.not.have.property('expireTs');
+      // idleTs is left exactly as it was, getIdleInfo() already coerces it
+      expect(new Policy({ type: 'dns', target: 'a.com', idleTs: '1761098400' }).idleTs).to.equal('1761098400');
+    });
+  });
+
+  describe('relative expire is unchanged', () => {
+    it('still counts from activatedTime', () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', expire: 3600,
+        timestamp: now() - 7200, activatedTime: now() - 60 });
+      expect(p.getWhenExpired()).to.be.closeTo(now() + 3540, 1);
+      expect(p.isExpired()).to.equal(false);
+    });
+
+    it('still falls back to timestamp before activation', () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', expire: 3600, timestamp: now() - 7200 });
+      expect(p.isExpired()).to.equal(true);
+    });
+
+    it('never expires without expire or expireTs', () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', timestamp: now() - 7200 });
+      expect(p.isExpired()).to.equal(false);
+      expect(p.willExpireSoon()).to.equal(false);
+    });
+  });
+
+  describe('isEqual', () => {
+    const base = { type: 'dns', target: 'a.com', timestamp: 1761000000 };
+
+    it('never takes a rule the user made for the rule of an IDS engine block', () => {
+      const block = { type: 'ip', target: '203.0.113.5', remotePort: '80', protocol: 'tcp', direction: 'outbound' };
+      const engine = new Policy(Object.assign({ zssidsBlock: '1' }, block));
+      const manual = new Policy(Object.assign({}, block));
+      expect(engine.isEqual(manual)).to.equal(false);
+      expect(manual.isEqual(engine)).to.equal(false);
+      expect(engine.isEqual(new Policy(Object.assign({ zssidsBlock: '1' }, block)))).to.equal(true);
+    });
+
+    it('tells two windows apart', () => {
+      const a = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761100200 }));
+      const b = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761103800 }));
+      expect(a.isEqual(b)).to.equal(false);
+    });
+
+    it('tells two windows with the same end but different starts apart', () => {
+      const a = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761100200 }));
+      const b = new Policy(Object.assign({}, base, { idleTs: 1761094800, expireTs: 1761100200 }));
+      expect(a.isEqual(b)).to.equal(false);
+      // one side already started (idleTs cleared)
+      const c = new Policy(Object.assign({}, base, { expireTs: 1761100200 }));
+      expect(a.isEqual(c)).to.equal(false);
+    });
+
+    it('compares the start of a window as a number', () => {
+      const a = new Policy(Object.assign({}, base, { idleTs: '1761098400', expireTs: '1761100200' }));
+      const b = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761100200 }));
+      expect(a.isEqual(b)).to.equal(true);
+    });
+
+    it('still ignores idleTs of a paused rule without expireTs', () => {
+      const a = new Policy(Object.assign({}, base, { idleTs: 1761098400 }));
+      const b = new Policy(Object.assign({}, base, { idleTs: 1761105600 }));
+      const c = new Policy(Object.assign({}, base));
+      expect(a.isEqual(b)).to.equal(true);
+      expect(a.isEqual(c)).to.equal(true);
+    });
+
+    it('still matches an identical window', () => {
+      const a = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761100200 }));
+      const b = new Policy(Object.assign({}, base, { idleTs: 1761098400, expireTs: 1761100200 }));
+      expect(a.isEqual(b)).to.equal(true);
+    });
+  });
+
+  describe('dropIfWindowEnded', () => {
+    const pm2 = new PolicyManager2();
+    let deleted, cleared;
+
+    beforeEach(() => {
+      deleted = [];
+      cleared = [];
+      pm2.deletePolicy = async (pid) => { deleted.push(pid) };
+      pm2.removeBypassChainForPolicy = async () => {};
+      pm2.updatePolicyAsync = async (p) => { cleared.push(p) };
+    });
+
+    afterEach(() => {
+      delete pm2.deletePolicy;
+      delete pm2.removeBypassChainForPolicy;
+      delete pm2.updatePolicyAsync;
+    });
+
+    it('drops a rule whose window ended while the box was off', async () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', pid: '7', timestamp: now() - 7200,
+        idleTs: now() - 3600, expireTs: now() - 1800, autoDeleteWhenExpires: '1', disabled: '1' });
+      expect(await pm2.dropIfWindowEnded(p)).to.equal(true);
+      expect(deleted).to.deep.equal(['7']);
+    });
+
+    it('keeps a rule that is not set to auto delete, but clears its stale start time', async () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', pid: '8', timestamp: now() - 7200,
+        idleTs: now() - 3600, expireTs: now() - 1800, disabled: '1' });
+      expect(await pm2.dropIfWindowEnded(p)).to.equal(true);
+      expect(deleted).to.deep.equal([]);
+      expect(cleared).to.deep.equal([{ pid: '8', idleTs: '' }]);
+    });
+
+    it('lets a rule whose window is still ahead through', async () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', pid: '9', timestamp: now(),
+        idleTs: now() + 1800, expireTs: now() + 3600, autoDeleteWhenExpires: '1', disabled: '1' });
+      expect(await pm2.dropIfWindowEnded(p)).to.equal(false);
+      expect(deleted).to.deep.equal([]);
+    });
+
+    it('never touches a rule with only a relative expire', async () => {
+      const p = new Policy({ type: 'dns', target: 'a.com', pid: '10', timestamp: now() - 7200,
+        expire: 60, autoDeleteWhenExpires: '1', disabled: '1' });
+      expect(p.isExpired()).to.equal(true);
+      expect(await pm2.dropIfWindowEnded(p)).to.equal(false);
+      expect(deleted).to.deep.equal([]);
+    });
+  });
 });

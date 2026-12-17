@@ -351,6 +351,8 @@ class PolicyManager {
     } catch (err) {
       log.error("Got error when applying tags for ", target, err);
     }
+    // established connections skip the block chains via the connmark fast path, clear it so the new group's rules apply to them
+    blockControl.scheduleRefreshConnmark();
 
     const tags = (config || []).map(String);
 
@@ -378,7 +380,7 @@ class PolicyManager {
       await target.spoof(true);
       target.oper['monitor'] = true;
       if (ip === "0.0.0.0" && target.constructor.name === "HostManager") {
-        target.qos(false);
+        await target.qos(false);
         target.oper['qos'] = false;
       }
       await target.ipAllocation({});

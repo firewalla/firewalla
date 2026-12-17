@@ -41,7 +41,12 @@ const Constants = require('../net2/Constants.js');
 const featureName = 'freeradius_server';
 const policyKeyName = 'freeradius_server';
 const LOCK_APPLY_FREERADIUS_SERVER_POLICY = "LOCK_APPLY_FREERADIUS_SERVER_POLICY";
+const LOCK_DEVICE_TAG_PREFIX = "LOCK_FREERADIUS_DEVICE_TAG_";
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// radius auth failures for debug are recorded once per mac and reason in a window
+const RADIUS_EVENT_WINDOW = 15 * 1000;
+const RADIUS_EVENT_SEEN_MAX = 100;
+const radiusEventSeen = new Map(); // key -> ts of last record, oldest first
 
 class FreeRadiusSensor extends Sensor {
   constructor(config) {
@@ -209,14 +214,22 @@ class FreeRadiusSensor extends Sensor {
           await this.processAuthEvent(message);
           break;
         }
+        case 'radius_auth_failure': {
+          this.processAuthFailure(message);
+          break;
+        }
       }
     });
     sclient.subscribe("radius_auth_event");
+    sclient.subscribe("radius_auth_failure");
   }
 
   async refreshDeviceTags(options = {}) {
     log.debug("refresh device tags");
     if (!this.featureOn) return
+    await this.refreshMabDeviceTags().catch((err) => {
+      log.error(`Failed to refresh mab device tags`, err.message);
+    });
     const staStatus = await fwapc.getAllSTAStatus(true).catch((err) => {
       log.error(`Failed to get STA status from fwapc`, err.message);
       return null;
@@ -233,35 +246,150 @@ class FreeRadiusSensor extends Sensor {
     }
   }
 
+  // MAB auth is sent once, retry candidates of devices unknown at auth time
+  async refreshMabDeviceTags() {
+    const keys = await rclient.scanResults(`${Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE}*`);
+    for (const key of keys) {
+      const mac = key.substring(Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE.length);
+      await this._withDeviceTagLock(mac, async () => {
+        // a newer auth event may have removed or replaced the candidate while waiting for the lock
+        if (!await hostTool.getWirelessDeviceTagCandidate(mac))
+          return;
+        const parsed = await this._loadAutoGroup(mac);
+        if (!parsed || parsed.auth !== "mab" || !parsed.tag)
+          return;
+        if (!await hostManager.getHostAsync(mac))
+          return;
+        const { tag, ssid, ts, ...options } = parsed;
+        log.info(`retry set mab device tag ${mac} to ${tag}`);
+        await this._setDeviceTagByUid(mac, tag, ssid, options);
+      });
+    }
+  }
+
+  // serialize tag assignment and removal of one device
+  async _withDeviceTagLock(mac, fn) {
+    return await lock.acquire(`${LOCK_DEVICE_TAG_PREFIX}${mac}`, fn);
+  }
+
+  // auto group of host, or the cached one of a device not seen yet
+  async _loadAutoGroup(mac, monitorable = null) {
+    if (monitorable && monitorable.o.autoGroup)
+      return monitorable.o.autoGroup;
+    return hostTool.getWirelessAutoGroup(mac);
+  }
+
   async setDeviceTag(mac, username, ssid, options = {}) {
+    await this._withDeviceTagLock(mac, async () => {
+      const userTag = tagManager.getTagByRadiusUser(username);
+      await this._applyDeviceTag(mac, userTag, ssid, options, `username ${username}`);
+    });
+  }
+
+  // MAB: Filter-Id is the tag uid
+  async setDeviceTagByUid(mac, tagUid, ssid, options = {}) {
+    await this._withDeviceTagLock(mac, () => this._setDeviceTagByUid(mac, tagUid, ssid, options));
+  }
+
+  async _setDeviceTagByUid(mac, tagUid, ssid, options = {}) {
+    const userTag = tagManager.getTagByUid(String(tagUid));
+    return this._applyDeviceTag(mac, userTag, ssid, options, `tag uid ${tagUid}`);
+  }
+
+  // RADIUS record of mac on ssid as fwapc writes it for freeradius: an allow or captive record
+  // carries the Filter-Id, an onboarded one points to its PPSK key
+  async _getRadiusRecord(mac, ssid) {
+    const ssidHex = Buffer.from(ssid).toString("hex");
+    const record = await rclient.hgetallAsync(`radius:mac:${mac}:${ssidHex}`);
+    if (!record || record.deny === "1")
+      return null;
+    const tag = record.filter_id ||
+      record.keyid && await rclient.hgetAsync(`radius:ppsk:${ssidHex}:${record.keyid}`, "filter_id");
+    return { tag, keyid: record.keyid };
+  }
+
+  // a station on a MAC auth ssid without a PPSK wifi vlan: MAB puts a PPSK key on the key network's vlan,
+  // not the key's wifi vlan, so its group is RADIUS's. Otherwise fallback assigns it, under the same
+  // device lock so an Access-Accept can't interleave. Returns true if a RADIUS group was applied
+  async applyStationGroup(mac, ssid, dvlanId, fallback) {
+    if (!this.featureOn || !ssid) {
+      await fallback();
+      return false;
+    }
+    return this._withDeviceTagLock(mac, async () => {
+      if (await this._applyStationGroup(mac, ssid, dvlanId))
+        return true;
+      await fallback();
+      return false;
+    });
+  }
+
+  async _applyStationGroup(mac, ssid, dvlanId) {
+    const autoGroup = await this._loadAutoGroup(mac, await hostManager.getHostAsync(mac));
+    const mabLock = _.isObject(autoGroup) && autoGroup.tag && autoGroup.auth === "mab" &&
+      (!autoGroup.ssid || autoGroup.ssid === ssid) ? autoGroup : null;
+    const record = await this._getRadiusRecord(mac, ssid);
+    const fromRedis = mabLock && mabLock.src === "redis";
+    let useLock = false;
+    if (mabLock && mabLock.src && !fromRedis)
+      useLock = true; // a file entry freeradius accepted
+    else if (record && (record.keyid || !mabLock || fromRedis))
+      useLock = false; // fwapc keeps the record on the key in use, also on 2.4G where no Access-Accept comes
+    else if (mabLock && (!fromRedis || mabLock.keyid))
+      useLock = true; // written before src was recorded, or a PPSK key whose record expired while still connected
+    let tagUid = null;
+    let options = { auth: "mab", src: "redis" };
+    if (useLock) {
+      const { tag, userTag, ts, ssid: _ssid, ...rest } = mabLock;
+      tagUid = userTag || tag;
+      options = rest;
+    } else if (record) {
+      tagUid = record.tag;
+      if (record.keyid)
+        options.keyid = record.keyid;
+    }
+    if (dvlanId)
+      options.dvlanId = String(dvlanId);
+    if (tagUid && await this._setDeviceTagByUid(mac, tagUid, ssid, options))
+      return true;
+    // a lock RADIUS no longer backs is undone like a tagless Access-Accept,
+    // by the lock read above since a failed assignment has already cleared the stored one
+    if (mabLock)
+      await this._removeMabAutoGroup(mac, mabLock);
+    return false;
+  }
+
+  // true if the group is applied, or pending discovery
+  async _applyDeviceTag(mac, userTag, ssid, options, desc) {
     const monitorable = await hostManager.getHostAsync(mac);
-    const userTag = tagManager.getTagByRadiusUser(username);
     if (!userTag) {
-      log.info(`skip set device tag ${mac} with username ${username}, user tag not found`);
+      log.info(`skip set device tag ${mac} with ${desc}, user tag not found`);
       if (monitorable) {
         await monitorable.resetAutoGroupAsync();
       }
-      return;
+      return false;
     }
 
     let tagId = userTag.getUniqueId();
     if (userTag.getTagType() == Constants.TAG_TYPE_USER) {
       tagId = userTag.afTag && userTag.afTag.getUniqueId();
+      // the device group outlives its user group, so autoGroup keeps the user group to check too
+      options = Object.assign({}, options, { userTag: userTag.getUniqueId() });
     }
 
     if (!tagId) {
-      log.info(`skip set device tag ${mac} with username ${username}, tag ${tagId} of ${userTag.getTagType()} ${userTag.getUniqueId()} not found`);
+      log.info(`skip set device tag ${mac} with ${desc}, tag ${tagId} of ${userTag.getTagType()} ${userTag.getUniqueId()} not found`);
       if (monitorable) {
         await monitorable.resetAutoGroupAsync();
       }
-      return;
+      return false;
     }
 
     if (!monitorable) {
       log.info(`New device ${mac} set candidate tag to ${tagId}`);
       await hostTool.setWirelessDeviceTagCandidate(mac, String(tagId));
       await hostTool.setWirelessAutoGroup(mac, String(tagId), ssid, options);
-      return;
+      return true;
     }
 
     // cleanup candidate tag
@@ -273,7 +401,7 @@ class FreeRadiusSensor extends Sensor {
       log.debug(`${Constants.POLICY_KEY_WIFI_AUTO_GROUP} is not enabled on device ${mac}`);
       if (monitorable)
         await monitorable.resetAutoGroupAsync();
-      return;
+      return false;
     }
 
     const origPolicy = await monitorable.loadPolicyAsync();
@@ -282,22 +410,161 @@ class FreeRadiusSensor extends Sensor {
     await monitorable.setAutoGroupAsync(tagId, ssid, options);
 
     if (_.isEqual(origPolicy[policyKey], [tagId])) {
-      log.debug(`${mac} already has tag ${username} ${tagId}`);
-      return;
+      log.debug(`${mac} already has tag ${tagId} (${desc})`);
+      return true;
     }
 
     log.info(`set policy of ${mac} ${policyKey}:[${tagId}]`);
     await monitorable.setPolicyAsync(policyKey, [tagId], true);
+    return true;
   }
 
+  // mac no longer in any group's mab list, only undo a group that mab itself assigned
+  async removeMabAutoGroup(mac) {
+    await this._withDeviceTagLock(mac, () => this._removeMabAutoGroup(mac));
+  }
+
+  async _removeMabAutoGroup(mac, autoGroup = null) {
+    await hostTool.deleteWirelessDeviceTagCandidate(mac);
+    const monitorable = await hostManager.getHostAsync(mac);
+    if (!autoGroup)
+      autoGroup = await this._loadAutoGroup(mac, monitorable);
+    if (!autoGroup || autoGroup.auth !== "mab")
+      return;
+    if (!monitorable) {
+      await hostTool.resetWirelessAutoGroup(mac);
+      return;
+    }
+    await monitorable.resetAutoGroupAsync();
+
+    // auto group disabled on this device, keep its group like the assignment path does
+    const wifiAutoGroup = monitorable.getPolicyFast(Constants.POLICY_KEY_WIFI_AUTO_GROUP);
+    if (_.get(wifiAutoGroup, "state") === false) {
+      log.debug(`${Constants.POLICY_KEY_WIFI_AUTO_GROUP} is not enabled on device ${mac}, keep its group`);
+      return;
+    }
+
+    const policyKey = _.get(Constants.TAG_TYPE_MAP, [Constants.TAG_TYPE_GROUP, "policyKey"]);
+    const origPolicy = await monitorable.loadPolicyAsync();
+    if (!_.isEqual((origPolicy[policyKey] || []).map(String), [String(autoGroup.tag)]))
+      return;
+    log.info(`remove policy of ${mac} ${policyKey}:[${autoGroup.tag}]`);
+    await monitorable.setPolicyAsync(policyKey, [], true);
+  }
+
+  _normalizeMac(mac) {
+    if (!_.isString(mac))
+      return null;
+    const hex = mac.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+    if (hex.length != 12)
+      return null;
+    return hex.match(/.{2}/g).join(':');
+  }
+
+  // auth_method mab, or user_name is the mac
+  _isMabEvent(msg, mac) {
+    if (msg.auth_method)
+      return msg.auth_method === "mab";
+    return this._normalizeMac(msg.user_name) === mac;
+  }
+
+  // values of radius_auth_failure are escaped by freeradius %{escape:}, unsafe bytes as =XX
+  _unescapeRadius(value) {
+    if (!_.isString(value))
+      return value;
+    return value.replace(/(?:=[0-9A-F]{2})+/g, m => Buffer.from(m.replace(/=/g, ""), "hex").toString("utf8"));
+  }
+
+  // kept for support reference, OldDataCleanSensor trims it by radius_event config
+  async _saveRadiusEvent(event) {
+    await rclient.zaddAsync(Constants.REDIS_KEY_RADIUS_EVENTS, event.ts, JSON.stringify(event));
+  }
+
+  // false when the same key was recorded in the window
+  _isNewRadiusEvent(key, now = Date.now()) {
+    for (const [k, ts] of radiusEventSeen) {
+      if (now - ts < RADIUS_EVENT_WINDOW && radiusEventSeen.size <= RADIUS_EVENT_SEEN_MAX)
+        break;
+      radiusEventSeen.delete(k);
+    }
+    if (radiusEventSeen.has(key))
+      return false;
+    radiusEventSeen.set(key, now);
+    return true;
+  }
+
+  _recordAuthSuccess(msg, mac, ssid, auth) {
+    const vlan = msg.vlan || msg.vlan_id || "";
+    const tag = msg.tag || msg.filter_id || "";
+    const event = { type: "auth_success", ts: Number(msg.ts) || Math.floor(Date.now() / 1000), mac, auth, user: msg.user_name, ssid, nas: msg.nas_ip, vlan, tag };
+    this._saveRadiusEvent(event).catch((err) => {
+      log.warn("failed to save radius auth success event", err.message);
+    });
+  }
+
+  // debug only: log rejected auth requests
+  processAuthFailure(message) {
+    message = message.trim();
+    if (!message.startsWith("{"))
+      message = "{" + message + "}";
+    try {
+      const msg = _.mapValues(JSON.parse(message), v => this._unescapeRadius(v));
+      const mac = this._normalizeMac(msg.mac) || msg.mac;
+      const authMethod = msg.auth_method || (this._normalizeMac(msg.user_name) === mac ? "mab" : "");
+      const reason = msg.root_reason || msg.reason;
+      if (!this._isNewRadiusEvent(`${mac}|${reason}`))
+        return;
+      log.warn(`radius auth failure, mac ${mac}, auth ${authMethod}, user ${msg.user_name}, ssid ${msg.ssid}, nas ${msg.nas_ip}, reason ${reason}`);
+      const event = { type: "auth_failure", ts: Number(msg.ts) || Math.floor(Date.now() / 1000), mac, auth: authMethod, user: msg.user_name, ssid: msg.ssid, nas: msg.nas_ip, reason };
+      this._saveRadiusEvent(event).catch((err) => {
+        log.warn("failed to save radius auth failure event", err.message);
+      });
+    } catch (err) {
+      log.error("parse radius_auth_failure message error", err.message, message);
+    }
+  }
+
+  // supports both post-auth publish and json authlog fields
   async processAuthEvent(message) {
-    message = "{" + message + "}"
+    message = message.trim();
+    if (!message.startsWith("{"))
+      message = "{" + message + "}"
     log.info("radius auth event", freeradius.mask(message));
     try {
       const msg = JSON.parse(message);
       if (msg) {
-        const mac = msg.mac.replace(/-/g, ':').toUpperCase();
-        await this.setDeviceTag(mac, msg.user_name, msg.ssid, { auth: "dot1x" });
+        const mac = this._normalizeMac(msg.mac || msg.calling_station_id);
+        if (!mac) {
+          log.warn("skip radius auth event, invalid mac", freeradius.mask(message));
+          return;
+        }
+        const ssid = msg.ssid || msg.called_station_ssid;
+        const isMab = this._isMabEvent(msg, mac);
+        if (msg.result && msg.result === "Access-Accept")
+          this._recordAuthSuccess(msg, mac, ssid, isMab ? "mab" : "dot1x");
+        if (isMab) {
+          if (msg.result && msg.result !== "Access-Accept")
+            return;
+          const tagUid = msg.tag || msg.filter_id;
+          const options = { auth: "mab" };
+          const vlan = msg.vlan || msg.vlan_id;
+          if (vlan)
+            options.dvlanId = String(vlan);
+          // a PPSK key's group expires off Wi-Fi like other wifi groups
+          if (msg.keyid)
+            options.keyid = String(msg.keyid);
+          // "redis" (fwapc's record) or a file entry, a record's group goes once fwapc drops the record
+          if (msg.src)
+            options.src = String(msg.src);
+          if (!tagUid) {
+            log.info(`no tag in mab auth event, remove mab auto group of ${mac}`);
+            await this.removeMabAutoGroup(mac);
+            return;
+          }
+          await this.setDeviceTagByUid(mac, tagUid, ssid, options);
+          return;
+        }
+        await this.setDeviceTag(mac, msg.user_name, ssid, { auth: "dot1x" });
       }
     } catch (err) {
       log.error("parse radius_auth_event message error", err.message, message);
@@ -444,8 +711,8 @@ class FreeRadiusSensor extends Sensor {
   async startFreeRadiusServer() {
     try {
       this.processing = true;
-      this.options = await this.loadOptionsAsync();
-      await freeradius.startServer(this._options || {});
+      this._options = await this.loadOptionsAsync();
+      await freeradius.startServer(this._options);
     } catch (err) {
       log.error("failed to start freeradius server", err.message);
     } finally {
@@ -456,8 +723,8 @@ class FreeRadiusSensor extends Sensor {
   async stopFreeRadiusServer() {
     try {
       this.processing = true;
-      this.options = await this.loadOptionsAsync();
-      await freeradius.stopServer(this._options || {});
+      this._options = await this.loadOptionsAsync();
+      await freeradius.stopServer(this._options);
     } catch (err) {
       log.error("failed to stop freeradius server", err.message);
     } finally {
@@ -468,8 +735,8 @@ class FreeRadiusSensor extends Sensor {
   async resetFreeRadiusServer() {
     try {
       this.processing = true;
-      this.options = await this.loadOptionsAsync();
-      await freeradius.resetServer(this._options || {});
+      this._options = await this.loadOptionsAsync();
+      await freeradius.resetServer(this._options);
     } catch (err) {
       log.error("failed to reset freeradius server", err.message);
     } finally {

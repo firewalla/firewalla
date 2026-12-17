@@ -43,6 +43,7 @@ const sem = require('./SensorEventManager.js').getInstance();
 const extensionManager = require('../sensor/ExtensionManager.js')
 const delay = require('../util/util.js').delay;
 const AsyncLock = require('../vendor_lib/async-lock');
+const scheduler = require('../util/scheduler.js');
 const lock = new AsyncLock();
 const mode = require('../net2/Mode.js');
 
@@ -66,6 +67,10 @@ class DataUsageSensor extends Sensor {
         this.dataPlanMinPercentage = this.config.dataPlanMinPercentage || 0.8;
         this.hookFeature();
         this.planJobs = {};
+        // with no args the job keeps at most one reload pending behind the one in progress, so a slow
+        // reload on a busy box no longer queues one more reload per network info reload
+        this.reloadCleanNeeded = false;
+        this.reloadJob = new scheduler.UpdateJob(this._reloadDataUsageAndJobs.bind(this), 0);
         sclient.on("message", async (channel, message) => {
           if (channel === Message.MSG_SYS_TIMEZONE_RELOADED) {
             log.info(`System timezone is reloaded, will reload data usage statistics and jobs ...`, message);
@@ -210,8 +215,8 @@ class DataUsageSensor extends Sensor {
         const downloadKey = `download${mac ? ':' + mac : ''}`;
         const uploadKey = `upload${mac ? ':' + mac : ''}`;
         // latest solt is under accumulation, skip that
-        const downloads = await getHitsAsync(downloadKey, "15minutes", slots + 1);
-        const uploads = await getHitsAsync(uploadKey, "15minutes", slots + 1);
+        const downloads = await getHitsAsync(downloadKey, Constants.TS_GRAN_15MINUTES, slots + 1);
+        const uploads = await getHitsAsync(uploadKey, Constants.TS_GRAN_15MINUTES, slots + 1);
         downloads.pop()
         uploads.pop()
 
@@ -238,10 +243,10 @@ class DataUsageSensor extends Sensor {
         const flows = await this.getSumFlows(mac, begin, end);
         const destNames = flows.map((flow) => flow.aggregationHost).join(',')
         percentage = percentage * 100;
-        const last24HoursDownloadStats = await getHitsAsync(`download:${mac}`, "15minutes", 4 * 24 + 1)
-        const last24HoursUploadStats = await getHitsAsync(`upload:${mac}`, "15minutes", 4 * 24 + 1)
-        const recentlyDownloadStats = await getHitsAsync(`download:${mac}`, "15minutes", 4 * this.smWindow + 1)
-        const recentlyUploadStats = await getHitsAsync(`upload:${mac}`, "15minutes", 4 * this.smWindow + 1)
+        const last24HoursDownloadStats = await getHitsAsync(`download:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * 24 + 1)
+        const last24HoursUploadStats = await getHitsAsync(`upload:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * 24 + 1)
+        const recentlyDownloadStats = await getHitsAsync(`download:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * this.smWindow + 1)
+        const recentlyUploadStats = await getHitsAsync(`upload:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * this.smWindow + 1)
         last24HoursDownloadStats.pop()
         last24HoursUploadStats.pop()
         recentlyDownloadStats.pop()
@@ -364,7 +369,17 @@ class DataUsageSensor extends Sensor {
         return dataPlan
     }
 
+    // a call that finds a reload already pending is merged into it and returns without waiting for it
     async reloadDataUsageAndJobs(clean = false) {
+      if (clean)
+        this.reloadCleanNeeded = true;
+      await this.reloadJob.exec();
+    }
+
+    async _reloadDataUsageAndJobs() {
+      // read and cleared before the run, so a request that comes in during it is kept for the next one
+      const clean = this.reloadCleanNeeded;
+      this.reloadCleanNeeded = false;
       await lock.acquire("LOCK_RELOAD_DATA_USAGE", async () => {
         const dataPlan = await this.getDataPlan();
         const timezone = sysManager.getTimezone();
@@ -434,8 +449,8 @@ class DataUsageSensor extends Sensor {
         const downloadKey = `download`;
         const uploadKey = `upload`;
 
-        const download = await getHitsAsync(`${downloadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, "1day", totalDays);
-        const upload = await getHitsAsync(`${uploadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, "1day", totalDays);
+        const download = await getHitsAsync(`${downloadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, Constants.TS_GRAN_1DAY, totalDays);
+        const upload = await getHitsAsync(`${uploadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, Constants.TS_GRAN_1DAY, totalDays);
         let endIndex = -2;
         const records = [];
         for (const ts of periodTsList) {
