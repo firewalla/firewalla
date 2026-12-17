@@ -109,7 +109,7 @@ create qos_off_set list:set
 create ntp_off_set list:set
 
 create new_dev_network_set list:set
-# devices new-device quarantine has decided about: their MACs, and their per-host IP sets for the
+# devices exempt from the new-device quarantine early block: their MACs, and their per-host IP sets for the
 # destination side. Never flushed here: the previous run's rules stay in the kernel across a FireMain
 # restart and would block every device until the refill
 create new_dev_exempt_mac_set hash:mac

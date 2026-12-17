@@ -36,17 +36,19 @@ class DHCPSensor extends Sensor {
     this.reloadTask = setTimeout(() => {
       this.dhcpDump.start(false, (obj) => {
         if (obj && obj.mac) {
-          // dedup
-          if (this.cache[obj.mac])
+          // dedup, per network: a request on another network is how a device with no address
+          // there is seen to have moved
+          const key = `${obj.mac},${obj.intf_uuid}`;
+          if (this.cache[key])
             return;
 
           // only process DHCP packets from the client, so DHCPOFFER and DHCPACK do not count
           if (obj.mtype !== "DHCPDISCOVER" && obj.mtype !== "DHCPREQUEST")
             return;
 
-          this.cache[obj.mac] = 1;
+          this.cache[key] = 1;
           setTimeout(() => {
-            delete this.cache[obj.mac];
+            delete this.cache[key];
           }, 60 * 1000); // cache for one minute
 
           log.verbose(util.format("New Device Found: %s (%s)", obj.name, obj.mac));
