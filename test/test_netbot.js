@@ -1193,6 +1193,12 @@ describe('test netbot input validation', function() {
   });
 
   describe('VPN internet health settings', function() {
+    for (const autoFallbackOnInternetLoss of ["false", null]) {
+      it(`rejects autoFallbackOnInternetLoss ${JSON.stringify(autoFallbackOnInternetLoss)}`, async() => {
+        await shouldReject(() => cmd('saveVpnProfile', { type: 'openvpn', profileId: 'vpn_1', settings: { autoFallbackOnInternetLoss } }), 400, /^'autoFallbackOnInternetLoss'/);
+      });
+    }
+
     for (const pingTestLossRate of [-1, 100, "30"]) {
       it(`rejects pingTestLossRate ${JSON.stringify(pingTestLossRate)} before saving`, async() => {
         await shouldReject(() => cmd('saveVpnProfile', { type: 'openvpn', profileId: 'vpn_1', settings: { pingTestLossRate } }), 400, /^'pingTestLossRate'/);

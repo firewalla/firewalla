@@ -3589,6 +3589,8 @@ class netBot extends ControllerBot {
         const settings = value.settings || {};
         if (settings.pingTestLossRate !== undefined && VPNClient.normalizePingLossRate(settings.pingTestLossRate) !== settings.pingTestLossRate)
           throw { code: 400, msg: "'pingTestLossRate' should be a number between 0 and 99" };
+        if (settings.autoFallbackOnInternetLoss !== undefined && typeof settings.autoFallbackOnInternetLoss !== "boolean")
+          throw { code: 400, msg: "'autoFallbackOnInternetLoss' should be a boolean" };
         // the domain is queried by the client's DNS test, which runs it in a root shell line
         if (settings.dnsTestDomain && !(_.isString(settings.dnsTestDomain) && validator.isFQDN(settings.dnsTestDomain)))
           throw { code: 400, msg: "'dnsTestDomain' should be a domain name" };

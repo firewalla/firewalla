@@ -4037,44 +4037,26 @@ class PolicyManager2 {
   }
 
   // options.forPBR: when checking an explicit route rule (PBR), skip the "Internet: Direct" gate
-  // since PBR has its own ipset that is always populated regardless of overrideDefaultRoute.
+  // since PBR has its own ipset independent of overrideDefaultRoute.
   async checkVPN(allVpnClients, resultMap, vpnClientId, remoteIpsToCheck, routeType = "hard", options = {}) {
-    let isEnabled = false;
-    let isConnected = false;
-    let isStrictVPN = false;
-    let isDirect = true;
-    let serverSubnets = [];
-
-    if (resultMap.has(vpnClientId)) { // found in resultMap, retrun result directly
-      isEnabled = resultMap[vpnClientId].isEnabled;
-      isConnected = resultMap[vpnClientId].isConnected;
-      isStrictVPN = resultMap[vpnClientId].isStrictVPN;
-      isDirect = resultMap[vpnClientId].isDirect;
-    } else {
-      let vpnClient = VPNClient.getInstance(vpnClientId);
-      if (!vpnClient) {
+    let state = resultMap.get(vpnClientId);
+    if (!state) {
+      const vpnClient = VPNClient.getInstance(vpnClientId);
+      if (!vpnClient)
         return false;
-      }
-      isEnabled = this.isVpnClientEnabled(allVpnClients, vpnClientId);
-      isConnected = await vpnClient.status();
+      const isConnected = await vpnClient.status();
       const settings = await vpnClient.loadSettings();
-      if (settings) {
-        if (settings.strictVPN) {
-          isStrictVPN = true;
-        }
-        if (settings.overrideDefaultRoute) {
-          isDirect = false;
-        }
-        if (settings.serverSubnets && settings.serverSubnets.length > 0) {
-          serverSubnets = settings.serverSubnets;
-        } else {
-          serverSubnets = [];
-        }
-      }
-
-      resultMap[vpnClientId] = { isEnabled: isEnabled, isConnected: isConnected, isStrictVPN: isStrictVPN, isDirect: isDirect, serverSubnets: serverSubnets };
+      state = {
+        vpnClient, isConnected,
+        isEnabled: this.isVpnClientEnabled(allVpnClients, vpnClientId),
+        isStrictVPN: Boolean(settings.strictVPN),
+        isDirect: !settings.overrideDefaultRoute,
+        serverSubnets: Array.isArray(settings.serverSubnets) ? settings.serverSubnets : []
+      };
+      resultMap.set(vpnClientId, state);
     }
 
+    const { isEnabled, isConnected, isStrictVPN, isDirect, serverSubnets } = state;
     if (!isEnabled) {
       return false;
     }
@@ -4086,6 +4068,13 @@ class PolicyManager2 {
       if (routeType == "soft") {
         return false;
       }
+    }
+    // A single lookup can match both Preferred and Static rules for the same client.
+    if (options.forPBR && routeType === "soft") {
+      if (state.preferredAvailable === undefined)
+        state.preferredAvailable = await state.vpnClient.isPreferredRouteAvailable();
+      if (!state.preferredAvailable)
+        return false;
     }
     log.debug(`VPN client ${vpnClientId} is enabled: ${isEnabled}, connected: ${isConnected}, strictVPN: ${isStrictVPN}, direct: ${isDirect}`);
     log.debug(`VPN client ${vpnClientId} server subnets: ${serverSubnets.join(", ")}`);
