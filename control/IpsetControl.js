@@ -29,6 +29,8 @@ const INTERACTIVE_MAX_AGE_MS = 600000;
 // lower bound between spawn attempts, so an ipset that dies on startup does not get
 // forked once per batch
 const INTERACTIVE_RESPAWN_INTERVAL_MS = 5000;
+// how long a recycle waits for the old process to apply its pending lines and exit
+const INTERACTIVE_EXIT_TIMEOUT_MS = 60000;
 
 /**
  * - Queues ipset operations as ipset-restore lines (e.g. "create -! ...", "add -! ...")
@@ -44,6 +46,8 @@ class IpsetControl extends ModuleControl {
     // spawn time of the current process, or of the last attempt if it is gone. Drives
     // both the age based recycle and the respawn interval.
     this.interactiveIpsetStartTs = 0;
+    // set while a recycle waits for the old process to exit
+    this.recycling = null;
     if (f.isMain()) this._initInteractiveIpset();
   }
 
@@ -75,9 +79,26 @@ class IpsetControl extends ModuleControl {
 
   _recycleInteractiveIpset() {
     const previous = this.interactiveIpset;
-    // spawn the replacement first, so retire() sees the old child is no longer current
-    // and treats its exit as expected rather than logging a failure
-    this._initInteractiveIpset();
+    // no longer current, so retire() treats its exit as expected rather than logging a failure
+    this.interactiveIpset = null;
+    // ipset exits only after it applied every line written before quit. The replacement
+    // starts after that, so lines written to it cannot overtake lines still pending here.
+    // _batchWrite waits on this promise.
+    this.recycling = new Promise(resolve => {
+      // sudo runs as root and cannot be signalled from here, so a process that does not
+      // exit in time is left to finish on its own and order is not kept for that one recycle
+      const timer = setTimeout(() => {
+        log.error('Previous interactive ipset has not exited, starting the new one anyway');
+        resolve();
+      }, INTERACTIVE_EXIT_TIMEOUT_MS);
+      previous.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    }).then(() => {
+      this.recycling = null;
+      this._initInteractiveIpset();
+    });
     try {
       previous.stdin.write('quit\n');
       previous.stdin.end(); // in case quit is not honored, EOF still ends it
@@ -103,6 +124,9 @@ class IpsetControl extends ModuleControl {
       log.info('Interactive ipset living > 600s, restarting to avoid potential memory leak');
       this._recycleInteractiveIpset();
     }
+
+    // waiters resume in call order, and each one writes before the next resumes
+    if (this.recycling) await this.recycling;
 
     if (!this.interactiveIpset) {
       if (Date.now() - this.interactiveIpsetStartTs < INTERACTIVE_RESPAWN_INTERVAL_MS)
