@@ -32,7 +32,8 @@ const WAN = '192.168.201.140';
 // lines as conntrack -E -e NEW -o extended prints them
 const LINES = {
   tcp: `    [NEW] ipv4     2 tcp      6 120 SYN_SENT src=${WAN} dst=120.48.56.97 sport=40312 dport=59484 [UNREPLIED] src=120.48.56.97 dst=${WAN} sport=59484 dport=40312`,
-  dns: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=192.168.203.1 sport=36932 dport=53 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=53 dport=36932`,
+  sshReply: `    [NEW] ipv4     2 tcp      6 300 ESTABLISHED src=${WAN} dst=114.55.128.117 sport=22 dport=45563 [UNREPLIED] src=114.55.128.117 dst=${WAN} sport=45563 dport=22`,
+  dns: `    [NEW] ipv4     2 udp     17 30 src=${WAN} dst=192.168.203.1 sport=36932 dport=53 [UNREPLIED] src=192.168.203.1 dst=${WAN} sport=53 dport=36932`,
   ping: `    [NEW] ipv4     2 icmp     1 30 src=${WAN} dst=1.1.1.1 type=8 code=0 id=38340 [UNREPLIED] src=1.1.1.1 dst=${WAN} type=0 code=0 id=38340`,
   vpn: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=117.64.81.64 sport=51820 dport=61240 [UNREPLIED] src=117.64.81.64 dst=${WAN} sport=61240 dport=51820`,
   ntp: `    [NEW] ipv4     2 udp      17 30 src=${WAN} dst=5.161.94.12 sport=123 dport=123 [UNREPLIED] src=5.161.94.12 dst=${WAN} sport=123 dport=123`,
@@ -128,6 +129,11 @@ describe('BoxEgressSensor', function () {
     expect(conn).to.deep.equal({ proto: 'tcp', src: WAN, dst: '120.48.56.97', sport: 40312, dport: 59484 });
     expect(sensor.parseLine(LINES.ipv6).dst).to.equal('2620:2d:4000:1::1123');
     expect(sensor.parseLine('conntrack v1.4.6 (conntrack-tools): 4 flow events have been shown.')).to.be.null;
+  });
+
+  it('leaves out a tcp entry picked up from the middle, like a late reply of sshd to an inbound client', () => {
+    expect(sensor.parseLine(LINES.sshReply)).to.be.null;
+    expect(sensor.parseLine(LINES.dns).proto).to.equal('udp');
   });
 
   it('knows forwarded dns, vpn peers, ntpd and pings by how they look', () => {

@@ -234,8 +234,14 @@ class BoxEgressSensor extends Sensor {
 
   // one conntrack event line as { proto, src, dst, sport, dport }, from its original direction, or null when it is not a new connection
   parseLine(line) {
-    const header = /\[NEW\]\s+ipv[46]\s+\d+\s+(\S+)\s+\d+/.exec(line);
+    // e.g. "[NEW] ipv4 2 tcp 6 120 SYN_SENT src=...": family, protocol and its number, timeout, then the state for tcp
+    const header = /\[NEW\]\s+ipv[46]\s+\d+\s+(\S+)\s+\d+\s+\d+\s+(\S+)/.exec(line);
     if (!header) {
+      return null;
+    }
+    // with nf_conntrack_tcp_loose, a packet of a connection conntrack already forgot, like sshd's late reply to an inbound
+    // client, starts a new entry from the middle with the box as its source; only a SYN the box sent opens a connection
+    if (header[1] === 'tcp' && header[2] !== 'SYN_SENT') {
       return null;
     }
     const conn = { proto: header[1] };
