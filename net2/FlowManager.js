@@ -387,8 +387,8 @@ module.exports = class FlowManager {
             flow.du = o.ts + o.du - flow.ts;
           }
           if (flow.ts > o.ts) {
-            flow.ts = o.ts;
             flow.du = flow.ts + flow.du - o.ts;
+            flow.ts = o.ts;
           }
 
           flow.sp = _.union(flow.sp, o.sp)
@@ -617,15 +617,16 @@ module.exports = class FlowManager {
     return sorted;
   }
 
-  async removeFlowsAll(mac) {
+  // macs: a mac or guid, or an array of them
+  async removeFlowsAll(macs) {
     // flow:http & flow:ssl & stats:day & stats:month seem to be deprecated
 
-    let keys = [
+    const keys = [].concat(macs).flatMap(mac => [
       'flow:conn:in:' + mac,
       'flow:conn:out:' + mac,
       'audit:drop:' + mac,
       'audit:accept:' + mac
-    ];
+    ]);
 
     await rclient.unlinkAsync(keys);
     return;

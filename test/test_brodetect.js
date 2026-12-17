@@ -28,6 +28,8 @@ const intelTool = new IntelTool()
 const DNSTool = require('../net2/DNSTool.js')
 const dnsTool = new DNSTool()
 const rclient = require('../util/redis_manager.js').getRedisClient();
+const Constants = require('../net2/Constants.js');
+const broDetect = require('../net2/BroDetect.js');
 const CategoryUpdater = require('../control/CategoryUpdater.js');
 const categoryUpdater = new CategoryUpdater();
 const DomainTrie = require('../util/DomainTrie.js');
@@ -113,6 +115,38 @@ describe('test process conn data', function(){
     expect(JSON.parse(flows).rpid).to.be.undefined;
   });
 
+  it('should bake the security category onto the flow', async() => {
+    const DestIPFoundHook = require('../hook/DestIPFoundHook.js');
+    const appendNewFlow = DestIPFoundHook.prototype.appendNewFlow;
+    const intf = sysManager.getInterface("eth0");
+    const key = `flow:conn:in:${intf.mac_address.toUpperCase()}`;
+    const newest = async () => JSON.parse((await rclient.zrevrangeAsync(key, 0, 0))[0]);
+    const conn = (dest, port) => `{"ts":${Date.now()/1000},"uid":"CUnitTestIntelCat","id.orig_h":"${intf.ip_address}","id.orig_p":${port},"id.resp_h":"${dest}","id.resp_p":443,"proto":"tcp","service":"ssl","duration":0.3,"orig_bytes":79,"resp_bytes":674,"conn_state":"SF","local_orig":true,"local_resp":false,"missed_bytes":0,"history":"ShADadFf","orig_pkts":6,"orig_ip_bytes":403,"resp_pkts":4,"resp_ip_bytes":890,"orig_l2_addr":"${intf.mac_address}","resp_l2_addr":"00:00:5e:00:53:01"}`;
+    intf.uuid = "fake"
+    sysManager.ipIntfCache.set(intf.ip_address, intf)
+
+    try {
+      // with no conn entry the flow is taken as blocked and not written
+      await conntrack.setConnEntries(intf.ip_address, 57910, "203.0.113.20", "443", "tcp", {proto: 'ssl'}, 600);
+      await conntrack.setConnEntries(intf.ip_address, 57911, "203.0.113.21", "443", "tcp", {proto: 'ssl'}, 600);
+
+      DestIPFoundHook.prototype.appendNewFlow = async () => ({category: 'intel', cc: '["attackpage","phishing"]'});
+      await bro.processConnData(conn('203.0.113.20', 57910), false);
+      let flow = await newest();
+      expect(flow.dh).to.equal('203.0.113.20');
+      expect(intelTool.numberToCategory(flow.c)).to.equal('intel');
+      expect(flow.cc).to.equal('phishing');
+
+      DestIPFoundHook.prototype.appendNewFlow = async () => ({category: 'porn', cc: '["phishing"]'});
+      await bro.processConnData(conn('203.0.113.21', 57911), false);
+      flow = await newest();
+      expect(flow.dh).to.equal('203.0.113.21');
+      expect(flow.cc).to.be.undefined;
+    } finally {
+      DestIPFoundHook.prototype.appendNewFlow = appendNewFlow;
+    }
+  });
+
   it('processHttpData should remove domain info on http connect', async() => {
     const data = '{"ts":1728719301,"uid":"COBkiT1UEOCvOOKzn6","id.orig_h":"192.168.1.100","id.orig_p":50000,"id.resp_h":"192.168.2.1","id.resp_p":8888,"trans_depth":1,"method":"CONNECT","host":"www.random.org","uri":"www.random.org:443","version":"1.1","user_agent":"curl/8.10.1","request_body_len":0,"response_body_len":0,"status_code":200,"status_msg":"OK","tags":[],"proxied":["PROXY-CONNECTION -> Keep-Alive"]}'
     const ip = '192.168.2.1'
@@ -174,4 +208,111 @@ describe('test process conn data', function(){
     });
   });
 
+});
+
+// pure function, no redis, no fixtures - kept outside the describe above whose before()
+// runs fireRouter.waitTillReady()/sysManager.updateAsync(), which this doesn't need
+describe('_isBlockedUDPFlow', () => {
+  it('local flow with bpid marker -> blocked', () => {
+    expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42' }, undefined, true)).to.equal(true);
+  });
+  it('local flow with no conn entry -> not blocked (40bcfbd33 regression guard)', () => {
+    expect(broDetect._isBlockedUDPFlow(null, undefined, true)).to.equal(false);
+  });
+  it('local flow with unrelated conn entry -> not blocked', () => {
+    expect(broDetect._isBlockedUDPFlow({ apid: '7' }, undefined, true)).to.equal(false);
+  });
+  it('bpid sentinel value 0 (number) -> blocked, presence not truthiness', () => {
+    expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: 0 }, undefined, true)).to.equal(true);
+  });
+  it('bpid sentinel value "0" (string, as redis returns) -> blocked, presence not truthiness', () => {
+    expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '0' }, undefined, true)).to.equal(true);
+  });
+  it('non-local flow with bpid marker overrides a stale oIntf -> blocked', () => {
+    expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42', oIntf: 'abcd1234' }, 'abcd1234', false)).to.equal(true);
+  });
+  it('non-local flow, allowed WAN flow with oIntf -> not blocked', () => {
+    expect(broDetect._isBlockedUDPFlow({ oIntf: 'abcd1234' }, 'abcd1234', false)).to.equal(false);
+  });
+  it('non-local flow with no conn entry and no outIntfId -> blocked (legacy fallback)', () => {
+    expect(broDetect._isBlockedUDPFlow(null, undefined, false)).to.equal(true);
+  });
+
+  describe('bpidts aging (stale marker no longer suppresses forever)', () => {
+    it('fresh bpidts within the window -> still blocked', () => {
+      const bpidts = Date.now() / 1000 - 10;
+      expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42', [Constants.REDIS_HKEY_CONN_BPID_TS]: bpidts }, undefined, true)).to.equal(true);
+    });
+    it('local flow, bpidts older than the max age -> marker is stale, falls back to localFlow=false', () => {
+      const bpidts = Date.now() / 1000 - 1000;
+      expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42', [Constants.REDIS_HKEY_CONN_BPID_TS]: bpidts }, undefined, true)).to.equal(false);
+    });
+    it('non-local flow, bpidts older than the max age, oIntf present -> stale marker no longer overrides an allowed flow', () => {
+      const bpidts = Date.now() / 1000 - 1000;
+      expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42', [Constants.REDIS_HKEY_CONN_BPID_TS]: bpidts, oIntf: 'abcd1234' }, 'abcd1234', false)).to.equal(false);
+    });
+    it('non-local flow, bpidts older than the max age, no oIntf -> falls through to the legacy fallback, still blocked', () => {
+      const bpidts = Date.now() / 1000 - 1000;
+      expect(broDetect._isBlockedUDPFlow({ [Constants.REDIS_HKEY_CONN_BPID]: '42', [Constants.REDIS_HKEY_CONN_BPID_TS]: bpidts }, undefined, false)).to.equal(true);
+    });
+  });
+});
+
+describe('processNoticeData port scan device', function () {
+  this.timeout(30000);
+
+  const fc = require('../net2/config.js');
+  const broNotice = require('../extension/bro/BroNotice.js');
+  // documentation addresses, outside every subnet of a box
+  const KNOWN = '2001:db8:6151::10';
+  const UNKNOWN = '2001:db8:6151::20';
+  const TARGET = 'fe80::200:5eff:fe00:5301';
+  let processNotice;
+  let captured;
+
+  function portScan(src, dst) {
+    return JSON.stringify({
+      ts: Date.now() / 1000, note: 'Scan::Port_Scan',
+      msg: `${src} scanned at least 18 unique ports of host ${dst} in 1m6s`,
+      sub: 'remote', src, dst, actions: ['Notice::ACTION_LOG'], suppress_for: 3600.0,
+    });
+  }
+
+  before(async function () {
+    await fireRouter.waitTillReady();
+    await sysManager.updateAsync();
+    if (!fc.isFeatureOn('cyber_security')) this.skip();
+
+    const hosts = await hostManager.getHostsAsync();
+    const host = hosts.find(h => h.o.mac && !sysManager.isMyMac(h.o.mac));
+    if (!host) this.skip();
+    // a device seen on the LAN at an address from a prefix the box no longer has
+    await rclient.hmsetAsync(`host:ip6:${KNOWN}`, { mac: host.o.mac });
+    await rclient.expireAsync(`host:ip6:${KNOWN}`, 120);
+
+    processNotice = broNotice.processNotice;
+    broNotice.processNotice = async (alarm) => { captured = alarm; return null; };
+  });
+
+  after(async function () {
+    if (processNotice) broNotice.processNotice = processNotice;
+    await rclient.unlinkAsync(`host:ip6:${KNOWN}`);
+  });
+
+  beforeEach(() => { captured = null; });
+
+  it('files the alarm under a known device whose address is outside the box subnets', async function () {
+    expect(sysManager.isLocalIP(KNOWN)).to.equal(false);
+    await broDetect.processNoticeData(portScan(KNOWN, TARGET));
+
+    expect(captured['p.device.ip']).to.equal(KNOWN);
+    expect(captured['p.dest.ip']).to.equal(TARGET);
+  });
+
+  it('files the alarm under the target when the scanner is unknown', async function () {
+    await broDetect.processNoticeData(portScan(UNKNOWN, TARGET));
+
+    expect(captured['p.device.ip']).to.equal(TARGET);
+    expect(captured['p.dest.ip']).to.equal(UNKNOWN);
+  });
 });
