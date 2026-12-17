@@ -486,9 +486,10 @@ describe('Test vpnClient link_state_change listener', function() {
   beforeEach(() => {
     hooks = [];
     calls = [];
-    saved = { flush: Ipset.flush, add: Ipset.add, ensure: VPNClient.ensureCreateEnforcementEnv, isFeatureOn: fc.isFeatureOn, hasMember: VirtWanGroup.hasMember };
+    saved = { flush: Ipset.flush, add: Ipset.add, del: Ipset.del, ensure: VPNClient.ensureCreateEnforcementEnv, isFeatureOn: fc.isFeatureOn, hasMember: VirtWanGroup.hasMember };
     Ipset.add = async(name, set) => calls.push(`add ${name} ${set}`);
     Ipset.flush = async(name) => calls.push(`flush ${name}`);
+    Ipset.del = async(name, set) => calls.push(`del ${name} ${set}`);
     VPNClient.ensureCreateEnforcementEnv = async() => {};
     fc.isFeatureOn = () => false; // no alarm, which needs a box
   });
@@ -496,6 +497,7 @@ describe('Test vpnClient link_state_change listener', function() {
     hooks.forEach(h => h.remove());
     Ipset.flush = saved.flush;
     Ipset.add = saved.add;
+    Ipset.del = saved.del;
     VirtWanGroup.hasMember = saved.hasMember;
     VPNClient.ensureCreateEnforcementEnv = saved.ensure;
     fc.isFeatureOn = saved.isFeatureOn;
@@ -509,7 +511,7 @@ describe('Test vpnClient link_state_change listener', function() {
     client.scheduleRestart = () => client.restarts++;
     client.refreshes = 0;
     client._scheduleRefreshRoutes = () => client.refreshes++;
-    for (const name of ['_disableDNSRoute', '_disablePBRDNSRoute'])
+    for (const name of ['_enableDNSRoute', '_disableDNSRoute', '_disablePBRDNSRoute'])
       client[name] = async(mode) => calls.push(`${name} ${mode}`);
     client._resetRouteMarkInRedis = async() => calls.push('_resetRouteMarkInRedis');
     client._enablePBRDNSRoute = async(mode) => calls.push(`_enablePBRDNSRoute ${mode}`);
@@ -517,6 +519,18 @@ describe('Test vpnClient link_state_change listener', function() {
     hooks.push(listeners);
     return listeners.added.link_state_change[0];
   }
+
+  // what the Apply To routes (the hard set) of a client that overrides the default route and has no strictVPN do on a suspension and on a restoration
+  const C = Ipset.CONSTANTS;
+  const applyToSuspended = (client, dns = false) => {
+    const name = VPNClient.getRouteIpsetName(client.profileId);
+    return [`del ${name} ${C.IPSET_MATCH_DNS_PORT_SET}`, `del ${name} ${C.IPSET_MATCH_ALL_SET4}`, `del ${name} ${C.IPSET_MATCH_ALL_SET6}`, '_disableDNSRoute hard'];
+  };
+  const applyToRestored = (client, dns = false) => {
+    const name = VPNClient.getRouteIpsetName(client.profileId);
+    return [dns ? `add ${name} ${C.IPSET_MATCH_DNS_PORT_SET}` : `del ${name} ${C.IPSET_MATCH_DNS_PORT_SET}`,
+      `add ${name} ${C.IPSET_MATCH_ALL_SET4}`, `add ${name} ${C.IPSET_MATCH_ALL_SET6}`, dns ? '_enableDNSRoute hard' : '_disableDNSRoute hard'];
+  };
 
   const state = (client, link, internet) => ({ type: 'link_state_change', profileId: client.profileId, link, internet });
 
@@ -530,13 +544,14 @@ describe('Test vpnClient link_state_change listener', function() {
     expect(client._currentState).to.equal(true);
   });
 
-  it('should suspend only Preferred PBR once and restore both families and DNS', async() => {
+  it('should suspend only Preferred PBR of a client with strictVPN once and restore both families and DNS', async() => {
     const client = newStubClient({ strictVPN: true, routeDNS: false, autoFallbackOnInternetLoss: true });
     const onChange = hook(client);
     const name = VPNClient.getPBRRouteIpsetName(client.profileId, false);
     client._getCachedInternetState = async() => false;
     await onChange(state(client, true, false));
     await onChange(state(client, true, false));
+    // its Apply To routes keep the kill switch
     expect(calls).to.eql([`flush ${name}`, '_disablePBRDNSRoute soft']);
     calls.length = 0;
     await client._syncPreferredRoutes({ refresh: true, rtId: 42 });
@@ -564,7 +579,7 @@ describe('Test vpnClient link_state_change listener', function() {
     const onChange = hook(client);
     VirtWanGroup.hasMember = () => true;
     await onChange(state(client, true, false));
-    expect(calls).to.eql([`flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`, '_disablePBRDNSRoute soft']);
+    expect(calls).to.eql([...applyToSuspended(client), `flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`, '_disablePBRDNSRoute soft']);
     await onChange(state(client, true, true));
     expect(client.refreshes).to.equal(1);
   });
@@ -574,11 +589,50 @@ describe('Test vpnClient link_state_change listener', function() {
     hook(client);
     client._getCachedInternetState = async() => false;
     await client._syncPreferredRoutes({ refresh: true, rtId: 42 });
-    expect(calls).to.have.length(2);
+    expect(calls).to.have.length(6);
     client.settings.autoFallbackOnInternetLoss = false;
     await client._syncPreferredRoutes({ refresh: true, rtId: 42 });
-    expect(calls).to.have.length(5);
+    expect(calls).to.have.length(6 + 4 + 3);
   });
+
+  it('should suspend and restore the Apply To DNS route with the Preferred routes', async() => {
+    const client = newStubClient({ routeDNS: true, autoFallbackOnInternetLoss: true });
+    const onChange = hook(client);
+    await onChange(state(client, true, false));
+    expect(calls.slice(0, 4)).to.eql(applyToSuspended(client));
+    calls.length = 0;
+    await client._syncPreferredRoutes({ internet: true, refresh: true, rtId: 42 });
+    expect(calls.slice(0, 4)).to.eql(applyToRestored(client, true));
+  });
+
+  it('should suspend nothing of the Apply To routes of a Direct client, on a refresh or a live event', async() => {
+    const client = newStubClient({ overrideDefaultRoute: false, routeDNS: true, autoFallbackOnInternetLoss: true });
+    const onChange = hook(client);
+    const name = VPNClient.getRouteIpsetName(client.profileId);
+    const applyTo = () => calls.filter(c => c.includes(` ${name}`) || /^_(en|dis)ableDNSRoute hard$/.test(c));
+    client._getCachedInternetState = async() => false;
+    await onChange(state(client, true, false));
+    expect(applyTo()).to.eql([]);
+    await client._syncPreferredRoutes({ internet: false, refresh: true, rtId: 42 });
+    const suspended = applyTo();
+    calls.length = 0;
+    await client._syncPreferredRoutes({ internet: true, refresh: true, rtId: 42 });
+    expect(suspended).to.eql([
+      `add ${name} ${C.IPSET_MATCH_DNS_PORT_SET}`, `del ${name} ${C.IPSET_MATCH_ALL_SET4}`, `del ${name} ${C.IPSET_MATCH_ALL_SET6}`, '_enableDNSRoute hard'
+    ]);
+    expect(applyTo()).to.eql(suspended);
+  });
+
+  it('should leave the Apply To routes of a client with strictVPN alone and never touch the soft set', async() => {
+    const client = newStubClient({ strictVPN: true, routeDNS: true, autoFallbackOnInternetLoss: true });
+    hook(client);
+    await client._syncPreferredRoutes({ internet: false, refresh: true, rtId: 42 });
+    await client._syncPreferredRoutes({ internet: true, refresh: true, rtId: 42 });
+    expect(calls.filter(c => c.includes(VPNClient.getRouteIpsetName(client.profileId)) || /^_(en|dis)ableDNSRoute /.test(c))).to.eql([]);
+  });
+
+
+
 
   it('should serialize an outage behind a running refresh', async() => {
     const client = newStubClient({ autoFallbackOnInternetLoss: true });
@@ -589,7 +643,8 @@ describe('Test vpnClient link_state_change listener', function() {
     const down = onChange(state(client, true, false));
     release(null);
     await Promise.all([refresh, down]);
-    expect(calls.slice(-2)).to.eql([
+    expect(calls.slice(-6)).to.eql([
+      ...applyToSuspended(client),
       `flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`, '_disablePBRDNSRoute soft'
     ]);
   });
@@ -674,6 +729,10 @@ describe('Test vpnClient link_state_change listener', function() {
     expect([client.internetFailureCount, client.internetSuccessCount, client.internetUnknownCount]).to.eql([0, 1, 0]);
   });
 
+
+
+
+
   describe('side effects of a broken link', () => {
     async function breakLink(settings) {
       const client = newStubClient(settings);
@@ -741,12 +800,49 @@ describe('Test vpnClient Preferred route diagnosis', function() {
         const cache = new Map();
         for (const type of order.concat('soft'))
           expect(await pm.checkVPN(clients, cache, client.profileId, [], type, { forPBR: true })).to.equal(type === 'hard');
-        expect(await pm.checkVPN(clients, cache, client.profileId, [], 'soft')).to.equal(true);
+        // the Apply To devices of a client that routes the Internet follow the same verdict, whatever routeType the policy carries
+        expect(await pm.checkVPN(clients, cache, client.profileId, [])).to.equal(false);
+        expect(await pm.checkVPN(clients, cache, client.profileId, [], 'soft')).to.equal(false);
       }
       expect(reads).to.equal(2);
     } finally {
       VPNClient.getInstance = original;
     }
+  });
+});
+
+describe('Test vpnClient Apply To route diagnosis', function() {
+  const PolicyManager2 = require('../alarm/PolicyManager2.js');
+
+  async function check(settings, internet, routeType, ip = '10.8.0.5') {
+    const pm = Object.create(PolicyManager2.prototype);
+    const client = newStubClient(Object.assign({ autoFallbackOnInternetLoss: true, serverSubnets: ['10.8.0.0/24'] }, settings));
+    const clients = { multiClients: [{ type: 'wireguard', state: true, wireguard: { profileId: client.profileId } }] };
+    client.status = async() => true;
+    client.loadSettings = async() => client.settings;
+    client._getCachedInternetState = async() => internet;
+    const original = VPNClient.getInstance;
+    VPNClient.getInstance = () => client;
+    try {
+      return await pm.checkVPN(clients, new Map(), client.profileId, [ip], routeType);
+    } finally {
+      VPNClient.getInstance = original;
+    }
+  }
+
+  it('should send Apply To devices of a client that lost its internet to the WAN', async() => {
+    // the subnet entries of the hard set stay, so a destination inside serverSubnets is still routed through the VPN
+    expect(await check({}, false)).to.equal(true);
+    expect(await check({}, false, undefined, '198.51.100.8')).to.equal(false);
+    expect(await check({}, true)).to.equal(true);
+    expect(await check({}, true, undefined, '198.51.100.8')).to.equal(true);
+    expect(await check({}, null)).to.equal(true);
+    expect(await check({ autoFallbackOnInternetLoss: false }, false)).to.equal(true);
+  });
+
+  it('should keep the kill switch of a client with strictVPN and a Direct client subnet reachable', async() => {
+    expect(await check({ strictVPN: true }, false)).to.equal(true);
+    expect(await check({ overrideDefaultRoute: false }, false)).to.equal(true);
   });
 });
 

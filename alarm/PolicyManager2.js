@@ -4069,35 +4069,26 @@ class PolicyManager2 {
         return false;
       }
     }
-    // A single lookup can match both Preferred and Static rules for the same client.
-    if (options.forPBR && routeType === "soft") {
+    const inServerSubnets = () => remoteIpsToCheck.some(ip => serverSubnets.some(subnet => {
+      const net4 = new Address4(subnet);
+      const net6 = new Address6(subnet);
+      if (net4.isValid())
+        return new Address4(ip).isValid() && new Address4(ip).isInSubnet(net4);
+      return net6.isValid() && new Address6(ip).isValid() && new Address6(ip).isInSubnet(net6);
+    }));
+    // An Apply To (device, tag or network) policy has no routeType and follows the fallback, unless strictVPN or a Direct client.
+    // Its subnet entries stay during the fallback, so only a PBR rule loses them all.
+    if (options.forPBR ? routeType === "soft" : !isStrictVPN && !isDirect) {
       if (state.preferredAvailable === undefined)
         state.preferredAvailable = await state.vpnClient.isPreferredRouteAvailable();
       if (!state.preferredAvailable)
-        return false;
+        return !options.forPBR && inServerSubnets();
     }
     log.debug(`VPN client ${vpnClientId} is enabled: ${isEnabled}, connected: ${isConnected}, strictVPN: ${isStrictVPN}, direct: ${isDirect}`);
     log.debug(`VPN client ${vpnClientId} server subnets: ${serverSubnets.join(", ")}`);
     log.debug(`Remote IPs to check: ${remoteIpsToCheck.join(", ")}`);
-    if (isDirect && !options.forPBR) { // direct internet access, if remoteIpsToCheck is not in the server subnets, return false
-      if (serverSubnets && serverSubnets.length > 0) {
-        // check if the remote ips are in the server subnets
-        for (const subnet of serverSubnets) {
-          const net4 = new Address4(subnet);
-          const net6 = new Address6(subnet);
-          if (net4.isValid()) {
-            if (remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(net4))) {
-              return true;
-            }
-          } else if (net6.isValid()) {
-            if (remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(net6))) {
-              return true;
-            }
-          }
-        }
-      }
-      return false;
-    }
+    if (isDirect && !options.forPBR) // direct internet access, if remoteIpsToCheck is not in the server subnets, return false
+      return inServerSubnets();
 
     return true;
   }

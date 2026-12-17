@@ -306,6 +306,25 @@ class VPNClient {
     await Ipset.add(name, Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, options);
   }
 
+  // Suspend only the match-all and DNS entries of the hard set, never flush it: it also holds the VPN subnets.
+  // A strict client keeps the set as its kill switch, and a Direct client has nothing to suspend.
+  async _syncApplyToRoutes(rtId, suspend) {
+    if (this.settings.strictVPN)
+      return;
+    const override = Boolean(this.settings.overrideDefaultRoute);
+    const suspended = suspend && override;
+    if (!rtId && !suspended)
+      return;
+    const name = VPNClient.getRouteIpsetName(this.profileId);
+    const options = { skbmark: `0x${Number(rtId).toString(16)}/${routing.MASK_ALL}` };
+    const dns = Boolean(rtId) && !suspended && Boolean(this.settings.routeDNS);
+    const all = Boolean(rtId) && !suspended && override;
+    const entries = [[Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, dns], [Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, all], [Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, all]];
+    for (const [entry, add] of entries)
+      await (add ? Ipset.add(name, entry, options) : Ipset.del(name, entry));
+    await (dns ? this._enableDNSRoute("hard") : this._disableDNSRoute("hard"));
+  }
+
   // A reconnect or settings refresh must not repopulate a suspended Preferred route.
   async _syncPreferredRoutes({ internet, refresh = false, rtId }) {
     await lock.acquire(`VC_PREFERRED_${this.profileId}`, async () => {
@@ -314,17 +333,18 @@ class VPNClient {
         return;
       if (!suspend && !refresh)
         return this._scheduleRefreshRoutes();
-      if (!suspend && !rtId)
-        return this._disablePBRDNSRoute("soft");
 
       // Retry a partial update on the next settled verdict, even if the verdict changes.
       this._preferredRoutesSuspended = null;
+      await this._syncApplyToRoutes(rtId, suspend);
       if (suspend) {
         await this._clearSoftRoutes(true);
-      } else {
+      } else if (rtId) {
         // PBR DNS is independent of routeDNS. Hard PBR belongs to _prepareRoutes.
         await this._populatePBRRouteIpset(false, Number(rtId).toString(16));
         await this._enablePBRDNSRoute("soft");
+      } else {
+        await this._disablePBRDNSRoute("soft");
       }
       this._preferredRoutesSuspended = suspend;
     });
@@ -407,10 +427,6 @@ class VPNClient {
       if (rtId) {
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
         await this._enableDNSRoute("soft");
-        if (!settings.strictVPN) {
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-          await this._enableDNSRoute("hard");
-        }
       }
       if (dnsServers.length > 0) {
         await vpnClientEnforcer.enforceDNSRedirect(this.getInterfaceName(), dnsServers, dnsRedirectChain);
@@ -418,29 +434,27 @@ class VPNClient {
       dnsmasq.scheduleRestartDNSService();
     } else {
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET)
-      if (!settings.strictVPN)
-        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET)
       if (dnsServers.length > 0)
         await vpnClientEnforcer.unenforceDNSRedirect(this.getInterfaceName(), dnsServers, dnsRedirectChain);
-      await this._disableDNSRoute("hard");
       await this._disableDNSRoute("soft");
+      if (settings.strictVPN)
+        await this._disableDNSRoute("hard");
       dnsmasq.scheduleRestartDNSService();
     }
     if (settings.overrideDefaultRoute) {
       if (rtId) {
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-        if (!settings.strictVPN) {
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-        }
       }
     } else {
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
-      await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
-      await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
+      if (settings.strictVPN) {
+        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
+        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
+      }
     }
+    // the hard set entries of a client without strictVPN are written in _syncPreferredRoutes, with the fallback applied
     await this._syncPreferredRoutes({ refresh: true, rtId }).catch(err => {
       log.error(`Failed to refresh Preferred routes for VPN client ${this.profileId}`, err.message);
     });
