@@ -19,6 +19,7 @@ const _ = require('lodash');
 const net = require('net');
 const readline = require('readline');
 const { spawn } = require('child_process');
+const { execFile } = require('child-process-promise');
 
 const log = require('../net2/logger.js')(__filename);
 const Sensor = require('./Sensor.js').Sensor;
@@ -113,7 +114,7 @@ class BoxEgressSensor extends Sensor {
 
     for (const key of Array.from(this.watchers.keys())) {
       if (!wanted.has(key)) {
-        this.stopWatcher(key);
+        await this.stopWatcher(key);
       }
     }
     for (const [key, watch] of wanted) {
@@ -191,7 +192,7 @@ class BoxEgressSensor extends Sensor {
     });
   }
 
-  stopWatcher(key) {
+  async stopWatcher(key) {
     const watcher = this.watchers.get(key);
     this.watchers.delete(key);
     if (!watcher) {
@@ -199,8 +200,11 @@ class BoxEgressSensor extends Sensor {
     }
     log.info(`Stop ${key}`);
     watcher.stopped = true;
-    // the child is sudo, which passes the signal on
-    watcher.child.kill('SIGTERM');
+    // sudo does not pass on a signal from a process in the command's own process group, and FireMain is in it,
+    // so the command under sudo is stopped as root; sudo exits with it
+    await execFile('sudo', ['pkill', '-P', String(watcher.child.pid)]).catch((err) => {
+      log.warn(`Failed to stop ${key}`, err.message);
+    });
   }
 
   // a tcpdump -vv DNS answer, e.g. "q: A? www.github.com. 2/0/0 www.github.com. CNAME github.com., github.com. A 20.172.24.160",
