@@ -23,6 +23,7 @@ const _ = require('lodash');
 
 const Message = require('../../net2/Message.js');
 const VPNClient = require('./VPNClient.js');
+const OvpnConfig = require('./OvpnConfig.js');
 const Promise = require('bluebird');
 Promise.promisifyAll(fs);
 const { exec, execFile } = require('child-process-promise');
@@ -133,15 +134,14 @@ class OpenVPNClient extends VPNClient {
   async _parseProfile(ovpnPath) {
     if (await fs.accessAsync(ovpnPath, fs.constants.R_OK).then(() => {return true;}).catch(() => {return false;})) {
       const content = await fs.readFileAsync(ovpnPath, {encoding: 'utf8'});
-      const lines = content.split("\n");
       this._intfType = "tun";
-      for (let line of lines) {
-        const options = line.split(/\s+/);
-        const option = options[0];
-        switch (option) {
+      for (const entry of OvpnConfig.parse(content).entries) {
+        if (entry.kind !== "option")
+          continue;
+        switch (entry.name) {
           case "dev":
           case "dev-type":
-            const value = options[1];
+            const value = entry.args[0];
             if (value.startsWith("tun"))
               this._intfType = "tun";
             if (value.startsWith("tap"))
@@ -217,15 +217,14 @@ class OpenVPNClient extends VPNClient {
     }
 
     if (version.startsWith("2.3.")) {
-      const lines = content.split("\n");
-      lines.forEach((line) => {
-        const options = line.split(/\s+/);
-        const option = options[0];
-        switch (option) {
+      OvpnConfig.parse(content).entries.forEach((entry) => {
+        if (entry.kind !== "option")
+          return;
+        switch (entry.name) {
           case "compress":
             // OpenVPN 2.3.x does not support 'compress' option
-            if (options.length > 1) {
-              const algorithm = options[1];
+            if (entry.args.length > 0) {
+              const algorithm = entry.args[0];
               if (algorithm !== "lzo") {
                 throw new Error(util.format("Unsupported compress algorithm for OpenVPN 2.3: %s", algorithm));
               } else {
