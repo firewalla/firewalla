@@ -18,7 +18,7 @@ const log = require('../net2/logger.js')(__filename);
 
 const Sensor = require('./Sensor.js').Sensor;
 
-const exec = require('child-process-promise').exec;
+const execFile = require('child-process-promise').execFile;
 const f = require('../net2/Firewalla.js');
 const fc = require('../net2/config.js');
 const extensionManager = require('./ExtensionManager.js')
@@ -317,6 +317,23 @@ class NetworkMonitorSensor extends Sensor {
     return cfgValue;
   }
 
+  // targets and lookup names come from policy and API input, with no shell they only need to stay one non-option argument
+  isPlainArg(value) {
+    return typeof value === 'string' && /^[^-+@\s]\S*$/.test(value);
+  }
+
+  isValidURL(url) {
+    return typeof url === 'string' && /^https?:\/\/\S+$/i.test(url);
+  }
+
+  // a probe exits non-zero on loss or timeout, its output is still used
+  async runProbe(cmd, args) {
+    return execFile(cmd, args).catch((err) => {
+      log.debug(`${cmd} exited with error on ${args[args.length - 1]}:`, err.message);
+      return err;
+    });
+  }
+
   getCfgString(cfg,cfgKey,defValue) {
     let cfgValue = defValue;
     if ( cfgKey in cfg && /\S/.test(cfg[cfgKey]) ) {
@@ -332,6 +349,10 @@ class NetworkMonitorSensor extends Sensor {
     log.debug("config: ", cfg);
     if (cfg.groupTargets && cfg.groupTargets.length >= 1) {
       return this.sampleCombined(MONITOR_PING, target, cfg, opts);
+    }
+    if (!this.isPlainArg(target)) {
+      log.error(`invalid ping target ${target}`);
+      return {status: "ERROR: invalid target", data: {}};
     }
     try {
       const timeNow = Math.floor(Date.now()/1000);
@@ -356,11 +377,13 @@ class NetworkMonitorSensor extends Sensor {
 
         rtid = intf.rtid;
       }
-      const result = await exec(`sudo ping -i ${cfg.sampleTick} ${rtid ? `-m ${rtid}` : ""} -c ${cfg.sampleCount} -W 1 -4 -n ${target}| awk '/time=/ && !/DUP!/ {print $7}' | cut -d= -f2`).catch((err) => {
-        log.error(`ping failed on ${target}:`,err.message);
-        return null;
-      } );
-      const data = (result && result.stdout) ?  result.stdout.trim().split(/\n/).map(e => parseFloat(e)) : [];
+      const args = ["ping", "-i", String(cfg.sampleTick), ...(rtid ? ["-m", String(rtid)] : []), "-c", String(cfg.sampleCount), "-W", "1", "-4", "-n", "--", target];
+      const result = await this.runProbe("sudo", args);
+      const data = [];
+      for (const line of (result && result.stdout || "").split("\n")) {
+        const m = !line.includes("DUP!") && line.match(/time=([\d.]+)/);
+        if (m) data.push(parseFloat(m[1]));
+      }
       return { "status": "OK", "data": await this.recordSampleDataInRedis(MONITOR_PING, target, timeSlot, data, cfg, opts)};
     } catch (err) {
       log.error("failed to sample PING:",err.message);
@@ -374,10 +397,14 @@ class NetworkMonitorSensor extends Sensor {
     if (cfg.groupTargets && cfg.groupTargets.length >= 1) {
       return this.sampleCombined(MONITOR_DNS, target, cfg, opts);
     }
+    cfg.lookupName = this.getCfgString(cfg,'lookupName','github.com');
+    if (!this.isPlainArg(target) || !this.isPlainArg(cfg.lookupName)) {
+      log.error(`invalid dns target ${target} or lookup name ${cfg.lookupName}`);
+      return {status: "ERROR: invalid target or lookupName", data: {}};
+    }
     try {
       const timeNow = Math.floor(Date.now()/1000);
       const timeSlot = ('sampleInterval' in cfg) ?  (timeNow - timeNow % (cfg.sampleInterval)) : timeNow ;
-      cfg.lookupName = this.getCfgString(cfg,'lookupName','github.com');
       cfg.sampleTick = this.getCfgNumber(cfg,'sampleTick',1,1); // dig does not allow timeout less than 1 second
       let data = [];
       cfg.sampleCount = this.getCfgNumber(cfg,'sampleCount',5,1);
@@ -394,12 +421,11 @@ class NetworkMonitorSensor extends Sensor {
         }
       }
       for (let i=0;i<cfg.sampleCount;i++) {
-        const result = await exec(`dig @${target} ${bindIP ? `-b ${bindIP}` : ""} +tries=1 +timeout=${cfg.sampleTick} ${cfg.lookupName} | awk '/Query time:/ {print $4}'`).catch((err) => {
-          log.error(`dig failed on ${target}:`,err.message);
-          return null;
-        } );
-        if (result && result.stdout) {
-          data.push(parseInt(result.stdout.trim()));
+        const args = [`@${target}`, ...(bindIP ? ["-b", bindIP] : []), "+tries=1", `+timeout=${cfg.sampleTick}`, cfg.lookupName];
+        const result = await this.runProbe("dig", args);
+        const m = (result && result.stdout || "").match(/Query time: (\d+)/);
+        if (m) {
+          data.push(parseInt(m[1]));
         }
       }
       return { "status": "OK", "data": await this.recordSampleDataInRedis(MONITOR_DNS, target, timeSlot, data, cfg, opts)};
@@ -457,6 +483,10 @@ class NetworkMonitorSensor extends Sensor {
     if (cfg.groupTargets && cfg.groupTargets.length >= 1) {
       return this.sampleCombined(MONITOR_HTTP, target, cfg, opts);
     }
+    if (!this.isValidURL(target)) {
+      log.error(`invalid http target ${target}`);
+      return {status: "ERROR: invalid target", data: {}};
+    }
     try {
       const timeNow = Math.floor(Date.now()/1000);
       const timeSlot = ('sampleInterval' in cfg) ?  (timeNow - timeNow % (cfg.sampleInterval)) : timeNow ;
@@ -476,11 +506,10 @@ class NetworkMonitorSensor extends Sensor {
       }
       for (let i=0;i<cfg.sampleCount;i++) {
         try {
-          const result = await exec(`curl -sk -m 10 ${bindIP ? `--interface ${bindIP}` : ""} -w '%{time_total}\n' '${target}' | tail -1`).catch((err) => {
-            log.error(`curl failed on ${target}:`,err.message);
-            return null;
-          } );
-          if (result && result.stdout) {
+          // body goes to /dev/null so stdout only holds time_total
+          const args = ["-sk", "-m", "10", ...(bindIP ? ["--interface", bindIP] : []), "-o", "/dev/null", "-w", "%{time_total}\n", target];
+          const result = await this.runProbe("curl", args);
+          if (result && result.stdout && result.stdout.trim()) {
             data.push(parseFloat(result.stdout.trim()));
           }
         } catch (err2) {
