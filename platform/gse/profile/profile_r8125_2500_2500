@@ -47,5 +47,13 @@
       [ "eth0", "txqueuelen", 1000]
   ],
   "tc": [
+  ],
+  "napi_defer_hard_irqs": [
+    [ "eth0", 2 ],
+    [ "eth3", 2 ]
+  ],
+  "gro_flush_timeout": [
+    [ "eth0", 20000 ],
+    [ "eth3", 20000 ]
   ]
 }

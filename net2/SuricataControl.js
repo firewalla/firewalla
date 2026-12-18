@@ -18,7 +18,7 @@
 const log = require("./logger.js")(__filename);
 const f = require('./Firewalla.js')
 
-const { exec } = require('child-process-promise');
+const { exec, execFile } = require('child-process-promise');
 const fs = require('fs');
 const fsp = require('fs').promises;
 const _ = require('lodash');
@@ -54,11 +54,11 @@ class SuricataControl {
   }
 
   async reloadSuricataRules() {
-    await exec(`sudo systemctl reload suricata`).catch((err) => {});
+    await execFile("sudo", ["systemctl", "reload", "suricata"]).catch((err) => {});
   }
 
   async addCronJobs() {
-    await exec(`sudo cp ${f.getFirewallaHome()}/etc/logrotate.d/suricata.logrotate /etc/logrotate.d/suricata`).catch((err) => {
+    await execFile("sudo", ["cp", `${f.getFirewallaHome()}/etc/logrotate.d/suricata.logrotate`, "/etc/logrotate.d/suricata"]).catch((err) => {
       log.error(`Failed to copy suricata logrotate config file to /etc/logrotate.d`, err.message);
     });
     log.info("Adding suricata related cron jobs");
@@ -70,24 +70,24 @@ class SuricataControl {
       && !(FlowEngine.appliedZeekEngine() === 'zssids' && fc.isFeatureOn(Constants.FEATURE_PCAP_ZEEK));
     const crontab = idsOnlyZssids ? 'crontab.zssids-ids' : 'crontab';
     await fsp.symlink(`${f.getFirewallaHome()}/etc/suricata/${crontab}`, `${f.getUserConfigFolder()}/suricata_crontab`).catch((err) => {});
-    await exec(`${f.getFirewallaHome()}/scripts/update_crontab.sh`).catch((err) => {
+    await execFile(`${f.getFirewallaHome()}/scripts/update_crontab.sh`, []).catch((err) => {
       log.error(`Failed to invoke update_crontab.sh`, err.message);
     })
   }
 
   async removeCronJobs() {
-    await exec(`sudo rm -f /etc/logrotate.d/suricata`).catch((err) => {
+    await execFile("sudo", ["rm", "-f", "/etc/logrotate.d/suricata"]).catch((err) => {
       log.error(`Failed to remove suricata logrotate config file from /etc/logrotate.d`, err.message);
     });
     log.info("Removing suricata related cron jobs");
     await fsp.unlink(`${f.getUserConfigFolder()}/suricata_crontab`).catch((err) => {});
-    await exec(`${f.getFirewallaHome()}/scripts/update_crontab.sh`).catch((err) => {
+    await execFile(`${f.getFirewallaHome()}/scripts/update_crontab.sh`, []).catch((err) => {
       log.error(`Failed to invoke update_crontab.sh in removeCronJobs`, err.message);
     });
   }
 
   async cleanupRuntimeConfig() {
-    await exec(`mkdir -p ${f.getRuntimeInfoFolder()}/suricata`).then(() => exec(`rm -rf ${f.getRuntimeInfoFolder()}/suricata/*`)).catch((err) => {
+    await execFile("mkdir", ["-p", `${f.getRuntimeInfoFolder()}/suricata`]).then(() => exec(`rm -rf ${f.getRuntimeInfoFolder()}/suricata/*`)).catch((err) => {
       log.error(`Failed to cleanup suricata runtime config directory`, err.message);
     });
   }
@@ -113,9 +113,11 @@ class SuricataControl {
       }
 
       // Create suricata binary lst file for assets
-      const suricataBinaryPath = `${f.getRuntimeInfoFolder()}/assets/suricata`;
       const suricataBinaryTarPath = `${f.getRuntimeInfoFolder()}/assets/suricata.tar.gz`;
-      const assetsConf = `${suricataBinaryTarPath} /gold/assets/u22/6.5.0-25-generic/suricata.tar.gz 644 ":" "tar xzf ${suricataBinaryTarPath} -C ${f.getRuntimeInfoFolder()}/assets; sudo ln -sfT ${suricataBinaryPath} /usr/bin/suricata; if systemctl is-active suricata; then sudo systemctl restart suricata; fi"`;
+      // suricata-run unpacks and validates the tarball when it launches suricata, so the
+      // hook only restarts a running instance onto the new binary; an inactive one picks
+      // it up whenever the feature next starts it
+      const assetsConf = `${suricataBinaryTarPath} ${platform.getSuricataAssetPath()} 644 ":" "if systemctl is-active suricata; then sudo systemctl restart suricata; fi"`;
       const assetsConfPath = `${f.getExtraAssetsDir()}/assets_suricata.lst`;
       
       await fsp.writeFile(assetsConfPath, assetsConf, {encoding: "utf8"});
@@ -123,8 +125,6 @@ class SuricataControl {
       
       // Update assets using the update_assets.sh script
       await exec(`ASSETSD_PATH=${f.getExtraAssetsDir()} ${f.getFirewallaHome()}/scripts/update_assets.sh`);
-      await exec(`tar xzf ${suricataBinaryTarPath} -C ${f.getRuntimeInfoFolder()}/assets`);
-      await exec(`sudo ln -sfT ${suricataBinaryPath} /usr/bin/suricata`);
       log.info("Updated suricata binary assets");
     } catch(err) {
       log.error("Failed to update suricata binary", err);
@@ -204,7 +204,7 @@ class SuricataControl {
     try {
       this.restarting = true
       log.info('Restarting suricate ...')
-      await exec(`sudo systemctl restart suricata`)
+      await execFile("sudo", ["systemctl", "restart", "suricata"])
       this.restarting = false
       log.info('Restart suricata complete')
     } catch (err) {
@@ -216,7 +216,7 @@ class SuricataControl {
   }
 
   async stop() {
-    await exec(`sudo systemctl stop suricata`).catch((err) => {
+    await execFile("sudo", ["systemctl", "stop", "suricata"]).catch((err) => {
       log.error(`Failed to stop suricata`, err.message);
     });
   }

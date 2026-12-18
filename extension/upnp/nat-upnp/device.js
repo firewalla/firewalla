@@ -68,10 +68,16 @@ Device.prototype.getService= function getService(types, callback) {
       return url.format(uri);
     }
 
+    var controlURL = prefix(s[0].controlURL);
+    // the control URL comes from the device's XML and is posted to, so it must stay on the device
+    if (url.parse(controlURL).hostname !== url.parse(self.description).hostname) {
+      return callback(Error('Service not on the device'));
+    }
+
     callback(null,{
       service: s[0].serviceType,
       SCPDURL: prefix(s[0].SCPDURL),
-      controlURL: prefix(s[0].controlURL)
+      controlURL: controlURL
     });
   });
 };

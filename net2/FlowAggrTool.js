@@ -33,10 +33,15 @@ const MAX_FLOW_PER_SUM = 400
 // cut the per-flow zadd. Seconds.
 const DEVICE_LAST_FLOW_TS_RESOLUTION = 60
 
-// c is the coded category snapshot carried over from flow records, see FlowAggregationSensor
-const COMMON_SUMFLOW_KEYS = [ 'domain', 'port', 'devicePort', 'fd', 'dstMac', 'reason', 'intra', 'c' ]
+// c (coded category) and cc (security category of 'intel') are the snapshot carried over
+// from flow records, see FlowAggregationSensor
+const COMMON_SUMFLOW_KEYS = [ 'domain', 'port', 'devicePort', 'fd', 'dstMac', 'reason', 'intra', 'c', 'cc' ]
 const FLOW_STR_KEYS = COMMON_SUMFLOW_KEYS.concat('destIP')
 const TOPFLOW_KEYS = COMMON_SUMFLOW_KEYS.concat('device')
+// [dimension, fd] of the hourly and 24-hour sumflows of a device, with and without :local
+const SUMFLOW_DEVICE_VARIANTS = [['upload'], ['download'], [null, 'in'], [null, 'out'], ['ipB', 'in'], ['ipB', 'out'], ['dnsB']]
+// hourly sumflows live sumFlowExpireTime (24h) after their last update, plus late flows and margin
+const SUMFLOW_HOURS_KEPT = 27
 
 function toInt(n){ return Math.floor(Number(n)) }
 
@@ -287,69 +292,6 @@ class FlowAggrTool {
     return rclient.zrangeAsync(sumFlowKey, 0, count, 'withscores');
   }
 
-  // return a list of destinations sorted by transfer size desc
-  async getTopSumFlowByKeyAndDestination(key, type, count) {
-    // ZREVRANGEBYSCORE sumflow:B4:0B:44:9F:C1:1A:download:1501075800:1501162200 +inf 0  withscores limit 0 20
-    const destAndScores = await rclient.zrevrangebyscoreAsync(key, '+inf', 0, 'withscores', 'limit', 0, count);
-    const results = {};
-
-    for(let i = 0; i < destAndScores.length; i++) {
-      if(i % 2 === 1) {
-        let payload = destAndScores[i-1];
-        let count = Number(destAndScores[i]);
-        if(payload !== '_' && count !== 0) {
-          try {
-            const json = JSON.parse(payload);
-            const dest = json.destIP || json.domain;
-            const ports = json.port;
-            if(!dest) {
-              continue;
-            }
-            if(results[dest]) {
-              results[dest].count += count
-            } else {
-              results[dest] = { count }
-            }
-
-            // domain is baked into the sumflow member at write time, use it as the host of
-            // the destination IP so callers don't need a separate intel lookup
-            if(json.destIP && json.domain && !results[dest].host) {
-              results[dest].host = json.domain
-            }
-
-            if(ports) {
-              if(results[dest].ports) {
-                Array.prototype.push.apply(results[dest].ports, ports)
-              } else {
-                results[dest].ports = ports
-              }
-            }
-          } catch(err) {
-            log.error("Failed to parse payload: ", err, payload);
-          }
-        }
-      }
-    }
-
-    const array = [];
-    for(const dest in results) {
-      const result = results[dest]
-      if (result.ports) result.ports = _.uniq(result.ports)
-      if (type == 'dnsB') {
-        result.domain = dest
-      } else {
-        result.ip = dest
-      }
-      array.push(result);
-    }
-
-    array.sort(function(a, b) {
-      return a.count - b.count
-    });
-
-    return array;
-  }
-
   async getTopSumFlowByKey(key, count) {
     log.debug('getting top sumflow from key', key, ', count:', count)
 
@@ -379,52 +321,6 @@ class FlowAggrTool {
       }
     }
     return results;
-  }
-
-  // group by activity, ignore individual devices
-  // return a list of categories sorted by time desc
-  async getXYActivitySumFlowByKey(key, xy, count) {
-    // ZREVRANGEBYSCORE sumflow:B4:0B:44:9F:C1:1A:download:1501075800:1501162200 +inf 0  withscores limit 0 20
-    const appAndScores = await rclient.zrevrangebyscoreAsync(key, '+inf', 0, 'withscores', 'limit', 0, count);
-    const results = {};
-
-    for(let i = 0; i < appAndScores.length; i++) {
-      if(i % 2 === 1) {
-        let payload = appAndScores[i-1];
-        let count = Number(appAndScores[i]);
-        if(payload !== '_' && count !== 0) {
-          try {
-            let json = JSON.parse(payload);
-            const key = json[xy];
-            if(!key) {
-              continue;
-            }
-            if(results[key]) {
-              results[key] += count
-            } else {
-              results[key] = count
-            }
-          } catch(err) {
-            log.error("Failed to parse payload: ", payload);
-          }
-        }
-      }
-    }
-
-    let array = [];
-    for(const category in results) {
-      const count = Math.floor(results[category]);
-      if(count < 10) {
-          continue;
-      }
-      array.push({category, count});
-    }
-
-    array.sort(function(a, b) {
-      return a.count - b.count
-    });
-
-    return array;
   }
 
   getTopSumFlow(mac, dimension, begin, end, count) {
@@ -498,26 +394,26 @@ class FlowAggrTool {
     ]);
   }
 
-  async removeAggrFlowsAll(mac) {
-    let keys = [];
+  // per-device sumflows all expire within a day (hourly ones after sumFlowExpireTime, the 24-hour
+  // ones after 24 min), so they are removed by name instead of by a keyspace scan.
+  // ids: macs or guids. Keeps in step with what FlowAggregationSensor writes for a device
+  async removeRecentSumFlows(ids, now = Date.now() / 1000) {
+    const variants = []
+    for (const local of ['', ':local'])
+      for (const [dimension, fd] of SUMFLOW_DEVICE_VARIANTS)
+        variants.push([local, dimension, fd])
 
-    let search = await Promise.all([
-      rclient.scanResults('lastsumflow:' + mac + ':*'),
-      rclient.scanResults('category:host:' + mac + ':*'),
-      rclient.scanResults('app:host:' + mac + ':*'),
-    ])
-
-    keys.push(
-      ... _.flatten(search),
-      'lastcategory:host:' + mac,
-      'lastapp:host:' + mac
-    )
-
-    return Promise.all([
-      rclient.unlinkAsync(keys),
-      this.removeAllFlowKeys(mac),
-      this.removeAllSumFlows(mac),
-    ])
+    for (const id of ids) {
+      const lastKeys = variants.map(([local, dimension, fd]) => 'last' + this.getSumFlowKey(id + local, dimension, null, null, fd))
+      // the 24-hour sumflow each pointer names, older ones expire within its 24 min
+      const pointed = (await rclient.mgetAsync(lastKeys)).filter(k => k && k.startsWith(`sumflow:${id}:`))
+      const keys = lastKeys.concat(pointed)
+      const lastHourEnd = Math.ceil(now / 3600) * 3600
+      for (let end = lastHourEnd; end > now - SUMFLOW_HOURS_KEPT * 3600; end -= 3600)
+        for (const [local, dimension, fd] of variants)
+          keys.push(this.getSumFlowKey(id + local, dimension, end - 3600, end, fd))
+      await rclient.unlinkAsync(keys)
+    }
   }
 
   async recordDeviceLastFlowTs(uid, ts) {

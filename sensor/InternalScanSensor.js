@@ -29,6 +29,7 @@ const bone = require("../lib/Bone.js");
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const cp = require('child_process');
 const execAsync = util.promisify(cp.exec);
+const { execFile } = require('child-process-promise');
 const scanConfigPath = `${firewalla.getHiddenFolder()}/run/scan_config`;
 const f = require('../net2/Firewalla.js');
 const Ranges = require('../util/Ranges.js');
@@ -146,14 +147,21 @@ class InternalScanSensor extends Sensor {
     if (_.has(previousScanResult, "tasks"))
       this.scheduledScanTasks = previousScanResult.tasks || {};
     // set state of previous pending/running tasks to "stopped" on service restart
+    let interruptedTaskFound = false;
     for (const key of Object.keys(this.scheduledScanTasks)) {
       const task = this.scheduledScanTasks[key];
       if (task.state === STATE_QUEUED || task.state === STATE_SCANNING) {
         task.state = STATE_STOPPED;
         task.ets = Date.now() / 1000;
+        interruptedTaskFound = true;
       }
     }
-    await execAsync(`sudo cp ../extension/nmap/scripts/mysql.lua /usr/share/nmap/nselib/`).catch((err) => {});
+    if (interruptedTaskFound) {
+      await this.saveScanTasks().catch((err) => {
+        log.error(`Failed to save interrupted weak password scan tasks as stopped`, err.message);
+      });
+    }
+    await execFile("sudo", ["cp", "../extension/nmap/scripts/mysql.lua", "/usr/share/nmap/nselib/"]).catch((err) => {});
     setInterval(() => {
       this._cleanTasks();
       this.checkRunningStatus();
@@ -305,12 +313,12 @@ class InternalScanSensor extends Sensor {
 }
 
   async killTask(pid) {
-    const children = await execAsync(`pgrep -P ${pid}`).then((result) => result.stdout.trim().split("\n")).catch((err) => null);
+    const children = await execFile("pgrep", ["-P", String(pid)]).then((result) => result.stdout.trim().split("\n")).catch((err) => null);
     if (!_.isEmpty(children)) {
       for (const child of children)
         await this.killTask(child);
     }
-    await execAsync(`sudo kill -SIGINT ${pid}`).catch((err) => {
+    await execFile("sudo", ["kill", "-SIGINT", String(pid)]).catch((err) => {
       log.error(`Failed to kill task pid ${pid}`, err.message);
     });
   }
@@ -414,12 +422,12 @@ class InternalScanSensor extends Sensor {
           const results = await this.nmapGuessPassword(ip, config, hostId);
           if (_.isArray(results)) {
             for (const r of results)
-              weakPasswords.push(Object.assign({}, r, { protocol: config.protocol, port: config.port, serviceName: config.serviceName }));
+              weakPasswords.push(Object.assign({}, r, { protocol: config.protocol, port: config.port, serviceName: config.serviceName, ip }));
           }
         }
       }
     }
-    const result = Object.assign({}, { host: hostId, ts: Date.now() / 1000, result: weakPasswords });
+    const result = Object.assign({}, { host: hostId, ts: Date.now() / 1000, ips, result: weakPasswords });
     await this.saveToRedis(hostId, result);
     await this.setLastCompletedScanTs();
     await lock.acquire(LOCK_TASK_QUEUE, async () => {
@@ -462,17 +470,7 @@ class InternalScanSensor extends Sensor {
    */
   async _emitScanEvent(eventType, labels) {
     log.info(`Fire ${eventType} event`, labels);
-    await era.addActionEvent(eventType, 1, labels);
-    sem.sendEventToFireApi({
-      type: "Event:NewEvent",
-      message: "A new event is generated",
-      event: {
-        "event_type": "action",
-        "action_type": eventType,
-        "action_value": 1,
-        "labels": labels
-      },
-    });
+    await era.addNotifiedActionEvent(eventType, 1, labels);
   }
 
   async addScanStartEvent(key, numOfHosts) {
@@ -848,7 +846,7 @@ class InternalScanSensor extends Sensor {
     const rmFiles = diff.map(file => {return fpath.join(dir, file)});
     log.debug(`rm diff files *${suffix}`, rmFiles);
     for (const filepath of rmFiles) {
-      await execAsync(`rm -f ${filepath}`).catch(err => {log.warn(`fail to rm ${filepath},`, err.stderr)});
+      await execFile("rm", ["-f", filepath]).catch(err => {log.warn(`fail to rm ${filepath},`, err.stderr)});
     }
   }
 
@@ -869,7 +867,7 @@ class InternalScanSensor extends Sensor {
     const filenames = await this._list_suffix_files(dir, suffix);
     const rmFiles = filenames.map(file => {return fpath.join(dir, file)});
     for (const filepath of rmFiles) {
-      await execAsync(`rm -f ${filepath}`).catch(err => {log.warn(`fail to rm ${filepath},`, err.stderr)});
+      await execFile("rm", ["-f", filepath]).catch(err => {log.warn(`fail to rm ${filepath},`, err.stderr)});
     }
   }
 
@@ -1198,7 +1196,7 @@ class InternalScanSensor extends Sensor {
     } else {
       creds = `${username}/${password}`;
     }
-    await execAsync(`rm -f ${credfile}`); // cleanup credfile in case of dirty data
+    await execFile("rm", ["-f", credfile]); // cleanup credfile in case of dirty data
     await fsp.writeFile(credfile, creds);
     if (! await fsp.access(credfile, fs.constants.F_OK).then(() => true).catch((err) => false)) {
         log.warn('fail to write credfile', ipAddr, port, username, credfile);
@@ -1207,9 +1205,9 @@ class InternalScanSensor extends Sensor {
 
     // check file content, skip to improve performance
     if (process.env.FWDEBUG) {
-      const content = await execAsync(`cat ${credfile}`).then((result) => result.stdout.trim()).catch((err) => err.stderr);
+      const content = await execFile("cat", [credfile]).then((result) => result.stdout.trim()).catch((err) => err.stderr);
       if (content != creds) {
-        log.warn(`fail to write credfile, (user/pass=${username}/${password}, file=${content}, path ${credfile}`);
+        log.warn(`fail to write credfile for user ${username}, path ${credfile}`);
       }
     }
 
@@ -1223,12 +1221,12 @@ class InternalScanSensor extends Sensor {
     const cmd = `sudo nmap -n -p ${port} --script ${scriptName} --script-args unpwdb.timelimit=10s,brute.mode=creds,brute.credfile=${credfile} ${ipAddr} | grep "Valid credentials" | wc -l`
     const result = await execAsync(cmd);
     if (result.stderr) {
-      log.warn(`fail to running command: ${cmd} (user/pass=${username}/${password}), err: ${result.stderr}`);
+      log.warn(`fail to running command: ${cmd} (user ${username}), err: ${result.stderr}`);
       return true;
     }
 
-    await execAsync(`rm -f ${credfile}`); // cleanup credfile after finished
-    log.info(`[httpbruteCreds] Running command: ${cmd} (user/pass=${username}/${password})`);
+    await execFile("rm", ["-f", credfile]); // cleanup credfile after finished
+    log.info(`[httpbruteCreds] Running command: ${cmd} (user ${username})`);
     return  result.stdout.trim() == "1"
   }
 }
