@@ -64,7 +64,8 @@ const l2 = require('../util/Layer2.js');
 const CategoryUpdater = require('../control/CategoryUpdater.js')
 const categoryUpdater = new CategoryUpdater()
 
-const timeSeries = require("../util/TimeSeries.js").getTimeSeries()
+const { getTimeSeries, STATS_GRANULARITIES } = require("../util/TimeSeries.js")
+const timeSeries = getTimeSeries()
 
 const FlowAggrTool = require('./FlowAggrTool')
 const flowAggrTool = new FlowAggrTool()
@@ -77,6 +78,10 @@ const APP_MAP_SIZE = 1000;
 const SIG_MAP_SIZE = 1000;
 const PROXY_CONN_SIZE = 100;
 const DNS_CACHE_SIZE = 100;
+// max age (seconds) of a bpid block marker, checked against its own write time (bpidts) rather
+// than the conn hash's TTL, which slides forward on every read and would otherwise let a stale
+// marker suppress a flow indefinitely
+const BLOCK_MARKER_MAX_AGE = 600;
 
 const httpFlow = require('../extension/flow/HttpFlow.js');
 const NetworkProfileManager = require('./NetworkProfileManager.js')
@@ -88,9 +93,12 @@ const { getUniqueTs, extractIP } = require('./FlowUtil.js')
 
 const LRU = require('lru-cache');
 const Constants = require('./Constants.js');
+// per-WAN usage is only read by the data plan, which sums daily buckets
+const WAN_GRANULARITIES = [Constants.TS_GRAN_1DAY]
 const FireRouter = require('./FireRouter.js');
 const DestIPFoundHook = require('../hook/DestIPFoundHook.js');
 const destIPFoundHook = new DestIPFoundHook();
+destIPFoundHook.setConfig(_.get(fc.getConfig(), 'hooks.DestIPFoundHook', {}));
 
 const TYPE_MAC = "mac";
 const TYPE_VPN = "vpn";
@@ -132,7 +140,7 @@ class BroDetect {
   initWatchers() {
     const watchers = {
       "intelLog": [config.intel.path, this.processIntelData],
-      "noticeLog": [config.notice.path, this.processNoticeData],
+      "noticeLog": [config.notice.path, this.processNoticeData, 5000], // wait 5 seconds for ssl.log to cache the conn host and cert failure
       "dnsLog": [config.dns.path, this.processDnsData],
       "httpLog": [config.http.path, this.processHttpData],
       "sslLog": [config.ssl.path, this.processSslData],
@@ -156,6 +164,8 @@ class BroDetect {
     log.info('Initializing BroDetect')
     if (!firewalla.isMain() && !firewalla.isTest())
       return;
+    if (firewalla.isMain()) // no cloud fetch from test runs
+      broNotice.startIssuerListLoaders().catch(err => log.error("Failed to load invalid cert issuer lists", err.message));
     this.appmap = new LRU({max: APP_MAP_SIZE, maxAge: 10800 * 1000});
     this.sigmap = new LRU({max: SIG_MAP_SIZE, maxAge: 10800 * 1000});
     this.proxyConn = new LRU({max: PROXY_CONN_SIZE, maxAge: 60 * 1000});
@@ -347,7 +357,7 @@ class BroDetect {
         // adds uid to ignore list, related af will be removed later on saving conn log, or on flow stash rotation
         // won't be querying redis for written flows here as the cost is probably too much for this feature
         // it's possible that conn log goes to the next flowstash but we're just ingoring it for now
-        const key = `$(obj['id.orig_h']}:${ip}`
+        const key = `${obj['id.orig_h']}:${ip}`
         if (!this.flowstash.conn.ignore[key]) {
           this.flowstash.conn.ignore[key] = new Set()
         }
@@ -519,7 +529,7 @@ class BroDetect {
         this.recordDeviceHeartbeat(localMac, dnsFlow.ts, dnsFlow.sh, localFam)
       }
 
-      if (!this.isMonitoring(intfInfo, monitorable) || !this.isDNSCacheOn(intfInfo, monitorable)) {
+      if (!hostTool.isMonitoring(monitorable, intfInfo && intfInfo.uuid) || !this.isDNSCacheOn(intfInfo, monitorable)) {
         return;
       }
 
@@ -532,7 +542,12 @@ class BroDetect {
         return
       }
 
+      // a line without orig_l2_addr gets its MAC from the IP above, its device and groups apply too
+      if (!monitorable) monitorable = hostManager.getHostFastByMAC(localMac)
       const tags = await hostTool.getTags(monitorable, intfInfo && intfInfo.uuid)
+      // v6 link-local addresses have no interface by IP
+      const intfUUID = intfInfo && intfInfo.uuid || monitorable && monitorable.getNicUUID()
+      if (!await hostTool.isRecordingOn(monitorable, intfUUID, tags)) return
       Object.assign(dnsFlow, tags)
 
       this.recordTraffic({ dns: 1 }, localMac);
@@ -572,7 +587,7 @@ class BroDetect {
     if (!(obj["id.orig_h"] && obj.answers && obj.answers.length && obj.query && obj.query.length))
       return
 
-    if (sysManager.isSearchDomain(obj.query) || sysManager.isLocalDomain(obj.query)) return
+    if (sysManager.isLocalOrSearchDomain(obj.query)) return
 
     await this.saveDNSFlow(obj)
 
@@ -604,7 +619,7 @@ class BroDetect {
           if (domains.length == 0)
             return;
           for (const domain of domains) {
-            if (sysManager.isLocalDomain(domain) || sysManager.isSearchDomain(domain))
+            if (sysManager.isLocalOrSearchDomain(domain))
               continue;
             await dnsTool.addReverseDns(domain, [address]);
             await dnsTool.addDns(address, domain, config.dns.expires);
@@ -623,10 +638,11 @@ class BroDetect {
         // always sets conntrack so we keep the latest domain ip mapping
         const answers = obj['answers'].filter(answer => !firewalla.isReservedBlockingIP(answer) && net.isIP(answer));
         const query = formulateHostname(obj['query']);
+        // l2 addr is added to dns.log in dns-mac-logging.zeek
+        const clientKey = conntrack.getDNSClientKey(obj["orig_l2_addr"], obj["id.orig_h"]);
         for (const answer of answers) {
-          // l2 addr is added to dns.log in dns-mac-logging.zeek
           await conntrack.setConnEntries(
-            obj["orig_l2_addr"] ? obj["orig_l2_addr"].toUpperCase() : obj["id.orig_h"], "", answer, "", "dns",
+            clientKey, "", answer, "", "dns",
             {proto: "dns", ip: answer, host: query.toLowerCase()}, 600
           );
         }
@@ -636,7 +652,7 @@ class BroDetect {
         const cnames = obj['answers']
           .filter(answer => !net.isIP(answer) && isDomainValid(answer)).map(answer => formulateHostname(answer));
 
-        if (sysManager.isSearchDomain(query) || sysManager.isLocalDomain(query))
+        if (sysManager.isLocalOrSearchDomain(query))
           return;
         // record reverse dns as well for future reverse lookup
         await dnsTool.addReverseDns(query, answers);
@@ -687,25 +703,6 @@ class BroDetect {
     2016-05-27T06:00:34.110Z - debug: Conn:Save 0=flow:conn:in:192.168.2.232, 1=1464328691.497809, 2={"ts":1464328691.497809,"uid":"C3Lb6y27y6fEbngara","id.orig_h":"192.168.2.232","id.orig_p":58137,"id.resp_h":"216.58.194.194","id.resp_p":443,"proto":"tcp","service":"ssl","duration":136.54717,"orig_bytes":1071,"resp_bytes":5315,"conn_state":"SF","local_orig":true,"local_resp":false,"missed_bytes":0,"history":"ShADadFf","orig_pkts":48,"orig_ip_bytes":4710,"resp_pkts":34,"resp_ip_bytes":12414,"tunnel_parents":[]}
   */
 
-  // assuming identity is pre-checked and result is passed
-  isMonitoring(intf, monitorable) {
-    if (!hostManager.isMonitoring())
-      return false;
-
-    if (monitorable && !monitorable.isMonitoring())
-      return false
-
-    if (intf) {
-      const uuid = intf && intf.uuid;
-      const networkProfile = NetworkProfileManager.getNetworkProfile(uuid);
-      if (networkProfile && !networkProfile.isMonitoring()) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
   isDNSCacheOn(intf, monitorable) {
     let policy = _.get(monitorable, 'policy.dnsmasq.dnsCaching', undefined)
     if (policy !== undefined)
@@ -722,14 +719,16 @@ class BroDetect {
     return (monitorable && monitorable.constructor || Monitorable).defaultPolicy().dnsmasq.dnsCaching;
   }
 
-  isConnFlowValid(intf, monitorable) {
+  // groups are only checked when tags are given, as computing them costs more
+  async isConnFlowValid(intf, monitorable, tags) {
     let m = mode.getSetupModeSync()
     if (!m) {
       return true               // by default, always consider as valid
     }
 
     // ignore any devices' traffic who is set to monitoring off
-    return this.isMonitoring(intf, monitorable)
+    if (!tags) return hostTool.isMonitoring(monitorable, intf && intf.uuid)
+    return hostTool.isRecordingOn(monitorable, intf && intf.uuid, tags)
   }
 
   // Decide whether a same-network local flow should be dropped.
@@ -775,6 +774,25 @@ class BroDetect {
       this.sameNetworkFlowDedup.set(flowKey, source);
     }
     return false;
+  }
+
+  // decide whether a uni-directional UDP flow was blocked, from the conn entry ACLAuditLogPlugin/APCMsgSensor write on block
+  _isBlockedUDPFlow(connEntry, outIntfId, localFlow) {
+    // explicit block marker from the audit/AP path, works for local and internet flows alike.
+    // Age it off its own write time (bpidts), not the hash's TTL: getConnEntries refreshes the
+    // whole hash's TTL on every read, so without an independent write timestamp a marker that's
+    // merely being read (because the flow is still uni-directional) would never expire even after
+    // the rule that caused it is long gone.
+    if (connEntry && _.has(connEntry, Constants.REDIS_HKEY_CONN_BPID)) {
+      const bpidTs = Number(connEntry[Constants.REDIS_HKEY_CONN_BPID_TS])
+      if (!bpidTs || Date.now() / 1000 - bpidTs <= BLOCK_MARKER_MAX_AGE) return true
+      // marker is stale - fall through to the same logic as if no marker were present
+    }
+    // local flows never get a conn entry from the A=C accept log, so absence means nothing here.
+    // Treating it as blocked drops legitimate uni-directional local UDP (see 40bcfbd33)
+    if (localFlow) return false
+    // legacy heuristic for internet-bound flows: an allowed flow gets oIntf from the A=C log
+    return !outIntfId
   }
 
   async validateConnData(obj) {
@@ -1113,10 +1131,19 @@ class BroDetect {
       }
 
       const isIdentityIntf = this.isIdentityLAN(intfInfo)
+      const isDstIdentityIntf = this.isIdentityLAN(dstIntfInfo)
 
       // local flow will be recorded twice on two different interfaces by zeek, only count the ingress flow on one interface
       // TODO: this condition check does not cover the case if both ends are VPN devices, but this rarely happens
-      if (localFlow && !reverseLocal && (origMac && sysManager.isMyMac(origMac) || isIdentityIntf && respMac))
+      if (
+        localFlow &&
+        !reverseLocal &&
+        (
+          (origMac && sysManager.isMyMac(origMac)) ||                         // egress copy, source MAC rewritten to the box
+          (isIdentityIntf && respMac) ||                                      // VPN -> LAN, egress copy on the LAN side
+          (!isIdentityIntf && isDstIdentityIntf && !origMac && !respMac)      // LAN -> VPN, egress copy on the tunnel has no MAC
+        )
+      )
         return;
 
       let localType = TYPE_MAC;
@@ -1165,7 +1192,7 @@ class BroDetect {
         intfInfo = sysManager.getInterfaceViaUUID(monitorable && monitorable.o.intf);
       }
 
-      if (!this.isConnFlowValid(intfInfo, monitorable))
+      if (!await this.isConnFlowValid(intfInfo, monitorable))
         return;
 
       if (obj.proto === "udp" && accounting.isBlockedDevice(localMac)) {
@@ -1268,7 +1295,6 @@ class BroDetect {
       let dstMonitorable = null;
       let dstRealLocal = null
       if (localFlow) {
-        const isDstIdentityIntf = this.isIdentityLAN(dstIntfInfo)
         if (isDstIdentityIntf) {
           dstMonitorable = await this.waitAndGetIdentity(dhost);
           if (dstMonitorable) {
@@ -1321,14 +1347,14 @@ class BroDetect {
           return
         }
 
-        // zeek records inter-network local flow multiple times, on each involving interface that zeek listens to
-        // only bridge mode or integrated APs are considered here, as router mode duplicates are dropped earlier
+        // zeek records local flow multiple times, on each involving interface that zeek listens to
         // if source is a VPN client, IP is NATed on the other interface and zeek sees it from Firewalla itself thus dropped already
         // don't drop in this case. also connection going to VPN client is not possible in bridge mode
-        if (!reverseLocal && !isIdentityIntf && (await sysManager.isBridgeMode() || await platform.hasIntegratedAPAssets())) {
+        if (!reverseLocal && !isIdentityIntf) {
           const pcapZeekPlugin = sl.getSensor("PcapZeekPlugin");
 
-          if (pcapZeekPlugin.listenOnParentIntf) {
+          // on physical ports, same-network traffic between two ports is captured on both, in router mode too
+          if (pcapZeekPlugin && pcapZeekPlugin.listenOnParentIntf) {
             // there's duplicated logs for local flows, and the duplicates are almost identical.
             // by removing zeek worker on port connecting gateway, we could be getting 1-2 logs, depending on how many zeek worker sees the traffic
             // there's no way to know from the a single log whether a duplicate exists, so a short lived cached is used for dedup here
@@ -1338,7 +1364,7 @@ class BroDetect {
               return
             }
             this.bridgeLocalFlow.set(key, true)
-          } else if (dstIntfInfo.gatewayMac == localMac) { 
+          } else if (dstIntfInfo.gatewayMac == localMac && (await sysManager.isBridgeMode() || await platform.hasIntegratedAPAssets())) {
             // drop log captured on dst interface
             log.verbose("Drop duplicated bridge traffic on dst interface: ", lhost, dhost);
             return
@@ -1425,6 +1451,10 @@ class BroDetect {
       
       const tags = await hostTool.getTags(monitorable, intfInfo && intfInfo.uuid)
       const dstTags = await hostTool.getTags(dstMonitorable, dstIntfInfo && dstIntfInfo.uuid)
+      // either end unmonitored drops the flow, the reverse pass of a local flow checks both ends too
+      if (!await this.isConnFlowValid(intfInfo, monitorable, tags)
+        || localFlow && !await this.isConnFlowValid(dstIntfInfo, dstMonitorable, dstTags))
+        return
       Object.assign(tmpspec, tags)
       if (Object.keys(dstTags).length) tmpspec.dstTags = dstTags;
 
@@ -1434,12 +1464,11 @@ class BroDetect {
         tmpspec.rl = extractIP(realLocal);
 
       // might be blocked UDP packets, checking conntrack
-      // blocked connections don't leave a trace in conntrack
-      if (tmpspec.pr == 'udp' && (tmpspec.ob == 0 || tmpspec.rb == 0) && !localFlow) {
-        if (!outIntfId) {
-          log.debug('Dropping blocked UDP', JSON.stringify(tmpspec))
-          return
-        }
+      // ACLAuditLogPlugin/APCMsgSensor write bpid on the conn entry when a UDP packet is dropped
+      if (tmpspec.pr == 'udp' && (tmpspec.ob == 0 || tmpspec.rb == 0)
+        && this._isBlockedUDPFlow(connEntry, outIntfId, localFlow)) {
+        log.verbose('Dropping blocked UDP', JSON.stringify(tmpspec))
+        return
       }
 
       const sigs = this.getConnSignatures(uid);
@@ -1451,7 +1480,9 @@ class BroDetect {
       const ipPairKey = `${orig}:${resp}`
       if (!this.flowstash.conn.ignore[ipPairKey] || !this.flowstash.conn.ignore[ipPairKey].has(uid)) {
         afobj = this.withdrawAppMap(orig, obj['id.orig_p'], resp, obj['id.resp_p'], long || this.activeLongConns.has(obj.uid)) || connEntry;
-        if (!afobj || !afobj.host) {
+        // only use information in app map for outbound flow, af describes remote site
+        const afApplicable = flowdir === "in" || localFlow
+        if ((!afobj || !afobj.host) && afApplicable) {
           // use recent DNS lookup records from this IP as a fallback to parse application level info
           const srcKey = (flowdir == 'in' ? localMac : dstMac) || orig
           afobj = await conntrack.getConnEntries(srcKey, "", resp, "", "dns", 600);
@@ -1460,8 +1491,7 @@ class BroDetect {
             await conntrack.setConnEntries(orig, obj["id.orig_p"], resp, obj["id.resp_p"], obj.proto, afobj, 600);
         }
 
-        // only use information in app map for outbound flow, af describes remote site
-        if (afobj && afobj.host && (flowdir === "in" || localFlow)) {
+        if (afobj && afobj.host && afApplicable) {
           if (!tmpspec.af) tmpspec.af = {}
           tmpspec.af[afobj.host] = _.pick(afobj, ["proto"]);
           afhost = afobj.host
@@ -1576,9 +1606,12 @@ class BroDetect {
           // resolves null (without blocking) when the enrich backlog is saturated
           const intel = await destIPFoundHook.appendNewFlow(enrichFlow, true);
           if (intel) {
-            // compact keys to save memory: c = category (coded)
+            // compact keys to save memory: c = category (coded), cc = security category of 'intel'
             if (intel.category)
               tmpspec.c = await intelTool.categoryToNumber(intel.category);
+            const cc = intelTool.getIntelCategory(intel);
+            if (cc)
+              tmpspec.cc = cc;
             // per-flow app is deprecated by app time usage, which accounts app activity
             // by domain with its own dedicated config
             // if (intel.app)
@@ -1802,10 +1835,13 @@ class BroDetect {
         return
       }
 
-      // do not process ssl log that does not pass the certificate validation
-      if (obj["validation_status"] && obj["validation_status"] !== "ok")
-        return;
       let dst = obj["id.resp_h"];
+      // do not process ssl log that does not pass the certificate validation, only keep why it failed
+      if (obj["validation_status"] && obj["validation_status"] !== "ok") {
+        if (!firewalla.isReservedBlockingIP(dst))
+          await this.saveCertValidationFailure(obj);
+        return;
+      }
       if (firewalla.isReservedBlockingIP(dst))
         return;
       if (obj['server_name']) {
@@ -1903,7 +1939,7 @@ class BroDetect {
         data[Constants.REDIS_HKEY_CONN_HOST] = appCacheObj.host;
         data.proto = "ssl";
         data.ip = dst;
-        await conntrack.setConnEntries(obj["id.orig_h"], obj["id.orig_p"], obj["id.resp_h"], obj["id.resp_p"], "tcp", data, 600);
+        await conntrack.setConnEntries(obj["id.orig_h"], obj["id.orig_p"], obj["id.resp_h"], obj["id.resp_p"], obj.proto || "tcp", data, 600);
         this.depositeAppMap(obj["id.orig_h"], obj["id.orig_p"], obj["id.resp_h"], obj["id.resp_p"], appCacheObj);
       }
       /* this piece of code uses http to map dns */
@@ -1914,6 +1950,38 @@ class BroDetect {
     } catch (e) {
       log.error("SSL:Error Unable to save", e, data);
     }
+  }
+
+  // fields from ssl-cert-chain.zeek, merged into the conn entry of the failed handshake, next to the SNI cached at
+  // ClientHello. per connection, so another failing site on the same ip can't overwrite it before the notice is read
+  async saveCertValidationFailure(obj) {
+    if (!obj.cert_chain_issuers) return;
+    if (!obj["id.orig_h"] || !obj["id.orig_p"] || !obj["id.resp_h"] || !obj["id.resp_p"]) return;
+    const fps = obj.cert_chain_fps || [];
+    const notBefore = obj.cert_chain_not_valid_before || [];
+    const notAfter = obj.cert_chain_not_valid_after || [];
+    // one object per cert on the verification path, leaf first, ending with the store root when found.
+    // Each cert's issuer is the next one's subject; when the path stops short of a store root, the CA that wasn't
+    // found ends it as a subject-only entry, with no cert data. DNs as objects, easier for the app than RFC 2253 strings
+    const issuers = obj.cert_chain_issuers;
+    const subjects = obj.cert_chain_subjects || [];
+    const chain = fps.map((fp, i) => ({
+      fp, subject: subjects[i] != null ? intelTool.parseDN(subjects[i]) : undefined, not_valid_before: notBefore[i], not_valid_after: notAfter[i]
+    }));
+    const top = chain.length - 1;
+    if (top >= 0 && top < issuers.length && issuers[top] !== subjects[top])
+      chain.push({ subject: intelTool.parseDN(issuers[top]) });
+    // culprit fields are always written, empty when unknown: the merge keeps a field it isn't given, and a reused
+    // connection tuple must not carry an earlier failure's culprit
+    const data = { validation_status: obj.validation_status, cert_chain: JSON.stringify(chain), validation_failed_issuer: "", validation_failed_issuer_dn: "", validation_failed_fp: "" };
+    // the first failed cert is enough to tell which CA broke the chain
+    if (obj.validation_failed_certs) {
+      data.validation_failed_issuer = JSON.stringify(intelTool.parseDN(obj.validation_failed_issuers[0]));
+      // as zeek logged it, a stable string to mute the CA by
+      data.validation_failed_issuer_dn = obj.validation_failed_issuers[0];
+      data.validation_failed_fp = fps[obj.validation_failed_certs[0]] || "";
+    }
+    await conntrack.setConnEntries(obj["id.orig_h"], obj["id.orig_p"], obj["id.resp_h"], obj["id.resp_p"], "tcp", data, 600);
   }
 
   processX509Data(data) {
@@ -2031,8 +2099,9 @@ class BroDetect {
         lh = lh || "0.0.0.0";
         dh = dh || "0.0.0.0";
 
-        // make sure lh points to local device
-        if (lh && !sysManager.isLocalIP(lh)) {
+        // make sure lh points to local device, a known device whose address is outside the box's
+        // subnets counts as local so the alarm is filed under it
+        if (lh && !sysManager.isLocalIP(lh) && !await hostTool.getMacEntryByIPRecord(lh)) {
           let tmp = lh;
           lh = dh;
           dh = tmp;
@@ -2049,8 +2118,16 @@ class BroDetect {
         });
 
         alarm = await broNotice.processNotice(alarm, obj);
+        if (!alarm) return;
 
-        alarm && am2.enqueueAlarm(alarm);
+        // after processNotice, which may file the alarm under another device; lets a network-scoped rule mute it
+        const deviceIP = alarm["p.device.ip"];
+        const monitorable = await hostManager.getIdentityOrHost(deviceIP).catch(() => null); // the alarm still goes out without it
+        const intf = monitorable && monitorable.getNicUUID() || _.get(sysManager.getInterfaceViaIP(deviceIP), 'uuid');
+        if (intf) alarm["p.intf.id"] = intf;
+        if (!await hostTool.isRecordingOn(monitorable, intf)) return;
+
+        am2.enqueueAlarm(alarm);
       }
     } catch (e) {
       log.error("Notice:Error Unable to save", e, data);
@@ -2172,9 +2249,9 @@ class BroDetect {
     if (isRouterMode) {
       for (const uuid of Object.keys(wanTraffic)) {
         if (wanTraffic[uuid].rxBytes)
-          timeSeries.recordHit(`download:wan:${uuid}`, lastTS, wanTraffic[uuid].rxBytes)
+          timeSeries.recordHit(`download:wan:${uuid}`, lastTS, wanTraffic[uuid].rxBytes, undefined, WAN_GRANULARITIES)
         if (wanTraffic[uuid].txBytes)
-          timeSeries.recordHit(`upload:wan:${uuid}`, lastTS, wanTraffic[uuid].txBytes)
+          timeSeries.recordHit(`upload:wan:${uuid}`, lastTS, wanTraffic[uuid].txBytes, undefined, WAN_GRANULARITIES)
       }
     }
 
@@ -2185,9 +2262,9 @@ class BroDetect {
       const upload = isRouterMode && key == 'global' ? wanNicTxBytes : toRecord[key].upload;
       download && timeSeries.recordHit('download' + subKey, lastTS, download)
       upload && timeSeries.recordHit('upload' + subKey, lastTS, upload)
-      toRecord[key].intra && timeSeries.recordHit('intra' + subKey, lastTS, toRecord[key].intra)
-      toRecord[key].conn && timeSeries.recordHit('conn' + subKey, lastTS, toRecord[key].conn)
-      toRecord[key].dns && timeSeries.recordHit('dns' + subKey, lastTS, toRecord[key].dns)
+      toRecord[key].intra && timeSeries.recordHit('intra' + subKey, lastTS, toRecord[key].intra, undefined, STATS_GRANULARITIES)
+      toRecord[key].conn && timeSeries.recordHit('conn' + subKey, lastTS, toRecord[key].conn, undefined, STATS_GRANULARITIES)
+      toRecord[key].dns && timeSeries.recordHit('dns' + subKey, lastTS, toRecord[key].dns, undefined, STATS_GRANULARITIES)
     }
 
     timeSeries.exec()
