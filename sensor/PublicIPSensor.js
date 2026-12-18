@@ -38,8 +38,10 @@ const f = require('../net2/Firewalla.js');
 
 const _ = require('lodash');
 const { Address4 } = require('ip-address');
+const scheduler = require('../util/scheduler.js');
 
 class PublicIPSensor extends Sensor {
+  // resolves false when a WAN that should have a public IP got none, so the next reload probes again
   async job() {
     try {
       let intf = null;
@@ -86,7 +88,7 @@ class PublicIPSensor extends Sensor {
       else
         log.error(`Cannot discover overall public IP`);
 
-
+      let complete = true;
       const publicIPs = {};
       for (const iface of sysManager.getWanInterfaces()) {
         const ipv4 = iface && !_.isEmpty(iface.ip4_addresses) && iface.ip4_addresses[0];
@@ -97,6 +99,7 @@ class PublicIPSensor extends Sensor {
             publicIPs[iface.name] = wanPublicIP;
           } else {
             log.error(`Cannot discover public IP on wan interface ${iface.name}`);
+            complete = false;
           }
         }
       }
@@ -110,6 +113,9 @@ class PublicIPSensor extends Sensor {
           publicIP = publicWanIps[0];
         }
       }
+      // a WAN bound by the ddns policy but without an IPv4 address is expected to have none
+      if (!publicIP && !(intf && !bindIP))
+        complete = false;
 
       const existingPublicIP = await rclient.hgetAsync(redisKey, redisHashKey).then(result => result && JSON.parse(result)).catch((err) => null);
       const existingPublicWanIps = await rclient.hgetAsync(redisKey, publicWanIPsHashKey).then(result => result && JSON.parse(result)).then(result => _.isArray(result) && result.sort() || []).catch((err) => []);
@@ -134,9 +140,19 @@ class PublicIPSensor extends Sensor {
           toProcess: 'FireApi'
         });
       }
+      return complete;
     } catch(err) {
       log.error("Failed to query public ip:", err);
+      return false;
     }
+  }
+
+  async jobInputs() {
+    const defaultWan = sysManager.getDefaultWanInterface();
+    return {
+      wans: await sysManager.interfaceInputs(sysManager.getWanInterfaces(), ['name', 'uuid', 'ip4_addresses', 'ip6_addresses', 'gateway', 'ready']),
+      defaultWan: defaultWan && defaultWan.name
+    };
   }
 
   async _discoverPublicIP(localIP) {
@@ -212,11 +228,13 @@ class PublicIPSensor extends Sensor {
   }
 
   async run() {
+    this.recheckinNeeded = false;
+    this.jobGate = new scheduler.ChangeGate("PublicIPSensor", () => this.jobInputs(), () => sysManager.isInputGateOn());
     await sysManager.waitTillInitialized();
     this.scheduleRunJob();
 
     sem.on("PublicIP:Check", (event) => {
-      this.job().finally(() => {
+      this.jobGate.run(() => this.job(), true).finally(() => {
         sem.sendEventToFireApi({
           type: "PublicIP:Check:Complete",
           message: ""
@@ -236,15 +254,24 @@ class PublicIPSensor extends Sensor {
 
     sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
       log.info("Schedule reload PublicIPSensor since network info is reloaded");
-      this.scheduleRunJob();
+      this.jobGate.touch();
+      this.scheduleRunJob(false, false);
     })
   }
 
-  scheduleRunJob(recheckinNeeded = false) {
+  // only a network info reload can be skipped. A forced run and a cloud re-checkin are kept until the
+  // timer below runs, so a later call in the same window cannot drop either
+  scheduleRunJob(recheckinNeeded = false, forced = true) {
+    if (recheckinNeeded)
+      this.recheckinNeeded = true;
+    if (forced)
+      this.jobGate.requestForce();
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
     this.reloadTask = setTimeout(() => {
-      this.job().then(() => {
+      const recheckinNeeded = this.recheckinNeeded;
+      this.recheckinNeeded = false;
+      this.jobGate.run(() => this.job()).then(() => {
         if (recheckinNeeded) {
           log.info("ddns policy is applied, trigger immediate cloud re-checkin ...")
           sem.emitEvent({
