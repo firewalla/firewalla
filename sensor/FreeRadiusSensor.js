@@ -533,6 +533,11 @@ class FreeRadiusSensor extends Sensor {
     try {
       const msg = JSON.parse(message);
       if (msg) {
+        // freeradius 1.1.7 sends a value with ' " \ % or a control char escaped (=XX), and flags it;
+        // an unflagged value is kept as it is, also literal =XX text
+        for (const key of ["ssid", "user_name"])
+          if (msg[`${key}_escaped`] === true)
+            msg[key] = this._unescapeRadius(msg[key]);
         const mac = this._normalizeMac(msg.mac || msg.calling_station_id);
         if (!mac) {
           log.warn("skip radius auth event, invalid mac", freeradius.mask(message));
