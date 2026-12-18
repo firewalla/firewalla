@@ -33,9 +33,14 @@ function getNormalizedPrefix(hash) {
   return hash.slice(0, PREFIX_BYTE_LENGTH);
 }
 
+function getHmacBase64(key, expr) {
+  return crypto.createHmac('sha256', key).update(expr).digest('base64');
+}
+
 var Hashes = {
   getHashObject: getHashObject,
-  getNormalizedPrefix: getNormalizedPrefix
+  getNormalizedPrefix: getNormalizedPrefix,
+  getHmacBase64: getHmacBase64
 };
 
 module.exports = Hashes;
