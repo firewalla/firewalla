@@ -443,11 +443,7 @@ async function getCPUModel() {
 }
 
 async function getDistributionCodename() {
-  const cmd = `lsb_release -cs`;
-  distCodename = await exec(cmd).then(result => result.stdout.trim()).catch((err) => {
-    log.error(`Cannot get distribution codename`, err.message);
-    return null;
-  });
+  distCodename = platform.getLSBCodeName() || null;
 }
 
 async function getRedisMemoryUsage() {

@@ -6,7 +6,7 @@ TAG="FIREWALLA:SSHD_NO_CHACHA20"
 SSHD_CONFIG=/etc/ssh/sshd_config
 MARKER="Firewalla: disable chacha20-poly1305"
 
-case $(lsb_release -rs | cut -d'.' -f1) in
+case $( { . /etc/os-release || . /usr/lib/os-release; } 2>/dev/null; echo "${VERSION_ID%%.*}") in
   18|20) ;;
   *) exit 0 ;;
 esac

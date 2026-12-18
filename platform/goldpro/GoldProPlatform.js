@@ -23,7 +23,6 @@ const { execFile } = require('child-process-promise');
 const fsp = require('fs').promises;
 const log = require('../../net2/logger.js')(__filename);
 const rp = require('request-promise');
-const { execSync } = require('child_process');
 
 class GoldProPlatform extends Platform {
   constructor() {
@@ -71,23 +70,6 @@ class GoldProPlatform extends Platform {
 
   getGCMemoryForMain() {
     return 350;
-  }
-
-  getLSBCodeName() {
-    try {
-      return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
-    } catch (err) {
-      log.error("Failed to get codename of OS distribution", err.message);
-      return "";
-    }
-  }
-
-  isUbuntu20() {
-    return this.getLSBCodeName() === 'focal';
-  }
-
-  isUbuntu22() {
-    return this.getLSBCodeName() === 'jammy';
   }
 
   async ledReadyForPairing() {
@@ -307,11 +289,7 @@ class GoldProPlatform extends Platform {
 
   async isSuricataFromAssetsSupported() {
     // the suricata asset is built against the Ubuntu 22.04 image (glibc, /opt/pfring)
-    const codename = await execFile("lsb_release", ["-cs"]).then(result => result.stdout.trim()).catch((err) => {
-      log.error("Failed to get codename of OS distribution", err.message);
-      return null;
-    });
-    return codename === "jammy";
+    return this.isUbuntu22();
   }
 
   getSuricataAssetPath() {

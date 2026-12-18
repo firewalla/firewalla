@@ -36,6 +36,17 @@ function restart_bluetooth_service() {
   return
 }
 
+# distribution codename ("jammy") and major version ("22") read from /etc/os-release, or from
+# the vendor file /usr/lib/os-release when that is missing, the same values as "lsb_release -cs"
+# and "lsb_release -rs | cut -d. -f1" without starting python
+function get_os_codename {
+  ( . /etc/os-release || . /usr/lib/os-release; echo "$VERSION_CODENAME" ) 2>/dev/null
+}
+
+function get_os_major_version {
+  ( . /etc/os-release || . /usr/lib/os-release; echo "${VERSION_ID%%.*}" ) 2>/dev/null
+}
+
 function get_release_type {
   NODE=$(get_node_bin_path)
   (
@@ -278,7 +289,7 @@ function installSchCakeModule {
     fi
   fi
 
-  tc_path=${FW_PLATFORM_CUR_DIR}/files/executables/$(lsb_release -cs)/tc
+  tc_path=${FW_PLATFORM_CUR_DIR}/files/executables/$(get_os_codename)/tc
   tc_dst_path=$(which tc || echo "/sbin/tc")
   if [[ -f $tc_path ]]; then
     if [[ $(sha256sum $tc_dst_path | awk '{print $1}') != $(sha256sum $tc_path | awk '{print $1}') ]]; then
@@ -417,7 +428,7 @@ fi
 function get_tls_so_path {
   local module_name=$1 arch so_path so_path_alt
   arch=$(uname -m)
-  so_path=${FW_PLATFORM_CUR_DIR}/files/shared_objects/$(lsb_release -cs)/lib${module_name}.so
+  so_path=${FW_PLATFORM_CUR_DIR}/files/shared_objects/$(get_os_codename)/lib${module_name}.so
   so_path_alt="/media/root-ro/usr/lib/${arch}-linux-gnu/xtables/lib${module_name}.so"
   if [[ -f $so_path ]]; then
     echo "$so_path"
