@@ -26,6 +26,7 @@ const Sensor = require('./Sensor.js').Sensor;
 const sysManager = require('../net2/SysManager.js');
 const cp = require('child_process');
 const execAsync = util.promisify(cp.exec);
+const { execFile } = require('child-process-promise');
 const spawn = cp.spawn;
 const Message = require('../net2/Message.js');
 const { Address4 } = require('ip-address');
@@ -50,12 +51,14 @@ class ARPSensor extends Sensor {
   }
 
   async restart() {
+    // the children killed below belong to earlier runs, their exit does not count
+    const runId = ++this.runId;
     this.cache.reset();
     // kill existing child process
     for (const pid of this.intfPidMap.values()) {
       const childPid = await execAsync(`ps -ef| awk '$3 == '${pid}' { print $2 }'`).then(result => result.stdout.trim()).catch(() => null);
       if (childPid) {
-        await execAsync(`sudo kill -9 ${childPid}`).catch((err) => { });
+        await execFile("sudo", ["kill", "-9", String(childPid)]).catch((err) => { });
       }
     }
     this.intfPidMap.clear();
@@ -84,15 +87,21 @@ class ARPSensor extends Sensor {
       });
       tcpdumpSpawn.on('close', (code) => {
         if (code) log.warn(`TCPDump arp monitor on ${intf.name} exited with code: `, code);
+        // a tcpdump of the current run that exited is respawned by the next run, whatever the inputs say
+        if (runId === this.runId)
+          this.restartGate.requestForce();
       });
     }
   }
 
   run() {
-    const reloadJob = new scheduler.UpdateJob(this.restart.bind(this), 5000);
+    this.runId = 0;
+    this.restartGate = new scheduler.ChangeGate("ARPSensor", () => sysManager.monitoredCaptureInputs(), () => sysManager.isInputGateOn());
+    const reloadJob = new scheduler.UpdateJob(() => this.restartGate.run(() => this.restart()), 5000);
     reloadJob.exec();
     sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
       log.info("Schedule reload ip monitor since network info is reloaded");
+      this.restartGate.touch();
       reloadJob.exec();
     });
   }

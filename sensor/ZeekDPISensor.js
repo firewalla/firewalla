@@ -43,18 +43,7 @@ class ZeekDPISensor extends Sensor {
   async initFileWatcher() {
     if (this.sigFileWatcher)
       this.sigFileWatcher.close();
-    const watcher = fs.watch(ZEEK_SIG_DIR, async (eventType, filename) => {
-      const sha256 = await this.loadSigFileHash(filename);
-      if (sha256 !== this.sigSha256s[filename]) {
-        if (FlowEngine.appliedZeekEngine() === 'zssids') {
-          log.info(`zeek sig file ${filename} is updated, zssids reloads it in place`);
-        } else {
-          log.info(`zeek sig file ${filename} is updated, will restart zeek ...`);
-          sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED });
-        }
-      }
-      this.sigSha256s[filename] = sha256;
-    });
+    const watcher = fs.watch(ZEEK_SIG_DIR, (eventType, filename) => this.onSigFileEvent(filename));
     watcher.on('error', (err) => {
       log.error("Error occured in signature file watcher", err);
       this.reloadJob.exec();
@@ -65,9 +54,29 @@ class ZeekDPISensor extends Sensor {
     this.sigFileWatcher = watcher;
   }
 
+  async onSigFileEvent(filename) {
+    // fs.watch may report no filename, or the watched directory's own name for an event on the directory itself
+    if (!filename) return;
+    const sha256 = await this.loadSigFileHash(filename);
+    // an entry that was never hashed and still cannot be read has not changed
+    const previous = filename in this.sigSha256s ? this.sigSha256s[filename] : null;
+    if (sha256 !== previous) {
+      if (FlowEngine.appliedZeekEngine() === 'zssids') {
+        log.info(`zeek sig file ${filename} is updated, zssids reloads it in place`);
+      } else {
+        log.info(`zeek sig file ${filename} is updated, will restart zeek ...`);
+        sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED });
+      }
+    }
+    this.sigSha256s[filename] = sha256;
+  }
+
   async loadSigFileHash(filename) {
     const content = await fs.readFileAsync(`${ZEEK_SIG_DIR}/${filename}`, "utf8").catch((err) => {
-      log.error(`Failed to read zeek sig file`, err.message);
+      if (err.code === 'ENOENT')
+        log.debug(`zeek sig file ${filename} does not exist`);
+      else
+        log.error(`Failed to read zeek sig file`, err.message);
       return null;
     });
     if (content) {

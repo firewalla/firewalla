@@ -19,7 +19,6 @@ const log = require('./logger.js')(__filename);
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const Constants = require('./Constants.js');
 const era = require('../event/EventRequestApi.js');
-const sem = require('../sensor/SensorEventManager.js').getInstance();
 
 const KEY_PAIRED_PENDING = Constants.REDIS_KEY_EPT_PAIRED_PENDING;
 const EVENT_TYPE = "phone_paired";
@@ -124,19 +123,7 @@ class PairedAppEventTool {
     if (info.dName) labels.dName = info.dName;
 
     log.forceInfo(`Fire ${EVENT_TYPE} event of ${eid}`, labels);
-    await era.addActionEvent(EVENT_TYPE, 1, labels, ts);
-
-    // notification is sent by netbot in FireApi
-    sem.sendEventToFireApi({
-      type: "Event:NewEvent",
-      message: "A new event is generated",
-      event: {
-        "event_type": "action",
-        "action_type": EVENT_TYPE,
-        "action_value": 1,
-        "labels": labels
-      },
-    });
+    await era.addNotifiedActionEvent(EVENT_TYPE, 1, labels, ts);
   }
 }
 

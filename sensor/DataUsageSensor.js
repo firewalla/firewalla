@@ -43,6 +43,7 @@ const sem = require('./SensorEventManager.js').getInstance();
 const extensionManager = require('../sensor/ExtensionManager.js')
 const delay = require('../util/util.js').delay;
 const AsyncLock = require('../vendor_lib/async-lock');
+const scheduler = require('../util/scheduler.js');
 const lock = new AsyncLock();
 const mode = require('../net2/Mode.js');
 
@@ -66,6 +67,15 @@ class DataUsageSensor extends Sensor {
         this.dataPlanMinPercentage = this.config.dataPlanMinPercentage || 0.8;
         this.hookFeature();
         this.planJobs = {};
+        // with no args the job keeps at most one reload pending behind the one in progress, so a slow
+        // reload on a busy box no longer queues one more reload per network info reload
+        this.reloadCleanNeeded = false;
+        this.reloadJob = new scheduler.UpdateJob(this._reloadDataUsageAndJobs.bind(this), 0);
+        // a clean reload (startup, data plan, timezone) always runs
+        this.reloadGate = new scheduler.ChangeGate("DataUsageSensor", async () => ({
+          timezone: sysManager.getTimezone(),
+          wans: sysManager.getWanInterfaces().map(i => i.uuid).sort()
+        }), () => sysManager.isInputGateOn());
         sclient.on("message", async (channel, message) => {
           if (channel === Message.MSG_SYS_TIMEZONE_RELOADED) {
             log.info(`System timezone is reloaded, will reload data usage statistics and jobs ...`, message);
@@ -80,6 +90,7 @@ class DataUsageSensor extends Sensor {
         });
 
         sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
+          this.reloadGate.touch();
           await this.reloadDataUsageAndJobs(false); // no need to flush generated data usage statistics in case of network change
         });
 
@@ -210,8 +221,8 @@ class DataUsageSensor extends Sensor {
         const downloadKey = `download${mac ? ':' + mac : ''}`;
         const uploadKey = `upload${mac ? ':' + mac : ''}`;
         // latest solt is under accumulation, skip that
-        const downloads = await getHitsAsync(downloadKey, "15minutes", slots + 1);
-        const uploads = await getHitsAsync(uploadKey, "15minutes", slots + 1);
+        const downloads = await getHitsAsync(downloadKey, Constants.TS_GRAN_15MINUTES, slots + 1);
+        const uploads = await getHitsAsync(uploadKey, Constants.TS_GRAN_15MINUTES, slots + 1);
         downloads.pop()
         uploads.pop()
 
@@ -238,10 +249,10 @@ class DataUsageSensor extends Sensor {
         const flows = await this.getSumFlows(mac, begin, end);
         const destNames = flows.map((flow) => flow.aggregationHost).join(',')
         percentage = percentage * 100;
-        const last24HoursDownloadStats = await getHitsAsync(`download:${mac}`, "15minutes", 4 * 24 + 1)
-        const last24HoursUploadStats = await getHitsAsync(`upload:${mac}`, "15minutes", 4 * 24 + 1)
-        const recentlyDownloadStats = await getHitsAsync(`download:${mac}`, "15minutes", 4 * this.smWindow + 1)
-        const recentlyUploadStats = await getHitsAsync(`upload:${mac}`, "15minutes", 4 * this.smWindow + 1)
+        const last24HoursDownloadStats = await getHitsAsync(`download:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * 24 + 1)
+        const last24HoursUploadStats = await getHitsAsync(`upload:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * 24 + 1)
+        const recentlyDownloadStats = await getHitsAsync(`download:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * this.smWindow + 1)
+        const recentlyUploadStats = await getHitsAsync(`upload:${mac}`, Constants.TS_GRAN_15MINUTES, 4 * this.smWindow + 1)
         last24HoursDownloadStats.pop()
         last24HoursUploadStats.pop()
         recentlyDownloadStats.pop()
@@ -298,7 +309,7 @@ class DataUsageSensor extends Sensor {
         } else {
           flowsCache[destHost] = Object.assign(
             { count },
-            _.pick(flow, ['device', 'ip', 'host', 'category', 'app', 'country'])
+            _.pick(flow, ['device', 'ip', 'host', 'category', 'app', 'country', 'asn'])
           );
         }
       }
@@ -364,8 +375,23 @@ class DataUsageSensor extends Sensor {
         return dataPlan
     }
 
+    // a call that finds a reload already pending is merged into it and returns without waiting for it
     async reloadDataUsageAndJobs(clean = false) {
-      await lock.acquire("LOCK_RELOAD_DATA_USAGE", async () => {
+      if (clean)
+        this.reloadCleanNeeded = true;
+      await this.reloadJob.exec();
+    }
+
+    async _reloadDataUsageAndJobs() {
+      // read and cleared before the run, so a request that comes in during it is kept for the next one
+      const clean = this.reloadCleanNeeded;
+      this.reloadCleanNeeded = false;
+      return this.reloadGate.run(() => this._reloadLocked(clean), clean);
+    }
+
+    // resolves false when the reload failed
+    _reloadLocked(clean) {
+      return lock.acquire("LOCK_RELOAD_DATA_USAGE", async () => {
         const dataPlan = await this.getDataPlan();
         const timezone = sysManager.getTimezone();
         const globalDate = dataPlan && dataPlan.date || 1;
@@ -419,8 +445,10 @@ class DataUsageSensor extends Sensor {
           await this.generateLast12MonthDataUsage(date, wanUUID);
         }
         await this.setMonthlyDataReady();
+        return true;
       }).catch((err) => {
         log.error(`Failed to reload data usage and jobs`, err.message);
+        return false;
       });
     }
 
@@ -434,8 +462,8 @@ class DataUsageSensor extends Sensor {
         const downloadKey = `download`;
         const uploadKey = `upload`;
 
-        const download = await getHitsAsync(`${downloadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, "1day", totalDays);
-        const upload = await getHitsAsync(`${uploadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, "1day", totalDays);
+        const download = await getHitsAsync(`${downloadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, Constants.TS_GRAN_1DAY, totalDays);
+        const upload = await getHitsAsync(`${uploadKey}${wanUUID ? `:wan:${wanUUID}` : ""}`, Constants.TS_GRAN_1DAY, totalDays);
         let endIndex = -2;
         const records = [];
         for (const ts of periodTsList) {
