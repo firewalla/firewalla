@@ -435,6 +435,20 @@ class BoxEgressSensor extends Sensor {
     return conn.proto === 'udp' && conn.dport >= TRACEROUTE_PORTS.first && conn.dport <= TRACEROUTE_PORTS.last;
   }
 
+  // whether the destination, by its names or its address, is one the box is known to reach on its own
+  async isKnownDestination(conn, domains) {
+    if (this.findKnownService(conn, domains)) {
+      return true;
+    }
+    if (await this.isOwnWhoisLookup(conn, domains)) {
+      return true;
+    }
+    if (await this.isOwnSpeedtestServer(conn, domains)) {
+      return true;
+    }
+    return this.isFirewallaNameServerQuery(conn, domains);
+  }
+
   async getNames(ip) {
     const names = await dnsTool.getAllDns(ip);
     return names.map((name) => String(name).toLowerCase());
@@ -461,24 +475,20 @@ class BoxEgressSensor extends Sensor {
     }
 
     let domains = await this.getNames(conn.dst);
-    // the DNS answer comes before the connection, but the two are read apart, so the name may land a moment later
-    if (!domains.length && !this.findKnownService(conn, domains)) {
-      const nameWait = this.getSettings().nameWait;
-      await delay(nameWait * 1000);
-      domains = await this.getNames(conn.dst);
+    if (await this.isKnownDestination(conn, domains)) {
+      return;
+    }
+    // the DNS answer comes before the connection, but the two are read apart, so the name that makes it known may land
+    // a moment later, also on an address that already carries other names, like a CDN address shared by many sites
+    const hadNames = domains.length > 0;
+    const nameWait = this.getSettings().nameWait;
+    await delay(nameWait * 1000);
+    domains = await this.getNames(conn.dst);
+    if (!hadNames) {
       // a destination that never gets a name was reached without a lookup the box saw, which is worth knowing apart from the alarm
       log.warn(`No name for ${conn.proto} ${conn.dst}:${conn.dport} at first, after waiting ${nameWait}s: ${domains.join(', ') || 'still none'}`);
     }
-    if (this.findKnownService(conn, domains)) {
-      return;
-    }
-    if (await this.isOwnWhoisLookup(conn, domains)) {
-      return;
-    }
-    if (await this.isOwnSpeedtestServer(conn, domains)) {
-      return;
-    }
-    if (this.isFirewallaNameServerQuery(conn, domains)) {
+    if (await this.isKnownDestination(conn, domains)) {
       return;
     }
 

@@ -238,6 +238,16 @@ describe('BoxEgressSensor', function () {
     expect(published).to.have.lengthOf(0);
   });
 
+  it('waits for the name that lands late on an address that already has other names', async () => {
+    sensor.config.nameWait = 0.2;
+    domainsByIp['35.81.240.158'] = ['old-site.example.net'];
+    setTimeout(() => {
+      domainsByIp['35.81.240.158'] = ['fwdev.encipher.io', 'old-site.example.net'];
+    }, 50);
+    await sensor.processLine(LINES.cloud);
+    expect(published).to.have.lengthOf(0);
+  });
+
   it('knows the public resolvers by their address alone', async () => {
     await sensor.processLine(LINES.quad9);
     expect(published).to.have.lengthOf(0);
