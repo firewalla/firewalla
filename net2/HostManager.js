@@ -37,6 +37,7 @@ const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const { omitSecrets, maskId } = require('../util/util.js');
+const flowUtil = require('./FlowUtil.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -451,9 +452,13 @@ module.exports = class HostManager extends Monitorable {
   }
 
   async hostsToJson(hosts, options = {}) {
+    // no key, no hmid
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
     let _hosts = [];
     for (const host of hosts) {
-      _hosts.push(host.toJson());
+      const json = host.toJson();
+      if (pseudonymizer && json.mac) json.hmid = pseudonymizer.pseudonymize(json.mac);
+      _hosts.push(json);
     }
     if (platform.isFireRouterManaged()) {
       await this.enrichSTAInfo(_hosts);
