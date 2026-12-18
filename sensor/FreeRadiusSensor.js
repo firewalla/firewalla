@@ -46,6 +46,11 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // radius auth failures for debug are recorded once per mac and reason in a window
 const RADIUS_EVENT_WINDOW = 15 * 1000;
 const RADIUS_EVENT_SEEN_MAX = 100;
+
+// fwrc_* are the trusted local overrides from ~/.fwrc (freeradius.loadOptionsAsync), never taken from the policy
+function policyOptions(options) {
+  return _.omitBy(options || {}, (_value, key) => key.startsWith("fwrc_"));
+}
 const radiusEventSeen = new Map(); // key -> ts of last record, oldest first
 
 class FreeRadiusSensor extends Sensor {
@@ -598,7 +603,7 @@ class FreeRadiusSensor extends Sensor {
 
   async loadOptionsAsync() {
     try {
-      const policyOpts = this._policy && this._policy["0.0.0.0"] && this._policy["0.0.0.0"].options || {};
+      const policyOpts = policyOptions(this._policy && this._policy["0.0.0.0"] && this._policy["0.0.0.0"].options);
       const options = Object.assign({}, await freeradius.loadOptionsAsync(), policyOpts);
       if (!policyOpts.image_tag) {
         delete options.image_tag;
@@ -777,7 +782,7 @@ class FreeRadiusSensor extends Sensor {
       }
 
       const { radius } = policy;
-      const options = Object.assign({}, await this.loadOptionsAsync(), policy.options || {});
+      const options = Object.assign({}, await this.loadOptionsAsync(), policyOptions(policy.options));
       if (target === "0.0.0.0" && !(policy.options && policy.options.image_tag)) {
         delete options.image_tag;
       }
