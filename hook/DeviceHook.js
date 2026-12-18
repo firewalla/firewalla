@@ -803,8 +803,8 @@ class DeviceHook extends Hook {
 
   async getVendorInfo(mac) {
     mac = mac.toUpperCase();
-    // without a pseudonym key the cloud is skipped, the failure is logged by MacPseudonym
-    const pseudonymizer = await flowUtil.getMacPseudonymizer().catch(() => null);
+    // without a pseudonym key the cloud is skipped
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
     if (pseudonymizer) try {
       let rawData = {
         ou: mac.slice(0, 13), // use 0,13 for better OU compatibility
