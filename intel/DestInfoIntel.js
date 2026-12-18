@@ -123,7 +123,7 @@ class DestInfoIntel extends Intel {
       return alarm;
     }
     // same rule as the device side in BroDetect: a known device outside the box's subnets is local
-    if (sysManager.isLocalIP(destIP) || await hostTool.getMacEntryByIPRecord(destIP)) {
+    if (await hostTool.isLocalOrKnownIP(destIP)) {
       try {
         if (sysManager.isMyIP(destIP) || sysManager.isMyIP6(destIP)) {
           Object.assign(alarm, {
@@ -200,6 +200,8 @@ class DestInfoIntel extends Intel {
       }
     }
 
+    // FireMain processes queued alarms while it is still loading the saved tables
+    await asn.initialized;
     const destASN = asn.getASN(destIP);
     if (destASN) alarm["p.dest.asn"] = destASN;
 

@@ -86,7 +86,7 @@ const fc = require('../net2/config.js')
 
 const scheduler = require('../extension/scheduler/scheduler.js')
 
-const Queue = require('bee-queue')
+const Queue = require('../util/BeeQueue.js')
 
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const policyCapacity = platform.getPolicyCapacity();
@@ -413,19 +413,6 @@ class PolicyManager2 {
           job.timeout(60 * 1000).save((err) => {
             if (err) {
               log.error("Failed to create policy job", err.message);
-              if (err.message && err.message.includes("NOSCRIPT")) {
-                // this is usually caused by unexpected redis restart and previously loaded scripts are flushed
-                log.info("Re-creating policy queue ...");
-                this.queue.close(() => {
-                  this.setupPolicyQueue().then(() => {
-                    if (event.retry !== false) {
-                      log.info("Retry policy job ...", event);
-                      event.retry = false;
-                      sem.emitEvent(event);
-                    }
-                  });
-                });
-              }
             }
           })
         }

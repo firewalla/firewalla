@@ -85,7 +85,7 @@ const dnsTool = new DNSTool()
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
 
-const Queue = require('bee-queue')
+const Queue = require('../util/BeeQueue.js')
 const LRU = require('lru-cache');
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
@@ -600,25 +600,64 @@ module.exports = class {
     return false
   }
 
+  // every process queues alarms, only FireMain processes them. Jobs stay in redis while FireMain
+  // restarts, so other processes only add jobs
   async setupAlarmQueue() {
-    this.queue = new Queue(`alarm-${f.getProcessName()}`, {
+    this.queue = new Queue('alarm-FireMain', {
       removeOnFailure: true,
-      removeOnSuccess: true
+      removeOnSuccess: true,
+      isWorker: f.isMain(),
+      // FireMon and FireApi wait for the result of a job. A stored job is freed only by its event, so
+      // no process stores jobs; a waiting caller is kept in jobWaiters and freed by its own timeout
+      getEvents: f.isMonitor() || f.isApi(),
+      sendEvents: f.isMain(),
+      storeJobs: false
     })
 
     this.queue.on('error', (err) => {
       log.error("Queue got err:", err)
     })
 
+    this.jobWaiters = new Map();
+    for (const event of ['job succeeded', 'job failed'])
+      this.queue.on(event, (id, result) => {
+        const waiter = this.jobWaiters.get(String(id));
+        if (waiter) waiter(event == 'job succeeded' && result);
+      });
+
+    if (!f.isMain())
+      return this.queue.ready();
+
     this.queue.on('failed', (job, err) => {
       log.error(`Job ${job.id} failed with error ${err.message}`, job.data);
     });
 
-    this.queue.destroy(() => {
-      log.info("alarm queue is cleaned up")
-    })
+    // no process uses a queue of its own, so jobs left in one are dropped
+    for (const name of ['FireMon', 'FireApi']) {
+      const obsolete = new Queue(`alarm-${name}`, { isWorker: false, getEvents: false, sendEvents: false, storeJobs: false });
+      obsolete.destroy().then(() => obsolete.close()).catch(err => {
+        log.error(`Failed to remove alarm queue alarm-${name}`, err.message);
+      });
+    }
+
+    // puts back a job that was being processed when FireMain stopped
+    this.queue.checkStalledJobs(5000).catch(err => {
+      log.error("Failed to check stalled alarm jobs", err.message);
+    });
+
+    // an alarm is checked against the identities and network profiles in memory, and jobs queued while
+    // FireMain was down are waiting already. Bounded, so a load that never ends does not hold alarms forever
+    const NetworkProfileManager = require('../net2/NetworkProfileManager.js');
+    for (let i = 0; i < 300 && !(NetworkProfileManager.isInitialized() && IdentityManager.isInitialized()); i++)
+      await delay(1000);
+    log.info("Start processing alarm queue");
 
     this.queue.process(async (job, done) => {
+      const maxAge = _.get(fc.getConfig(), 'alarms.queue.maxAge', 3600);
+      if (Date.now() - job.options.timestamp > maxAge * 1000) {
+        log.info(`Drop alarm job ${job.id} queued more than ${maxAge}s ago`, job.data.alarm && job.data.alarm.type);
+        return;
+      }
       const event = job.data;
       const alarm = this.jsonToAlarm(event.alarm);
       if (this.isAlarmSyncMspEnabled()) {
@@ -644,11 +683,15 @@ module.exports = class {
 
       switch (action) {
         case "create": {
+          // the result for a caller of enqueueAlarm that waits: the alarm ID, or the code of the error
+          let result;
           try {
             log.verbose("Try to create alarm:", event.alarm);
             let aid = await this.checkAndSaveAsync(alarm, event.profile);
             if (aid > 0) log.info(`Alarm ${aid} is created successfully`);
+            result = Number(aid);
           } catch (err) {
+            result = err.code || false;
             if (err.code === 'ERR_DUP_ALARM' ||
                 err.code === 'ERR_NO_RELATED_APP_TIME_USAGE' ||
                 err.code === 'ERR_BLOCKED_BY_POLICY_ALREADY' ||
@@ -662,7 +705,8 @@ module.exports = class {
 
           done();
 
-          break
+          // the handler is async, so the job's result is what it returns, not what done() gets
+          return result;
         }
 
         default:
@@ -978,8 +1022,12 @@ module.exports = class {
     }
   }
 
-  // resolves to whether the job was saved, a failure is logged and not thrown
-  async enqueueAlarm(alarm, retry = true, profile) {
+  // resolves to whether the job was saved, a failure is logged and not thrown.
+  // With wait, which works only in FireMon and FireApi, it resolves to the result of the job instead:
+  // the alarm ID as a number when the checks let the alarm through (0 when the cloud then ignored
+  // it), the error code when it was refused, and false or nothing when the job was not saved, was
+  // dropped, or gave no result within twice the job timeout
+  async enqueueAlarm(alarm, retry = true, profile, wait = false) {
     if (this.queue) {
       const job = this.queue.createJob({
         alarm,
@@ -987,20 +1035,41 @@ module.exports = class {
         action: "create"
       })
       try {
-        await job.timeout(60000).save();
-        return true;
+        // bounds the queue while FireMain is down or behind
+        const maxWaiting = _.get(fc.getConfig(), 'alarms.queue.maxWaiting', 1000);
+        const { waiting } = await this.queue.checkHealth();
+        if (waiting >= maxWaiting) {
+          if (!this.queueFull) log.warn(`Alarm queue has ${waiting} waiting jobs, drop new alarms until it goes below ${maxWaiting}`);
+          this.queueFull = true;
+          return false;
+        }
+        this.queueFull = false;
+        const jobTimeout = _.get(fc.getConfig(), 'alarms.queue.jobTimeout', 60) * 1000;
+        job.timeout(jobTimeout);
+        if (!wait) {
+          await job.save();
+          return true;
+        }
+        // the ID is set here, not by redis at save, so the waiter exists before FireMain can finish the job
+        const id = require('uuid').v4();
+        const jobResult = new Promise(resolve => {
+          const timer = setTimeout(() => {
+            log.warn(`No result of alarm job ${id} in ${jobTimeout * 2 / 1000}s`);
+            this.jobWaiters.get(id)(false);
+          }, jobTimeout * 2);
+          this.jobWaiters.set(id, result => {
+            clearTimeout(timer);
+            this.jobWaiters.delete(id);
+            resolve(result);
+          });
+        });
+        await job.setId(id).save().catch(err => {
+          if (this.jobWaiters.has(id)) this.jobWaiters.get(id)(false);
+          throw err;
+        });
+        return await jobResult;
       } catch (err) {
         log.error("Failed to create alarm job", err.message);
-        if (err.message && err.message.includes("NOSCRIPT")) {
-          // this is usually caused by unexpected redis restart and previously loaded scripts are flushed
-          log.info("Re-creating alarm queue ...");
-          await this.queue.close();
-          await this.setupAlarmQueue();
-          if (retry) {
-            log.info("Retry creating alarm ...", alarm);
-            return await this.enqueueAlarm(alarm, false, profile);
-          }
-        }
       }
     }
     return false;

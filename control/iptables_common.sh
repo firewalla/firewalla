@@ -862,10 +862,13 @@ for tag in "GLOBAL" "NET_G" "NET" "DEV_G" "DEV"; do
 -N FW_QOS_$tag
 -A FW_QOS -j FW_QOS_$tag
 EOF
+  # an OW chain holds the rules bound to one WAN (owanUUID); it follows its plain sibling so they win there
   for pri in {5..1}; do
     cat << EOF
 -N FW_QOS_${tag}_$pri
 -A FW_QOS_${tag} -j FW_QOS_${tag}_$pri
+-N FW_QOS_OW_${tag}_$pri
+-A FW_QOS_${tag} -j FW_QOS_OW_${tag}_$pri
 EOF
   done
 done

@@ -5,6 +5,7 @@ var path = require('path');
 fs.existsSync = fs.existsSync || path.existsSync;
 
 var utils = require('./utils');
+const compact = require('./compact');
 var fsWatcher = require('./fsWatcher');
 var async = require('async');
 
@@ -25,7 +26,9 @@ var dataFiles = {
     city6: path.join(geodatadir, 'geoip-city6.dat'),
     cityNames: path.join(geodatadir, 'geoip-city-names.dat'),
     country: path.join(geodatadir, 'geoip-country.dat'),
-    country6: path.join(geodatadir, 'geoip-country6.dat')
+    country6: path.join(geodatadir, 'geoip-country6.dat'),
+    countryCompact: path.join(geodatadir, 'geoip-country.compact.dat'),
+    country6Compact: path.join(geodatadir, 'geoip-country6.compact.dat')
 };
 
 var privateRange4 = [
@@ -42,6 +45,8 @@ var privateRange6 = [
 ];
 
 var conf4 = {
+    // a table in the layout of compact.js; when set, the fields below are not used
+    compact: null,
     firstIP: null,
     lastIP: null,
     lastLine: 0,
@@ -52,6 +57,7 @@ var conf4 = {
 };
 
 var conf6 = {
+    compact: null,
     firstIP: null,
     lastIP: null,
     lastLine: 0,
@@ -93,7 +99,7 @@ function lookup4(ip) {
     };
 
     // outside IPv4 range
-    if (ip > cache4.lastIP || ip < cache4.firstIP) {
+    if (!cache4.compact && (ip > cache4.lastIP || ip < cache4.firstIP)) {
         return null;
     }
 
@@ -102,6 +108,10 @@ function lookup4(ip) {
         if (ip >= privateRange[i][0] && ip <= privateRange[i][1]) {
             return null;
         }
+    }
+
+    if (cache4.compact) {
+        return compact.lookup4(cache4.compact, ip);
     }
 
     do {
@@ -176,7 +186,7 @@ function lookup6(ip) {
     var line;
     var locId;
 
-    if (utils.cmp6(ip, cache6.lastIP) > 0 || utils.cmp6(ip, cache6.firstIP) < 0) {
+    if (!cache6.compact && (utils.cmp6(ip, cache6.lastIP) > 0 || utils.cmp6(ip, cache6.firstIP) < 0)) {
         return null;
     }
 
@@ -184,6 +194,10 @@ function lookup6(ip) {
       if (utils.cmp6(ip, privateRange6[i][0]) >= 0 && utils.cmp6(ip, privateRange6[i][1]) <= 0) {
         return null;
       }
+    }
+
+    if (cache6.compact) {
+        return compact.lookup6(cache6.compact, ip);
     }
 
     do {
@@ -329,6 +343,15 @@ function preload(callback) {
             }
         ]);
     } else {
+        // the compact table CountryIntelPlugin converts the download into is used whenever it is there
+        if (fs.existsSync(dataFiles.countryCompact)) {
+            cache4.compact = compact.parse(fs.readFileSync(dataFiles.countryCompact), 4);
+            cache4.mainBuffer = null;
+            cache4.locationBuffer = null;
+            log.info('loaded v4', dataFiles.countryCompact);
+            return;
+        }
+
         let filePath
         try {
             datFile = fs.openSync(dataFiles.cityNames, 'r');
@@ -363,6 +386,7 @@ function preload(callback) {
 
         fs.closeSync(datFile);
 
+        cache4.compact = null;
         log.info('loaded v4', filePath)
         cache4.lastLine = Math.trunc(datSize / cache4.recordSize) - 1;
         cache4.lastIP = cache4.mainBuffer.readUInt32BE((cache4.lastLine * cache4.recordSize) + 4);
@@ -440,6 +464,16 @@ function preload6(callback) {
             }
         ]);
     } else {
+        if (fs.existsSync(dataFiles.country6Compact)) {
+            // the old table is collected first for the same reason as below
+            cache6.compact = null;
+            cache6.mainBuffer = null;
+            if (global.gc) global.gc();
+            cache6.compact = compact.parse(fs.readFileSync(dataFiles.country6Compact), 6);
+            log.info('loaded v6', dataFiles.country6Compact);
+            return;
+        }
+
         let filePath
         try {
             datFile = fs.openSync(dataFiles.city6, 'r');
@@ -462,6 +496,14 @@ function preload6(callback) {
             filePath = dataFiles.country6
         }
 
+        // the old table is collected before the new one is allocated, so a reload never holds two copies of the
+        // largest table; no lookup can see the gap, as nothing between here and the reassignment yields.
+        // One collection also frees an IPv4 table replaced just before, as reloadDataSync() does.
+        // A plain one is enough on Node 12 and 24: the table is a Buffer, outside the V8 heap pages
+        // that only util.gc()'s costlier last-resort collection hands back on Node 24
+        cache6.compact = null;
+        cache6.mainBuffer = null;
+        if (global.gc) global.gc();
         cache6.mainBuffer = Buffer.alloc(datSize);
         fs.readSync(datFile, cache6.mainBuffer, 0, datSize, 0);
 
@@ -564,7 +606,9 @@ module.exports = {
             city6: path.join(dir, 'geoip-city6.dat'),
             cityNames: path.join(dir, 'geoip-city-names.dat'),
             country: path.join(dir, 'geoip-country.dat'),
-            country6: path.join(dir, 'geoip-country6.dat')
+            country6: path.join(dir, 'geoip-country6.dat'),
+            countryCompact: path.join(dir, 'geoip-country.compact.dat'),
+            country6Compact: path.join(dir, 'geoip-country6.compact.dat')
         };
     }
 };
