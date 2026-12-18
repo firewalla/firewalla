@@ -1194,8 +1194,6 @@ check_sys_features() {
         "dap_bg_task|DAP Background Task"
         "clash|Clash Proxy"
         "clashdns|Clash DNS"
-        "vpn_relay|VPN Relay"
-        "api_relay|API Relay"
         "alarm_vpnclient_internet_pause|VPN Client Alarm Transition Switch"
         "alarm_skip_device_info_enrich|Skip Alarm Device Info Enrich"
         "insane_mode|Insane Mode -lower alarm thresholds-"
