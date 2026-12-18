@@ -143,16 +143,18 @@ function parsePayload(evalue) {
 
 async function installLicense(licenseUuid, mac) {
   await bone.waitUntilCloudReadyAsync();
-  const license = await bone.getLicenseAsync(licenseUuid, mac);
+  const license = await bone.getLicenseAsync(licenseUuid, mac).catch(e => {
+    throw new Error(String(e && e.message).split(licenseUuid.trim()).join(licenseUuid.trim().substring(0, 8)));
+  });
   if (!license || !license.DATA || !license.DATA.UUID) {
-    throw new Error(`license fetch failed for ${licenseUuid}`);
+    throw new Error(`license fetch failed for ${licenseUuid.substring(0, 8)}`);
   }
   await licenseUtil.writeLicenseAsync(license);
   return license;
 }
 
 async function installLicenseAndMark(licenseUuid, mac) {
-  log(`installing license ${licenseUuid}`);
+  log(`installing license ${licenseUuid.substring(0, 8)}`);
   const license = await retry('installLicense', () => installLicense(licenseUuid, mac));
   await persistState({
     stage: 'licensed',
@@ -161,7 +163,7 @@ async function installLicenseAndMark(licenseUuid, mac) {
     bound_mac: license.DATA.MAC,
     licensed_at: new Date().toISOString(),
   });
-  log(`license installed uuid=${license.DATA.UUID} type=${license.DATA.LICENSE}`);
+  log(`license installed uuid=${license.DATA.UUID.substring(0, 8)} type=${license.DATA.LICENSE}`);
   return license;
 }
 
@@ -265,7 +267,7 @@ async function main(onboard) {
 
   const bid = _.get(onboard, 'activation.bid') || uuid.v4();
   const rid = eptcloud.eptGenerateInvite().r;
-  log(`register bid=${bid} rid=${rid}`);
+  log(`register bid=${bid}`);
   await retry('registerBootstrap', () => registerBootstrap({ bootstrapId: bid, rid, gid }));
   mark('registered');
   await persistState({ stage: 'awaiting_activation', bootstrap_id: bid, rid });

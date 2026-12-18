@@ -29,7 +29,7 @@ function q(s) {
 }
 
 function redactMsg(msg) {
-    return String(msg == null ? '' : msg).replace(/pass:('[^']*'|\S*)/g, 'pass:***');
+    return String(msg == null ? '' : msg).replace(/pass:('(?:[^']|'\\'')*'|\S*)/g, 'pass:***');
 }
 
 async function getKeyType(keyPath, keypass = null) {
