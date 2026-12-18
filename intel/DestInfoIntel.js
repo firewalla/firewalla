@@ -28,6 +28,8 @@ const sysManager = require('../net2/SysManager.js');
 const Host = require('../net2/Host.js');
 const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
+const HostTool = require('../net2/HostTool.js');
+const hostTool = new HostTool();
 const f = require('../net2/Firewalla.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const Message = require('../net2/Message.js');
@@ -36,6 +38,7 @@ const rclient = require('../util/redis_manager.js').getRedisClient();
 const DomainTrie = require('../util/DomainTrie.js');
 const _ = require('lodash');
 const suffixList = require('../vendor_lib/publicsuffixlist/suffixList');
+const asn = require('../extension/asn/asn.js');
 
 function formatBytes(bytes, decimals) {
   if (bytes == 0) return '0 Bytes';
@@ -119,7 +122,8 @@ class DestInfoIntel extends Intel {
     if (!destIP) {
       return alarm;
     }
-    if (sysManager.isLocalIP(destIP)) {
+    // same rule as the device side in BroDetect: a known device outside the box's subnets is local
+    if (await hostTool.isLocalOrKnownIP(destIP)) {
       try {
         if (sysManager.isMyIP(destIP) || sysManager.isMyIP6(destIP)) {
           Object.assign(alarm, {
@@ -195,6 +199,11 @@ class DestInfoIntel extends Intel {
         alarm["p.dest.country"] = loc.country; // FIXME: need complete location info
       }
     }
+
+    // FireMain processes queued alarms while it is still loading the saved tables
+    await asn.initialized;
+    const destASN = asn.getASN(destIP);
+    if (destASN) alarm["p.dest.asn"] = destASN;
 
     return alarm;
   }

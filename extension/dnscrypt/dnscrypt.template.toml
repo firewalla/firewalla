@@ -32,7 +32,7 @@ keepalive = 30
 
 cert_refresh_delay = 240
 
-fallback_resolver = '%DNSCRYPT_FALLBACK_DNS%:53'
+bootstrap_resolvers = ['%DNSCRYPT_FALLBACK_DNS%:53']
 
 ignore_system_dns = false
 netprobe_timeout = 60
@@ -51,7 +51,7 @@ cache = true
 
 cache_size = 1024
 
-cache_min_ttl = 2400
+cache_min_ttl = 60
 cache_max_ttl = 86400
 cache_neg_min_ttl = 60
 

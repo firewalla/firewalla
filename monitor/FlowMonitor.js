@@ -36,6 +36,7 @@ const Host = require('../net2/Host.js');
 const IdentityManager = require('../net2/IdentityManager.js');
 const npm = require('../net2/NetworkProfileManager')
 const tm = require('../net2/TagManager')
+const { gc } = require('../util/util.js');
 
 const IntelManager = require('../net2/IntelManager.js');
 const intelManager = new IntelManager('debug');
@@ -195,15 +196,6 @@ module.exports = class FlowMonitor {
 
     this.recordedFlows.set(key, count);
     return false;
-  }
-
-  garbagecollect() {
-    try {
-      if (global.gc) {
-        global.gc();
-      }
-    } catch (e) {
-    }
   }
 
   // whether the flow belongs to alarm class `cls` (av/porn/games/vpn/intel), matching
@@ -558,7 +550,7 @@ module.exports = class FlowMonitor {
     } finally {
       const endTime = new Date() / 1000
       log.info(`Run ends with ${Math.round((endTime - startTime)*1000)/1000} seconds :`, service, period, runid);
-      this.garbagecollect();
+      gc();
     }
   }
   // Reslve v6 or v4 address into a local host
@@ -878,7 +870,9 @@ module.exports = class FlowMonitor {
     try {
       alarmManager2.applyConfig(alarm, []);
       log.info(`Cyber alarm for domain '${domain}' has been generated`, alarm);
-      await alarmManager2.checkAndSaveAsync(alarm);
+      // FireMain creates the alarm, the result decides whether the IP alarm is tried as well
+      const result = await alarmManager2.enqueueAlarm(alarm, true, undefined, true);
+      if (!_.isNumber(result)) throw Object.assign(new Error(`Alarm is not created: ${result}`), { code: result });
     } catch (err) {
       if (err.code === 'ERR_DUP_ALARM' || err.code === 'ERR_BLOCKED_BY_POLICY_ALREADY' || err.code === 'ERR_COVERED_BY_EXCEPTION') {
         log.info("Skip firing new alarm", err.message);
