@@ -43,6 +43,10 @@ const configDir = `${f.getUserConfigFolder()}/freeradius`
 const logDir = `${f.getUserHome()}/.forever/freeradius`
 const certsDir = `${f.getHiddenFolder()}/certs/freeradius`
 const fwrcFile = `${f.getUserHome()}/.fwrc`
+// the policy may only pick an image of these: the container runs as root with host networking
+const IMAGE_REPO = "public.ecr.aws/a0j1s2e9/freeradius";
+const DEV_IMAGE_REPO = "public.ecr.aws/a0j1s2e9/freeradius-dev";
+const IMAGE_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 // .fwrc is sourced by bash, so the last assignment wins
 function parseFwrc(lines, name) {
   const re = new RegExp(`^\\s*(?:export\\s+)?${name}=(.*)$`);
@@ -627,7 +631,7 @@ class FreeRadius {
         if (imageRepo) {
           options.fwrc_image_repo = imageRepo;
         }
-        if (/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(imageTag || "")) {
+        if (IMAGE_TAG_RE.test(imageTag || "")) {
           options.fwrc_image_tag = imageTag;
         } else if (imageTag) {
           log.warn("Ignoring invalid RADIUS_TAG in ~/.fwrc");
@@ -1037,7 +1041,9 @@ class FreeRadius {
       return options.fwrc_image_tag;
     }
     if (options.image_tag) {
-      return options.image_tag;
+      if (IMAGE_TAG_RE.test(String(options.image_tag)))
+        return options.image_tag;
+      log.warn("Ignoring invalid image_tag in the policy");
     }
     const release = f.getReleaseType();
     if (release === "dev" || release === "unknown") {
@@ -1049,15 +1055,20 @@ class FreeRadius {
   getImage(options = {}) {
     const tag = this._getImageTag(options);
     if (tag === "dev" || tag === "test") {
-      return `public.ecr.aws/a0j1s2e9/freeradius-dev:${tag}`;
+      return `${DEV_IMAGE_REPO}:${tag}`;
     }
 
-    // a policy repo, even an empty one, overrides the local one, as before
-    const repo = _.has(options, "image_repo") ? options.image_repo : options.fwrc_image_repo;
+    // a policy repo, even an empty one, overrides the local one, as before; ~/.fwrc's is a local
+    // test override and is taken as it is
+    let repo = _.has(options, "image_repo") ? options.image_repo : options.fwrc_image_repo;
+    if (_.has(options, "image_repo") && repo && ![IMAGE_REPO, DEV_IMAGE_REPO].includes(repo)) {
+      log.warn("Ignoring image_repo in the policy, not a Firewalla image:", repo);
+      repo = null;
+    }
     if (repo) {
       return `${repo}:${tag}`;
     }
-    return `public.ecr.aws/a0j1s2e9/freeradius:${tag}`;
+    return `${IMAGE_REPO}:${tag}`;
   }
 
   async _checkImage(options) {
