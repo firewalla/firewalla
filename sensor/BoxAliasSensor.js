@@ -31,6 +31,7 @@ const Message = require('../net2/Message.js');
 const NetworkProfile = require('../net2/NetworkProfile.js');
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
+const scheduler = require('../util/scheduler.js');
 
 class BoxAliasSensor extends Sensor {
 
@@ -58,6 +59,7 @@ class BoxAliasSensor extends Sensor {
         dnsmasq.scheduleRestartDNSService();
       } else {
         // each network has dedicated dnsmasq interface and its config directory
+        let ok = true;
         const monitoringInterfaces = sysManager.getMonitoringInterfaces();
         for (const iface of monitoringInterfaces) {
           const uuid = iface.uuid;
@@ -71,17 +73,25 @@ class BoxAliasSensor extends Sensor {
             log.info(`generated ${dnsmasqConfDir}box_alias.conf`, dnsmasqEntry);
           }).catch((err) => {
             log.error(`Failed to generate box_alias conf file ${dnsmasqConfDir}box_alias.conf`, err.message);
+            ok = false;
           });
         }
         dnsmasq.scheduleRestartDNSService();
+        return ok;
       }
     }
 
+    async aliasInputs() {
+      return { monitored: await sysManager.interfaceInputs(sysManager.getMonitoringInterfaces(), ['name', 'uuid', 'ip_address']) };
+    }
+
     run() {
+        this.aliasGate = new scheduler.ChangeGate("BoxAliasSensor", () => this.aliasInputs(), () => sysManager.isInputGateOn());
         this.installBoxAliases();
 
         sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
-          this.installBoxAliases();
+          this.aliasGate.touch();
+          this.aliasGate.run(() => this.installBoxAliases());
         })
     }
 

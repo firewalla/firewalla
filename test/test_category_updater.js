@@ -20,6 +20,7 @@ const CategoryUpdater = require('../control/CategoryUpdater.js');
 const Block = require('../control/Block.js');
 const Constants = require('../net2/Constants.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
+const loggerManager = require('../net2/LoggerManager.js');
 
 
 describe('Test CategoryUpdater.processSignatureData', function() {
@@ -516,6 +517,10 @@ describe('Test CategoryUpdater.updateFlowSignatureList', function() {
     
     // Reset effectiveCategorySigDtSrvs
     categoryUpdater.effectiveCategorySigDtSrvs = new Map();
+
+    // CategoryUpdater is a singleton, so the update timestamp survives across cases.
+    // Reset it, otherwise updateFlowSignatureList is throttled and returns early.
+    categoryUpdater.lastFlowSignatureConfigUpdate = 0;
     
     // Reset call counts
     callCounts = {
@@ -997,5 +1002,161 @@ describe('Test CategoryUpdater.updateFlowSignatureList', function() {
     // Should not call removeSigDtServer since no signatures were removed
     expect(callCounts.removeSigDtServer).to.equal(0);
     expect(categoryUpdater.flowSignatureConfig).to.deep.equal(newConfig);
+  });
+});
+
+// a regex member ends up in a dnsmasq re-match directive, one line of a config file root parses,
+// and redis is the first sink on the ingest path, so the filter has to hold at the write
+describe('Test CategoryUpdater.addRegexDomains', function() {
+  this.timeout(10000);
+
+  const CAT = 'zz_test_regex_category';
+  const GOOD = '^ad[0-9]+\\.example\\.com$';
+  const categoryUpdater = new CategoryUpdater();
+
+  // filterValid warns for every member it drops, which is the expected outcome here; keep it out
+  // of the run output so a passing run does not read like a failing one
+  let prevLevel;
+  before(() => {
+    prevLevel = loggerManager.loggers['CategoryUpdater'] && loggerManager.loggers['CategoryUpdater'].effectiveLogLevel;
+    loggerManager.setLogLevel('CategoryUpdater', 'none');
+  });
+  after(() => {
+    loggerManager.setLogLevel('CategoryUpdater', prevLevel);
+  });
+
+  afterEach(async () => {
+    await rclient.unlinkAsync(categoryUpdater.getRegexCategoryKey(CAT));
+  });
+
+  for (const [label, ch] of [['a line break', '\n'], ['a carriage return', '\r'], ['a NUL', '\x00']]) {
+    it(`should not store a regex holding ${label}`, async () => {
+      await categoryUpdater.addRegexDomains(CAT, [GOOD, `^ad${ch}\\.example\\.com$`]);
+      const stored = await rclient.smembersAsync(categoryUpdater.getRegexCategoryKey(CAT));
+      expect(stored).to.deep.equal([GOOD]);
+    });
+  }
+
+  it('should store nothing when every member is invalid', async () => {
+    await categoryUpdater.addRegexDomains(CAT, ['a\nlog-queries', 'b\rc']);
+    const stored = await rclient.smembersAsync(categoryUpdater.getRegexCategoryKey(CAT));
+    expect(stored).to.deep.equal([]);
+  });
+
+  it('should store an ordinary regex untouched', async () => {
+    await categoryUpdater.addRegexDomains(CAT, [GOOD]);
+    const stored = await rclient.smembersAsync(categoryUpdater.getRegexCategoryKey(CAT));
+    expect(stored).to.deep.equal([GOOD]);
+  });
+});
+
+describe('Test CategoryUpdater.updateDomain', function() {
+  this.timeout(10000);
+
+  const category = 'test_conn_category';
+  const domain = 'test-conn-domain.firewalla.com';
+  const domainBlock = require('../control/DomainBlock.js');
+
+  let categoryUpdater;
+  let origBlockDomain;
+  let origUpdateCategoryBlock;
+  let captured;
+
+  beforeEach(() => {
+    categoryUpdater = new CategoryUpdater();
+    categoryUpdater.activeCategories = { [category]: 1 };
+    categoryUpdater.effectiveCategoryDomains = {};
+    captured = null;
+    origBlockDomain = domainBlock.blockDomain;
+    origUpdateCategoryBlock = domainBlock.updateCategoryBlock;
+    domainBlock.blockDomain = async (d, options) => { captured = { d, options } };
+    domainBlock.updateCategoryBlock = async () => {};
+  });
+
+  afterEach(async () => {
+    domainBlock.blockDomain = origBlockDomain;
+    domainBlock.updateCategoryBlock = origUpdateCategoryBlock;
+    await rclient.zremAsync(categoryUpdater.getCategoryKey(category), domain);
+  });
+
+  // a runtime learned domain only reaches the category connection ipset if it is
+  // registered with connSet, the key DomainUpdater reads
+  it('should register a learned domain with the category connection ipset', async () => {
+    await categoryUpdater.updateDomain(category, domain);
+
+    expect(captured).to.not.equal(null);
+    expect(captured.d).to.equal(domain);
+    expect(captured.options.connSet).to.equal(categoryUpdater.getConnectionIPSetName(category));
+  });
+});
+
+describe('Test CategoryUpdater.activateTLSCategory', function() {
+  this.timeout(10000);
+
+  // default_c skips the wait for category data, so the call reaches the refresh at once
+  const CAT = 'default_c';
+  const categoryUpdater = new CategoryUpdater();
+  const tlsc = require('../control/TLSSetControl.js');
+  const domainBlock = require('../control/DomainBlock.js');
+  const platform = require('../platform/PlatformLoader.js').getPlatform();
+  const sem = require('../sensor/SensorEventManager.js').getInstance();
+  const saved = {};
+  let refreshed;
+
+  before(() => {
+    // a running FireMain answers BlockControl's phase request on this channel, which would change
+    // the phase in the middle of a case; the listeners go back when the suite is done
+    saved.listeners = sem.rawListeners('Control:StateChanged');
+    sem.clearEventType('Control:StateChanged');
+    saved.refresh = domainBlock.refreshTLSCategory;
+    saved.pending = tlsc.isRefreshPending;
+    saved.tcp = platform.isTLSBlockSupport;
+    saved.udp = platform.isUdpTLSBlockSupport;
+    saved.phase = tlsc.phase;
+    domainBlock.refreshTLSCategory = async () => { refreshed++; };
+    platform.isTLSBlockSupport = () => true;
+    platform.isUdpTLSBlockSupport = () => true;
+  });
+
+  beforeEach(() => {
+    refreshed = 0;
+    tlsc.deactivateTLSSet(Block.getTLSHostSet(CAT));
+    tlsc.isRefreshPending = () => false;
+  });
+
+  afterEach(() => {
+    tlsc.setPhase('init'); // stops the refresh timer a case may have started
+  });
+
+  after(() => {
+    tlsc.deactivateTLSSet(Block.getTLSHostSet(CAT));
+    domainBlock.refreshTLSCategory = saved.refresh;
+    tlsc.isRefreshPending = saved.pending;
+    platform.isTLSBlockSupport = saved.tcp;
+    platform.isUdpTLSBlockSupport = saved.udp;
+    tlsc.setPhase(saved.phase);
+    for (const listener of saved.listeners) sem.on('Control:StateChanged', listener);
+  });
+
+  it('queues the domains again for a category already active in the init phase', async () => {
+    tlsc.setPhase('init');
+    await categoryUpdater.activateTLSCategory(CAT);
+    await categoryUpdater.activateTLSCategory(CAT);
+    expect(refreshed).to.equal(2);
+  });
+
+  it('writes nothing again for a category already active in the autonomous phase', async () => {
+    tlsc.setPhase('autonomous');
+    await categoryUpdater.activateTLSCategory(CAT);
+    await categoryUpdater.activateTLSCategory(CAT);
+    expect(refreshed).to.equal(1);
+  });
+
+  it('writes the domains again while an unenforce refresh is pending in the autonomous phase', async () => {
+    tlsc.setPhase('autonomous');
+    await categoryUpdater.activateTLSCategory(CAT);
+    tlsc.isRefreshPending = () => true;
+    await categoryUpdater.activateTLSCategory(CAT);
+    expect(refreshed).to.equal(2);
   });
 });

@@ -23,6 +23,7 @@ const platform = PlatformLoader.getPlatform()
 const Config = require('./config.js')
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const { rrWithErrHandling } = require('../util/requestWrapper.js')
+const localApi = require('../util/localApi.js');
 
 const util = require('util')
 const querystring = require('querystring');
@@ -33,7 +34,7 @@ const sysManager = require('./SysManager.js');
 const Message = require('./Message.js');
 const Constants = require("./Constants.js");
 const fsp = require('fs').promises;
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 const {fileExist, fileRemove} = require('../util/util.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
@@ -249,7 +250,7 @@ class FWAPC {
         log.error(`Failed to invoke update_assets.sh`, err.message);
       });
     }
-    await exec(`sudo systemctl start fwapc`).catch((err) => {
+    await execFile("sudo", ["systemctl", "start", "fwapc"]).catch((err) => {
       log.error(`Failed to start fwapc.service`, err.message);
     });
     await this.addCronJobs();
@@ -259,7 +260,7 @@ class FWAPC {
     const assetsLstPath = `${f.getUserConfigFolder()}/assets.fwapc/01_assets_fwapc.lst`;
     if (await fileExist(assetsLstPath))
       await fileRemove(assetsLstPath);
-    await exec(`sudo systemctl stop fwapc`).catch((err) => {
+    await execFile("sudo", ["systemctl", "stop", "fwapc"]).catch((err) => {
       log.error(`Failed to start fwapc.service`, err.message);
     });
     await this.removeCronJobs();
@@ -269,7 +270,7 @@ class FWAPC {
     log.info("Adding fwapc update cron jobs");
     await fsp.unlink(`${f.getUserConfigFolder()}/fwapc_crontab`).catch((err) => {});
     await fsp.symlink(`${f.getFirewallaHome()}/etc/crontab.fwapc`, `${f.getUserConfigFolder()}/fwapc_crontab`).catch((err) => {});
-    await exec(`${f.getFirewallaHome()}/scripts/update_crontab.sh`).catch((err) => {
+    await execFile(`${f.getFirewallaHome()}/scripts/update_crontab.sh`, []).catch((err) => {
       log.error(`Failed to invoke update_crontab.sh in addCronJobs`, err.message);
     });
   }
@@ -277,7 +278,7 @@ class FWAPC {
   async removeCronJobs() {
     log.info("Removing fwapc update cron jobs");
     await fsp.unlink(`${f.getUserConfigFolder()}/fwapc_crontab`).catch((err) => {});
-    await exec(`${f.getFirewallaHome()}/scripts/update_crontab.sh`).catch((err) => {
+    await execFile(`${f.getFirewallaHome()}/scripts/update_crontab.sh`, []).catch((err) => {
       log.error(`Failed to invoke update_crontab.sh in removeCronJobs`, err.message);
     });
   }
@@ -394,32 +395,7 @@ class FWAPC {
   }
 
   async apiCall(method, path, body) {
-    const options = {
-      method: method,
-      headers: {
-        "Accept": "application/json"
-      },
-      timeout: this.get_timeout(path),
-      url: fwapcInterface + path,
-      json: true
-    };
-
-    if(body) {
-      options.body = body;
-    }
-    try {
-      const resp = await rp(options);
-      let r =  {code: resp.statusCode, body: resp.body};
-      if (resp.statusCode === 500) {
-        r.msg = resp.body;
-      }
-      return r;
-    } catch (e) {
-      if (e.message === 'ESOCKETTIMEDOUT' || e.message === 'ETIMEDOUT') {
-        return {code: 504, msg: e.message}; // 504 Gateway Timeout
-      }
-      return {code: 503, msg: e.message};
-    }
+    return localApi.call(fwapcInterface, method, path, body, { timeout: this.get_timeout(path), errorCode: localApi.gatewayErrorCode });
   }
 
   async setGroup(groupId, data) {

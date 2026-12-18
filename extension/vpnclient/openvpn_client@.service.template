@@ -6,6 +6,7 @@ After=network.target
 Restart=always
 RestartSec=3
 LogNamespace=nosyslog
+LogLevelMax=notice
 ExecStart=/home/pi/firewalla/extension/vpnclient/service_start.sh %i
 
 [Install]

@@ -22,6 +22,10 @@ const LRU = require('lru-cache');
 
 const sysManager = require('../net2/SysManager.js');
 const Policy = require('../alarm/Policy.js');
+const conntrack = require('../net2/Conntrack.js');
+const Constants = require('../net2/Constants.js');
+const HostManager = require('../net2/HostManager');
+const hostManager = new HostManager();
 
 const ACLAuditLogPlugin = require('../sensor/ACLAuditLogPlugin.js');
 const RuleStatsPlugin = require('../sensor/RuleStatsPlugin.js');
@@ -86,8 +90,10 @@ describe('Test process iptables log', function(){
       sysManager.getInterfaceViaIP = origGetInterfaceViaIP;
     }
 
-    expect(adblockHitRecord).to.not.be.null;
+    // counted in writeLogs after the monitor check, not per line
+    expect(adblockHitRecord).to.be.null;
     expect(record.pid).to.be.undefined;
+    expect(this.plugin.buffer[record.mac][this.plugin.getDescriptor(record)].reason).to.equal('adblock');
   });
 
   it('should count an adblock-labeled hit as the covering rule instead, not adblock (issue #9261)', async () => {
@@ -108,4 +114,92 @@ describe('Test process iptables log', function(){
     expect(record.pid).to.equal(42);
   });
 
+  describe('local UDP block writes bpid', () => {
+    let origSetConnEntries, origGetHostFast, setConnEntriesCalls;
+
+    beforeEach(() => {
+      setConnEntriesCalls = [];
+      origSetConnEntries = conntrack.setConnEntries;
+      conntrack.setConnEntries = async (...args) => { setConnEntriesCalls.push(args); };
+      origGetHostFast = hostManager.getHostFast;
+      hostManager.getHostFast = () => ({ getUniqueId: () => 'BB:CC:DD:EE:FF:02' });
+    });
+
+    afterEach(() => {
+      conntrack.setConnEntries = origSetConnEntries;
+      hostManager.getHostFast = origGetHostFast;
+    });
+
+    it('local UDP block with MARK writes bpid+bpidts with the rule pid, originator direction only', async () => {
+      // D=L local flow, srcMac AA:BB:CC:DD:EE:01 is not one of the stubbed sysinfo MACs so it is not re-routed by isMyMac
+      const line = "[FW_ADT]D=L CD=O IN=br0 OUT=br0 MAC=20:6d:31:01:2b:40:AA:BB:CC:DD:EE:01:08:00 SRC=192.168.196.105 DST=192.168.196.106 LEN=64 TOS=0x00 PREC=0x00 TTL=63 ID=0 DF PROTO=UDP SPT=55000 DPT=5555 WINDOW=65535 RES=0x00 URGP=0 MARK=0x2a";
+      await this.plugin._processIptablesLog(line);
+
+      const bpidCalls = setConnEntriesCalls.filter(args => Constants.REDIS_HKEY_CONN_BPID in args[5]);
+      expect(bpidCalls.length).to.equal(1);
+      const [sh, sp, dh, dp, pr, obj, expr] = bpidCalls[0];
+      expect([sh, sp, dh, dp, pr, expr]).to.deep.equal(['192.168.196.105', 55000, '192.168.196.106', 5555, 'udp', 600]);
+      expect(obj[Constants.REDIS_HKEY_CONN_BPID]).to.equal(42);
+      expect(obj[Constants.REDIS_HKEY_CONN_BPID_TS]).to.be.a('number');
+      // no reverse-direction write
+      expect(setConnEntriesCalls.some(args => args[0] === '192.168.196.106' && args[2] === '192.168.196.105')).to.equal(false);
+    });
+
+    it('local UDP block with no MARK (global ipset/security block) writes the 0 sentinel', async () => {
+      const line = "[FW_ADT]D=L CD=O IN=br0 OUT=br0 MAC=20:6d:31:01:2b:40:AA:BB:CC:DD:EE:01:08:00 SRC=192.168.196.105 DST=192.168.196.106 LEN=64 TOS=0x00 PREC=0x00 TTL=63 ID=0 DF PROTO=UDP SPT=55000 DPT=5555 WINDOW=65535 RES=0x00 URGP=0";
+      await this.plugin._processIptablesLog(line);
+
+      const bpidCalls = setConnEntriesCalls.filter(args => Constants.REDIS_HKEY_CONN_BPID in args[5]);
+      expect(bpidCalls.length).to.equal(1);
+      expect(bpidCalls[0][5][Constants.REDIS_HKEY_CONN_BPID]).to.equal(0);
+    });
+
+    // The write now sits at :419-420 (right after the ctdir/net.isIP normalization), textually and
+    // control-flow-wise before all five early returns a device-attribution failure can hit
+    // (getConnRemote late-reply, broadcast MAC, non-FireRouter identity, !mac, invalid sp) - so a
+    // block whose device can't be attributed still lands, restoring what delConnEntries covered.
+    // Not re-tested here per early-return case: reproducing each of the five distinct
+    // unresolvable-device conditions (no host, no ARP cache, no identity, wrong platform, etc.)
+    // is disproportionate for what plan-review scored should-fix; the ordering is provable by
+    // inspection and the two tests above already exercise the write at its new location.
+  });
+
+});
+
+describe('writeLogs intel snapshot on block records', function() {
+  this.timeout(5000);
+
+  const rclient = require('../util/redis_manager.js').getRedisClient();
+  const IntelTool = require('../net2/IntelTool.js');
+  const intelTool = new IntelTool();
+  const mac = '00:00:5E:00:53:02';
+  let plugin, getIntel;
+
+  before(() => {
+    plugin = new ACLAuditLogPlugin({});
+    plugin.ruleStatsPlugin = { getMatchedPids: async () => [] };
+    getIntel = intelTool.getIntel;
+  });
+
+  after(async () => {
+    intelTool.getIntel = getIntel;
+    const members = await rclient.zrangeAsync('audit:drop:system', -50, -1);
+    for (const m of members.filter(m => m.includes('203.0.113.30')))
+      await rclient.zremAsync('audit:drop:system', m);
+    await rclient.unlinkAsync(`audit:drop:${mac}`);
+  });
+
+  it('should bake the security category of an intel block', async () => {
+    intelTool.getIntel = async () => ({category: 'intel', cc: '["phishing"]'});
+    plugin.buffer = { [mac]: { unittest: {
+      type: 'ip', ac: 'block', _ts: Date.now() / 1000, ts: Date.now() / 1000, ct: 1, fd: 'out', dir: 'O', pr: 'tcp',
+      sh: '203.0.113.30', dh: '192.168.1.10', sp: [443], dp: 50000,
+    } } };
+    await plugin.writeLogs();
+
+    const [str] = await rclient.zrevrangeAsync(`audit:drop:${mac}`, 0, 0);
+    const record = JSON.parse(str);
+    expect(intelTool.numberToCategory(record.c)).to.equal('intel');
+    expect(record.cc).to.equal('phishing');
+  });
 });

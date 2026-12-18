@@ -99,11 +99,11 @@ function addNetdev(tree, name, wireless) {
 
 // loads SysInfo.js with lsusb answered from `lines`, /sys from `tree` and the NICs of the
 // platform from `nicNames`. lsusb rejects when lines is null, the way it does when not installed
-function loadSysInfo(lines, tree = newTree(), nicNames = ['eth0', 'eth1', 'wlan0', 'wlan1'], nativeIds = []) {
+function loadSysInfo(lines, tree = newTree(), nicNames = ['eth0', 'eth1', 'wlan0', 'wlan1'], nativeIds = [], usbSupported = true) {
   let lsusbCalls = 0;
   const sysInfo = proxyquire('../extension/sysinfo/SysInfo.js', {
     'child-process-promise': {
-      exec: async (cmd) => {
+      execFile: async (cmd) => {
         if (cmd !== 'lsusb')
           throw new Error(`Command failed: ${cmd}`);
         lsusbCalls++;
@@ -117,6 +117,7 @@ function loadSysInfo(lines, tree = newTree(), nicNames = ['eth0', 'eth1', 'wlan0
       getPlatform: () => ({
         getAllNicNames: () => nicNames,
         getNativeUsbDeviceIds: () => nativeIds,
+        isUsbAccessorySupported: () => usbSupported,
         isDockerSupported: () => false,
       }),
     },
@@ -256,6 +257,12 @@ describe('SysInfo.getUsbInfo', function () {
   it('should report nothing at all when lsusb is not available', async () => {
     const { sysInfo } = loadSysInfo(null);
     expect(await sysInfo.getUsbInfo()).to.be.null;
+  });
+
+  it('should not run lsusb on a platform without USB accessory support', async () => {
+    const { sysInfo, lsusbCalls } = loadSysInfo([LSUSB.rootHub2, LSUSB.btDongle], newTree(), undefined, [], false);
+    expect(await sysInfo.getUsbInfo()).to.be.null;
+    expect(lsusbCalls()).to.equal(0);
   });
 
   it('should cache the result instead of running lsusb on every call', async () => {
