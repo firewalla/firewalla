@@ -27,6 +27,13 @@ const log = require('../net2/logger.js')(__filename, 'info');
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const delay = require('../util/util.js').delay;
 const LRU = require('lru-cache');
+const PolicyManager2 = require('../alarm/PolicyManager2.js');
+const ExceptionManager = require('../alarm/ExceptionManager.js');
+const tm = require('../alarm/TrustManager.js');
+const bone = require('../lib/Bone.js');
+const IntelLoader = require('../intel/IntelLoader.js');
+const NetworkProfileManager = require('../net2/NetworkProfileManager.js');
+const HostManager = require('../net2/HostManager.js');
 
 const am2 = new AlarmManager2();
 
@@ -402,5 +409,279 @@ describe('Test alarm cache', function(){
     expect(await am2._fallbackAlarmCache(['test_type'])).to.be.false;
     let result = am2._queryCachedAlarmIds(10, Date.now()/1000, false, 'active', {types: ["test_type"]});
     expect(result).to.be.eql([]);
+  });
+});
+
+// the queue's own methods are replaced, so no job reaches redis and no FireMain is needed; the job
+// events are emitted on the queue the way bee-queue does when FireMain finishes a job
+describe('Alarm queue', function () {
+  this.timeout(10000);
+
+  const queueConfig = () => fc.getConfig().alarms.queue;
+  const alarm = { type: 'ALARM_INTEL', device: 'Test Device' };
+  let originals, saved, ids, onSave, waiting, config;
+
+  before(async () => {
+    await fc.getConfig(true);
+    await am2.queue.ready();
+  });
+
+  beforeEach(() => {
+    originals = { createJob: am2.queue.createJob, checkHealth: am2.queue.checkHealth };
+    config = Object.assign({}, queueConfig());
+    saved = [];
+    waiting = 0;
+    ids = [];
+    onSave = () => {};
+    am2.queue.checkHealth = async () => ({ waiting });
+    am2.queue.createJob = data => {
+      const job = {
+        timeout() { return job; },
+        setId(id) { job.id = id; return job; },
+        async save() { saved.push(data); ids.push(job.id); await onSave(job); return job; }
+      };
+      return job;
+    };
+  });
+
+  afterEach(() => {
+    Object.assign(am2.queue, originals);
+    Object.assign(queueConfig(), config);
+  });
+
+  it('should save a job and not wait for its result', async () => {
+    expect(await am2.enqueueAlarm(alarm, true, { cooldown: 60 })).to.be.true;
+    expect(saved).to.deep.equal([{ alarm, profile: { cooldown: 60 }, action: 'create' }]);
+    expect(am2.jobWaiters.size).to.equal(0);
+  });
+
+  it('should drop an alarm while the queue is full, and take one again below the limit', async () => {
+    queueConfig().maxWaiting = 2;
+    waiting = 2;
+    expect(await am2.enqueueAlarm(alarm)).to.be.false;
+    expect(saved).to.be.empty;
+    waiting = 1;
+    expect(await am2.enqueueAlarm(alarm)).to.be.true;
+    expect(saved).to.have.lengthOf(1);
+  });
+
+  it('should resolve a waiting caller with the alarm ID of its own job', async () => {
+    const first = am2.enqueueAlarm(alarm, true, undefined, true);
+    const second = am2.enqueueAlarm(alarm, true, undefined, true);
+    await delay(100);
+    expect(am2.jobWaiters.size).to.equal(2);
+    expect(ids[0]).to.be.a('string').and.not.equal(ids[1]);
+    am2.queue.emit('job succeeded', ids[1], 12);
+    am2.queue.emit('job succeeded', ids[0], 0);
+    expect(await first).to.equal(0);
+    expect(await second).to.equal(12);
+    expect(am2.jobWaiters.size).to.equal(0);
+  });
+
+  it('should resolve a waiting caller with the error code when the alarm is refused', async () => {
+    const result = am2.enqueueAlarm(alarm, true, undefined, true);
+    await delay(100);
+    am2.queue.emit('job succeeded', ids[0], 'ERR_DUP_ALARM');
+    expect(await result).to.equal('ERR_DUP_ALARM');
+  });
+
+  it('should resolve a waiting caller whose result arrives before the save returns', async () => {
+    onSave = job => { am2.queue.emit('job succeeded', job.id, 7); };
+    expect(await am2.enqueueAlarm(alarm, true, undefined, true)).to.equal(7);
+    expect(am2.jobWaiters.size).to.equal(0);
+  });
+
+  it('should resolve a waiting caller with false when the job is not saved', async () => {
+    onSave = () => { throw new Error('save failed'); };
+    expect(await am2.enqueueAlarm(alarm, true, undefined, true)).to.be.false;
+    expect(am2.jobWaiters.size).to.equal(0);
+  });
+
+  it('should resolve a waiting caller with false when the job fails or gives no result in time', async () => {
+    const failed = am2.enqueueAlarm(alarm, true, undefined, true);
+    await delay(100);
+    am2.queue.emit('job failed', ids[0], new Error('job timed out'));
+    expect(await failed).to.be.false;
+
+    queueConfig().jobTimeout = 0.1;
+    expect(await am2.enqueueAlarm(alarm, true, undefined, true)).to.be.false;
+    expect(am2.jobWaiters.size).to.equal(0);
+  });
+});
+
+// the handler FireMain gives to the queue is taken from a second setupAlarmQueue() run as FireMain.
+// process(), destroy() and checkStalledJobs() are replaced, so this process takes no job from redis
+describe('Alarm queue worker', function () {
+  this.timeout(10000);
+
+  const Queue = require('../util/BeeQueue.js');
+  const f = require('../net2/Firewalla.js');
+  const IdentityManager = require('../net2/IdentityManager.js');
+  const stubs = [[f, 'isMain'], [NetworkProfileManager, 'isInitialized'], [IdentityManager, 'isInitialized']];
+  const job = age => ({
+    id: 'test', options: { timestamp: Date.now() - age * 1000 },
+    data: { alarm: { type: 'ALARM_INTEL', device: 'Test Device' }, action: 'create' }
+  });
+  let handler, checkAndSave, checked, done;
+
+  before(async () => {
+    await fc.getConfig(true);
+    const saved = { queue: am2.queue, jobWaiters: am2.jobWaiters, stubs: stubs.map(([obj, name]) => obj[name]) };
+    try {
+      for (const [obj, name] of stubs) obj[name] = () => true;
+      Queue.prototype.process = h => { handler = h; };
+      Queue.prototype.destroy = Queue.prototype.checkStalledJobs = async () => {};
+      await am2.setupAlarmQueue();
+      await am2.queue.ready();
+      await am2.queue.close();
+    } finally {
+      for (const name of ['process', 'destroy', 'checkStalledJobs']) delete Queue.prototype[name];
+      stubs.forEach(([obj, name], i) => { obj[name] = saved.stubs[i]; });
+      am2.queue = saved.queue;
+      am2.jobWaiters = saved.jobWaiters;
+    }
+  });
+
+  beforeEach(() => {
+    checked = 0;
+    done = 0;
+    am2.checkAndSaveAsync = async () => { checked++; return checkAndSave(); };
+  });
+
+  afterEach(() => {
+    delete am2.checkAndSaveAsync;
+  });
+
+  it('should drop a job older than maxAge without checking the alarm', async () => {
+    checkAndSave = () => '12';
+    const maxAge = fc.getConfig().alarms.queue.maxAge;
+    expect(await handler(job(maxAge + 60), () => done++)).to.be.undefined;
+    expect(checked).to.equal(0);
+    expect(await handler(job(maxAge - 60), () => done++)).to.equal(12);
+    expect(checked).to.equal(1);
+  });
+
+  it('should return the alarm ID as a number', async () => {
+    checkAndSave = () => '12';
+    expect(await handler(job(0), () => done++)).to.equal(12);
+    checkAndSave = () => 0;
+    expect(await handler(job(0), () => done++)).to.equal(0);
+    expect(done).to.equal(2);
+  });
+
+  it('should return the error code when the alarm is refused, and false for an error without one', async () => {
+    checkAndSave = () => { throw Object.assign(new Error('duplicated'), { code: 'ERR_DUP_ALARM' }); };
+    expect(await handler(job(0), () => done++)).to.equal('ERR_DUP_ALARM');
+    // the worker logs this error with its stack, which reads as a failure in the test output
+    const loggerManager = require('../net2/LoggerManager.js');
+    const level = loggerManager.loggers['AlarmManager2'].effectiveLogLevel;
+    loggerManager.setLogLevel('AlarmManager2', 'none');
+    try {
+      checkAndSave = () => { throw new Error('redis is down'); };
+      expect(await handler(job(0), () => done++)).to.be.false;
+    } finally {
+      loggerManager.setLogLevel('AlarmManager2', level);
+    }
+    expect(done).to.equal(2);
+  });
+});
+
+// a rule matching the alarm would normally mute it; every check before and after pm2.match is
+// stubbed so the outcome depends only on whether the policy match ran
+describe('Alarm policy match under emergency access', function () {
+  this.timeout(10000);
+
+  const INTF = '00000000-0000-0000-0000-0000000000aa';
+  const OTHER_INTF = '00000000-0000-0000-0000-0000000000bb';
+  const pm2 = new PolicyManager2();
+  const exceptionManager = new ExceptionManager();
+  const hostManager = new HostManager();
+
+  const originals = [];
+  let networkPolicy;
+  let systemPolicy;
+  let policyMatchCalls;
+
+  function stub(obj, name, fn) {
+    originals.push([obj, name, obj[name]]);
+    obj[name] = fn;
+  }
+
+  function newAlarm(intf) {
+    const alarm = new Alarm.PornAlarm(Date.now() / 1000, 'test-device', 'example.com', {
+      'p.device.name': 'test-device',
+      'p.device.id': 'test-device',
+      'p.device.mac': '00:00:5E:00:53:01',
+      'p.device.ip': '192.0.2.10',
+      'p.dest.name': 'example.com',
+      'p.dest.ip': '198.51.100.7',
+      'p.dest.port': 443,
+      'p.intf.id': intf,
+    });
+    alarm.getDevice = async () => ({ policy: {} });
+    return alarm;
+  }
+
+  async function check(alarm) {
+    try {
+      await am2.checkAndSaveAsync(alarm);
+    } catch (err) {
+      return err.code;
+    }
+    return null;
+  }
+
+  before(async () => {
+    await hostManager.loadPolicyAsync();
+    systemPolicy = hostManager.policy;
+
+    stub(IntelLoader, 'enrichAlarm', async (alarm) => alarm);
+    stub(am2, 'dedup', async () => false);
+    stub(am2, 'hasRelatedAppTimeUsage', async () => true);
+    stub(exceptionManager, 'match', async () => []);
+    stub(exceptionManager, 'isFirewallaCloud', () => false);
+    stub(pm2, 'match', async () => { policyMatchCalls++; return true; });
+    stub(tm, 'matchAlarm', async () => false);
+    stub(bone, 'arbitration', async () => {
+      const err = new Error('reached cloud arbitration');
+      err.code = 'REACHED_ARBITRATION';
+      throw err;
+    });
+    stub(NetworkProfileManager, 'getNetworkProfile', (uuid) => uuid === INTF ? { policy: networkPolicy } : null);
+  });
+
+  after(() => {
+    for (const [obj, name, fn] of originals.reverse())
+      obj[name] = fn;
+    hostManager.policy = systemPolicy;
+  });
+
+  beforeEach(() => {
+    policyMatchCalls = 0;
+    networkPolicy = { acl: true };
+    hostManager.policy = Object.assign({}, systemPolicy, { acl: true });
+  });
+
+  it('should drop the alarm as covered by a rule when emergency access is off', async () => {
+    expect(await check(newAlarm(INTF))).to.equal('ERR_BLOCKED_BY_POLICY_ALREADY');
+    expect(policyMatchCalls).to.equal(1);
+  });
+
+  it('should skip the rule match when emergency access is on for the alarm\'s network', async () => {
+    networkPolicy = { acl: false };
+    expect(await check(newAlarm(INTF))).to.equal('REACHED_ARBITRATION');
+    expect(policyMatchCalls).to.equal(0);
+  });
+
+  it('should still match rules for an alarm on another network', async () => {
+    networkPolicy = { acl: false };
+    expect(await check(newAlarm(OTHER_INTF))).to.equal('ERR_BLOCKED_BY_POLICY_ALREADY');
+    expect(policyMatchCalls).to.equal(1);
+  });
+
+  it('should skip the rule match when emergency access is on for the whole box', async () => {
+    hostManager.policy.acl = false;
+    expect(await check(newAlarm(INTF))).to.equal('REACHED_ARBITRATION');
+    expect(policyMatchCalls).to.equal(0);
   });
 });

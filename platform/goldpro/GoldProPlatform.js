@@ -16,6 +16,7 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const firestatusBaseURL = "http://127.0.0.1:9966";
 const f = require('../../net2/Firewalla.js')
 const { execFile } = require('child-process-promise');
@@ -73,7 +74,12 @@ class GoldProPlatform extends Platform {
   }
 
   getLSBCodeName() {
-    return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
+    try {
+      return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
   }
 
   isUbuntu20() {
@@ -258,7 +264,7 @@ class GoldProPlatform extends Platform {
 
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }]
@@ -298,6 +304,19 @@ class GoldProPlatform extends Platform {
   }
 
   isDNSFlowSupported() { return true }
+
+  async isSuricataFromAssetsSupported() {
+    // the suricata asset is built against the Ubuntu 22.04 image (glibc, /opt/pfring)
+    const codename = await execFile("lsb_release", ["-cs"]).then(result => result.stdout.trim()).catch((err) => {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return null;
+    });
+    return codename === "jammy";
+  }
+
+  getSuricataAssetPath() {
+    return "/goldpro/assets/u22/suricata.tar.gz";
+  }
 }
 
 module.exports = GoldProPlatform;

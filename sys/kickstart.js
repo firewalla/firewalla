@@ -413,7 +413,7 @@ async function login() {
     token: eptcloud.token,
     gid: gid
   })
-  log.info("Set sys:ept", eptcloud.eid, eptcloud.token, gid);
+  log.info("Set sys:ept", eptcloud.eid, gid);
 
   process.on('SIGTERM', exitHandler.bind(null, {
     terminated: true, cleanup: true, gid: gid, exit: true, event: "SIGTERM"

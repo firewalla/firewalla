@@ -36,7 +36,6 @@
 const log = require("./logger.js")(__filename);
 
 const layer2 = require('../util/Layer2.js');
-const nmap = require('./Nmap.js');
 const f = require('../net2/Firewalla.js');
 const SysTool = require('../net2/SysTool.js')
 const sysTool = new SysTool()
@@ -62,6 +61,7 @@ const { exec, execFile } = require('child-process-promise');
 const era = require('../event/EventRequestApi.js');
 const AsyncLock = require('../vendor_lib/async-lock');
 const Constants = require("./Constants.js");
+const scheduler = require('../util/scheduler.js');
 const lock = new AsyncLock();
 const LOCK_INIT = "LOCK_INIT";
 
@@ -125,6 +125,11 @@ async function getInterface(intf) {
 
 async function getPowerMode() {
   return localGet("/config/power_mode");
+}
+
+// one attempt: a firerouter without the route answers 404, and init data should not wait on retries
+async function getSshdListenState() {
+  return localGet("/config/sshd/listen_state", 1);
 }
 
 async function setPowerMode(powerMode) {
@@ -244,8 +249,9 @@ async function generateNetworkInfo() {
       case "wan": {
         gateway = intf.config.gateway || intf.state.gateway;
         gateway6 = intf.config.gateway6 || intf.state.gateway6;
-        if (!intfName.startsWith("pppoe")) {
-          gatewayMac = gateway && await layer2.getMACAsync(gateway) || gateway6 && await nmap.neighborSolicit(gateway6);
+        // only bridge mode reads a WAN's gatewayMac, and bridge mode runs on the dhcp mode key
+        if (!intfName.startsWith("pppoe") && mode === Mode.MODE_DHCP) {
+          gatewayMac = gateway && await layer2.getMACAsync(gateway) || gateway6 && await layer2.getMAC6Async(gateway6, intfName);
         }
         break;
       }
@@ -297,6 +303,8 @@ async function generateNetworkInfo() {
       redisIntf.ready = intf.state.wanConnState.ready || false;
       redisIntf.active = intf.state.wanConnState.active || false;
       redisIntf.pendingTest = intf.state.wanConnState.pendingTest || false;
+      if (intf.state.wanConnState.backup === true)
+        redisIntf.backup = true;
     }
 
     if (intf.state && intf.state.hasOwnProperty("essid")) {
@@ -352,9 +360,60 @@ let wanType = null
 let intfNameMap = {}
 let intfUuidMap = {}
 
+function getWanConnState(intfName) {
+  return intfNameMap[intfName] && intfNameMap[intfName].state && intfNameMap[intfName].state.wanConnState;
+}
+
+// first active WAN, else first inUse WAN, else the fallback
+function pickDefaultWan(candidates, fallback) {
+  return candidates.find(i => _.get(getWanConnState(i), "active") === true)
+    || candidates.find(i => _.get(getWanConnState(i), "inUse") === true)
+    || fallback;
+}
+
+// backup.viaIntfs that firerouter runs as backups: it skips names also used as primaries, older firerouter flags none
+function getBackupWans(defaultRoutingConfig) {
+  const viaIntfs = _.get(defaultRoutingConfig, "backup.viaIntfs");
+  return _.isArray(viaIntfs)
+    ? _.uniq(viaIntfs).filter(i => _.get(getWanConnState(i), "backup") === true)
+    : [];
+}
+
+// dualwan_state value of the OK state: expected-active WANs active, all WANs ready
+function okStateValue(activeBitMask, expectedActiveIdx) {
+  return expectedActiveIdx.reduce((mask, idx) => mask & ~(1 << (idx * 2)), activeBitMask);
+}
+
+// load_balance re-routes VPN clients from init instead, every nextHop change there is wanSwitched
+function vpnRerouteNeeded(type, wanSwitched) {
+  return type === Constants.WAN_TYPE_FAILOVER && !!wanSwitched;
+}
+
+// backup WAN carrying traffic as of the last FireMain init, undefined before the first one
+let lastBackupWanInUse = undefined;
+
+// records the backup WAN carrying traffic, true when it changed since the last init
+// a config change can move traffic to or off a backup with no wan conn change message, single resets the baseline
+function backupWanChanged(type, backupWanInUse) {
+  if (type !== Constants.WAN_TYPE_LB && type !== Constants.WAN_TYPE_FAILOVER) {
+    lastBackupWanInUse = null;
+    return false;
+  }
+  const changed = lastBackupWanInUse !== undefined && lastBackupWanInUse !== backupWanInUse;
+  if (changed)
+    log.info(`Backup WAN in use changed from ${lastBackupWanInUse} to ${backupWanInUse}, re-routing VPN clients`);
+  lastBackupWanInUse = backupWanInUse;
+  return changed;
+}
+
 class FireRouter {
   constructor() {
     log.info(`platform is: ${platform.constructor.name}`);
+
+    // triggers during a running init collapse into one follow-up init
+    this.reloadJob = new scheduler.UpdateJob(this.reloadInit.bind(this));
+    // tc, pcap tap and RSPAN redirects are lost only when their devices are recreated or a LAN is added
+    this.tcGate = new scheduler.ChangeGate("tc", () => this.tcInputs(), () => require('./SysManager.js').isInputGateOn());
 
     const fwConfig = Config.getConfig();
 
@@ -389,10 +448,11 @@ class FireRouter {
           break;
         }
         case Message.MSG_FR_IFACE_CHANGE_APPLIED : {
-          log.info("Interface config is changed, schedule reload from FireRouter and restart Pcap tool ...");
+          log.info("Interface config is changed, schedule reload from FireRouter and check Pcap tool and tc filters ...");
           reloadNeeded = true;
-          this.pcapRestartNeeded = true;
-          this.tcFilterRefreshNeeded = true;
+          // a hint only: pcap and tc rebuild when what they are built on changed
+          this.ifaceChangeHint = true;
+          this.tcGate.touch();
           break;
         }
         case Message.MSG_SECONDARY_IFACE_UP: {
@@ -467,14 +527,21 @@ class FireRouter {
   scheduleReload() {
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
-    this.reloadTaskOngoing = true;
     this.reloadTask = setTimeout(() => {
-      this.init().catch((err) => {
-        log.error("Failed to reload init", err.message);
-      }).finally(() => {
-        this.reloadTaskOngoing = false;
-      });
+      this.reloadTask = null;
+      this.reloadJob.exec();
     }, 3000);
+  }
+
+  async reloadInit() {
+    await this.init().catch((err) => {
+      log.error("Failed to reload init", err.message);
+    });
+  }
+
+  // a reload is scheduled, running or queued
+  get reloadTaskOngoing() {
+    return !!this.reloadTask || this.reloadJob.isRunning();
   }
 
   async init(first = false) {
@@ -482,10 +549,13 @@ class FireRouter {
       const lastMonitoringIntfNames = monitoringIntfNames;
       const lastRspanIntfNames = rspanIntfNames;
       const routingWans = [];
+      let backupIntfs = [];
       const tcFilterRefreshNeeded = this.tcFilterRefreshNeeded;
       this.tcFilterRefreshNeeded = false;
       const pcapRestartNeeded = this.pcapRestartNeeded;
       this.pcapRestartNeeded = false;
+      const ifaceChangeHint = this.ifaceChangeHint;
+      this.ifaceChangeHint = false;
 
       if (platform.isFireRouterManaged()) {
         // fireroute
@@ -539,34 +609,22 @@ class FireRouter {
                 viaIntfs.push(...defaultRoutingConfig.viaIntfs);
               } else {
                 primaryWanIntfName = defaultRoutingConfig.viaIntf;
-                viaIntfs.push(defaultRoutingConfig.viaIntf, defaultRoutingConfig.viaIntf2);
+                // viaIntf2 is optional, an undefined entry would count as a never-ready WAN in overall_wan_state
+                viaIntfs.push(..._.compact([defaultRoutingConfig.viaIntf, defaultRoutingConfig.viaIntf2]));
               }
-              for (const viaIntf of viaIntfs) {
-                routingWans.push(viaIntf);
-                const state = intfNameMap[viaIntf] && intfNameMap[viaIntf].state;
-                if (state && state.wanConnState && state.wanConnState.active === true) {
-                  defaultWanIntfName = viaIntf;
-                }
-              }
-              if (!defaultWanIntfName) {
-                const inUseIntf = viaIntfs.find(viaIntf => {
-                  const state = intfNameMap[viaIntf] && intfNameMap[viaIntf].state;
-                  return state && state.wanConnState && state.wanConnState.inUse === true;
-                });
-                defaultWanIntfName = inUseIntf || primaryWanIntfName;
-              }
+              // an active backup carries traffic, so it is the default WAN while primaryWanIntfName stays the configured primary
+              backupIntfs = getBackupWans(defaultRoutingConfig);
+              routingWans.push(...viaIntfs, ...backupIntfs);
+              defaultWanIntfName = pickDefaultWan(viaIntfs.concat(backupIntfs), primaryWanIntfName);
               break;
             }
             case Constants.WAN_TYPE_LB: {
               if (defaultRoutingConfig.nextHops && defaultRoutingConfig.nextHops.length > 0) {
-                // load balance default route: first active WAN in nextHops+intfNameMap, else first inUse WAN
-                for (const nextHop of defaultRoutingConfig.nextHops) {
-                  routingWans.push(nextHop.viaIntf);
-                }
-                const getWanConnState = (viaIntf) => intfNameMap[viaIntf] && intfNameMap[viaIntf].state && intfNameMap[viaIntf].state.wanConnState;
-                const firstActive = defaultRoutingConfig.nextHops.find(nh => { const s = getWanConnState(nh.viaIntf); return s && s.active === true; });
-                const firstInUse = defaultRoutingConfig.nextHops.find(nh => { const s = getWanConnState(nh.viaIntf); return s && s.inUse === true; });
-                defaultWanIntfName = (firstActive && firstActive.viaIntf) || (firstInUse && firstInUse.viaIntf) || defaultRoutingConfig.nextHops[0].viaIntf;
+                // load balance default route: first active WAN in nextHops then flagged backups (state from intfNameMap), else first inUse WAN
+                const nextHopIntfs = defaultRoutingConfig.nextHops.map(nextHop => nextHop.viaIntf);
+                backupIntfs = getBackupWans(defaultRoutingConfig);
+                routingWans.push(...nextHopIntfs, ...backupIntfs);
+                defaultWanIntfName = pickDefaultWan(nextHopIntfs.concat(backupIntfs), nextHopIntfs[0]);
                 primaryWanIntfName = defaultWanIntfName;
               }
               break;
@@ -778,25 +836,36 @@ class FireRouter {
       this.ready = true
 
       if (f.isMain()) {
+        // init follows every WAN change, so a backup takeover or return is seen here whatever the message order
+        // an inUse but unready backup still carries traffic when no WAN is active, so active is not required
+        if (backupWanChanged(wanType, backupIntfs.includes(defaultWanIntfName) ? defaultWanIntfName : null)) {
+          const VPNClient = require('../extension/vpnclient/VPNClient.js');
+          VPNClient.notifyWanSwitched();
+        }
         if (pcapRestartNeeded || !platform.isFireRouterManaged() && first || !_.isEqual(monitoringIntfNames, lastMonitoringIntfNames) || !_.isEqual(rspanIntfNames, lastRspanIntfNames)) {
           sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED });
+        } else if (ifaceChangeHint) {
+          // the pcap plugins restart only if their own listen inputs changed
+          sem.emitLocalEvent({ type: Message.MSG_PCAP_RESTART_NEEDED, reason: Message.PCAP_RESTART_REASON_IFACE_CHANGE });
         }
-        if (first || tcFilterRefreshNeeded || !_.isEqual(rspanIntfNames, lastRspanIntfNames)) {
+        const tcForced = first || tcFilterRefreshNeeded || !_.isEqual(rspanIntfNames, lastRspanIntfNames);
+        if (tcForced || ifaceChangeHint) {
+          await this.tcGate.run(async () => {
+            const model = platform.getName();
+            let qosNetworkType = 'lan';
 
-          const model = platform.getName();
-          let qosNetworkType = 'lan';
+            const lanIntfs = this.getMonitoringLanIntfNames();
+            const wanIntfs = this.getWanIntfNames();
+            log.info(`Resetting tc filters on ${qosNetworkType} lanIntfs: ${lanIntfs} wanIntfs: ${wanIntfs}`);
 
-          const lanIntfs = monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
-          const wanIntfs = this.getWanIntfNames();
-          log.info(`Resetting tc filters on ${qosNetworkType} lanIntfs: ${lanIntfs} wanIntfs: ${wanIntfs}`);
-
-          const localIntfs = monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
-          let ret = await this.resetTCFilters(lanIntfs, wanIntfs, qosNetworkType);
-          if (!ret) {
-            this.tcFilterRefreshNeeded = true;
-          }
-          this.scheduleResetPcapTap();
-          this.scheduleResetPcapRspan();
+            let ret = await this.resetTCFilters(lanIntfs, wanIntfs, qosNetworkType);
+            if (!ret) {
+              this.tcFilterRefreshNeeded = true;
+            }
+            this.scheduleResetPcapTap();
+            this.scheduleResetPcapRspan();
+            return ret;
+          }, tcForced);
         }
         if (platform.isFireRouterManaged()) {
           // overall_wan_state event
@@ -806,13 +875,15 @@ class FireRouter {
           let pendingTest = false;
           for (const i in routingWans.sort()) {
             const iface = routingWans[i];
-            const wanConnState = intfNameMap[iface] && intfNameMap[iface].state && intfNameMap[iface].state.wanConnState;
+            const wanConnState = getWanConnState(iface);
             currentStatus[iface] = {
               ready: wanConnState && wanConnState.ready || false,
               active: wanConnState && wanConnState.active || false,
               wan_intf_name: intfNameMap[iface] && intfNameMap[iface].config && intfNameMap[iface].config.meta && intfNameMap[iface].config.meta.name,
               wan_intf_uuid: intfNameMap[iface] && intfNameMap[iface].config && intfNameMap[iface].config.meta && intfNameMap[iface].config.meta.uuid
             };
+            if (wanConnState && wanConnState.backup === true)
+              currentStatus[iface].backup = true;
             if (currentStatus[iface].ready !== true)
               stateVal += (1 << i);
             if (wanConnState && wanConnState.pendingTest)
@@ -831,6 +902,21 @@ class FireRouter {
         }
       }
     });
+  }
+
+  async tcInputs() {
+    const sysManager = require('./SysManager.js');
+    const named = (names) => sysManager.interfaceInputs(names.map(name => ({name})), ['name'], true);
+    // our own names: SysManager's copy is unset before its first load and lags an init by 1.5 s
+    const pcapTapIntfs = platform.isIFBSupported() ? platform.getInterfacesRedirectedToPcapTap(await this.getInterfaceAll(), true, this.getMonitoringIntfNames()) : {};
+    const pcapTap = await named(Object.keys(pcapTapIntfs));
+    for (const entry of pcapTap)
+      entry.redirected = !!pcapTapIntfs[entry.name];
+    return {
+      lan: await named(this.getMonitoringLanIntfNames()),
+      pcapTap,
+      rspan: await named(rspanIntfNames)
+    };
   }
 
   scheduleResetPcapTap() {
@@ -852,6 +938,7 @@ class FireRouter {
     if (_.isEmpty(pcapTapIntfs)) {
       return;
     }
+    let ok = true;
     for (const intf of Object.keys(pcapTapIntfs)) {
       // clear previous tc filters
       await execFile("sudo", ["tc", "qdisc", "del", "dev", intf, "root"]).catch(() => {});
@@ -861,14 +948,20 @@ class FireRouter {
       // add tc filters to redirect traffic to the pcap tap ifb
       await execFile("sudo", ["tc", "qdisc", "replace", "dev", intf, "clsact"]).catch((err) => {
         log.error(`Failed to create clsact qdisc on ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "ingress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_TAP]).catch((err) => {
         log.error(`Failed to add pcap tap tc ingress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "egress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_TAP]).catch((err) => {
         log.error(`Failed to add pcap tap tc egress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
     }
+    // the tc gate recorded its baseline before this ran, so the next interface change redoes tc
+    if (!ok)
+      this.tcGate.reset();
   }
 
   scheduleResetPcapRspan() {
@@ -897,15 +990,21 @@ class FireRouter {
     if (_.isEmpty(rspanIntfNames)) {
       return;
     }
+    let ok = true;
     for (const intf of rspanIntfNames) {
       // add tc filter to redirect ingress traffic to the rspan ifb (RSPAN is receive-only, no egress redirect)
       await execFile("sudo", ["tc", "qdisc", "replace", "dev", intf, "clsact"]).catch((err) => {
         log.error(`Failed to create clsact qdisc on ${intf}`, err.message);
+        ok = false;
       });
       await execFile("sudo", ["tc", "filter", "add", "dev", intf, "ingress", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", Constants.INTF_PCAP_RSPAN]).catch((err) => {
         log.error(`Failed to add rspan tc ingress redirect filter for ${intf}`, err.message);
+        ok = false;
       });
     }
+    // the tc gate recorded its baseline before this ran, so the next interface change redoes tc
+    if (!ok)
+      this.tcGate.reset();
   }
 
   async resetTCFilters(lanIntfs, wanIntfs, qosNetworkType) {
@@ -1050,6 +1149,11 @@ class FireRouter {
   // should always be an array
   getMonitoringIntfNames() {
     return JSON.parse(JSON.stringify(monitoringIntfNames))
+  }
+
+  // the monitored LANs that get the tc filters
+  getMonitoringLanIntfNames() {
+    return monitoringIntfNames.filter(iface => intfNameMap[iface] && intfNameMap[iface].config.meta.type === 'lan');
   }
 
   getRspanIntfNames() {
@@ -1320,6 +1424,10 @@ class FireRouter {
     return getPowerMode();
   }
 
+  async getSshdListenState() {
+    return getSshdListenState();
+  }
+
   async setPowerMode(powerMode) {
     return setPowerMode(powerMode);
   }
@@ -1414,6 +1522,7 @@ class FireRouter {
     const readyWans = Object.keys(currentStatus).filter(i => currentStatus[i] && currentStatus[i].ready).map(i => currentStatus[i].wan_intf_name);
     const ifaceName = currentStatus[intf] && currentStatus[intf].wan_intf_name;
     const type = (routerConfig && routerConfig.routing && routerConfig.routing.global && routerConfig.routing.global.default && routerConfig.routing.global.default.type) || "single";
+    const routingConfig = _.get(routerConfig, ["routing", "global", "default"], {});
 
     if (type !== 'single') {
       // dualwan_state event
@@ -1436,6 +1545,7 @@ class FireRouter {
         * OK state
         * - Failover   : both ready, and primary active but standby inactive, or either active if failback is false
         * - LoadBalance: both active and ready
+        * - Either, with backupFailback false: all ready and a holding backup the only active WAN
         */
       let labels = {
         "changedInterface": intf,
@@ -1445,23 +1555,32 @@ class FireRouter {
         "failures": failures
       };
       if (type === Constants.WAN_TYPE_FAILOVER && _.has(routerConfig, ["routing", "global", "default"])) {
-        const routingConfig = _.get(routerConfig, ["routing", "global", "default"]);
         const primaryInterface = wanIntfs.find(intf => currentStatus[intf].seq === 0);
         const failback = routingConfig.failback || false;
         labels.primaryInterface = primaryInterface;
         if (failback) {
           const primaryIntfIndex = wanIntfs.indexOf(primaryInterface);
-          if (primaryIntfIndex >= 0 && (dualWANStateValue ^ activeBitMask) === (1 << (primaryIntfIndex * 2)))
+          if (primaryIntfIndex >= 0 && dualWANStateValue === okStateValue(activeBitMask, [primaryIntfIndex]))
             dualWANStateValue = 0;
         } else {
           const activeIntfIndex = wanIntfs.findIndex(intf => currentStatus[intf].active === true);
-          if (activeIntfIndex >= 0 && (dualWANStateValue ^ activeBitMask) === (1 << (activeIntfIndex * 2)))
+          if (activeIntfIndex >= 0 && dualWANStateValue === okStateValue(activeBitMask, [activeIntfIndex]))
             dualWANStateValue = 0;
         }
-        if (wanSwitched) {
-          const VPNClient = require('../extension/vpnclient/VPNClient.js');
-          VPNClient.notifyWanSwitched();
-        }
+      } else if (type === Constants.WAN_TYPE_LB) {
+        // a ready backup is expected to stay inactive while load-balanced WANs are up
+        const expectedActiveIdx = wanIntfs.map((wanIntf, i) => currentStatus[wanIntf].backup === true ? -1 : i).filter(i => i >= 0);
+        if (dualWANStateValue === okStateValue(activeBitMask, expectedActiveIdx))
+          dualWANStateValue = 0;
+      }
+      if (routingConfig.backupFailback === false) {
+        const holdIdx = wanIntfs.findIndex(intf => currentStatus[intf].backup === true && currentStatus[intf].active === true);
+        if (holdIdx >= 0 && dualWANStateValue === okStateValue(activeBitMask, [holdIdx]))
+          dualWANStateValue = 0;
+      }
+      if (vpnRerouteNeeded(type, wanSwitched)) {
+        const VPNClient = require('../extension/vpnclient/VPNClient.js');
+        VPNClient.notifyWanSwitched();
       }
       log.debug("labels=", labels);
       era.addStateEvent("dualwan_state", type, dualWANStateValue, labels);
@@ -1501,19 +1620,22 @@ class FireRouter {
       const Alarm = require('../alarm/Alarm.js');
       const AM2 = require('../alarm/AlarmManager2.js');
       const am2 = new AM2();
-      let alarm = new Alarm.DualWanAlarm(
-        Date.now() / 1000,
-        ifaceName,
-        {
-          "p.iface.name":ifaceName,
-          "p.active.wans":activeWans,
-          "p.wan.switched": wanSwitched,
-          "p.wan.type": type,
-          "p.ready": ready,
-          "p.failures": failures,
-          "p.message": msg
-        }
-      );
+      const payload = {
+        "p.iface.name":ifaceName,
+        "p.active.wans":activeWans,
+        "p.wan.switched": wanSwitched,
+        "p.wan.type": type,
+        "p.ready": ready,
+        "p.failures": failures,
+        "p.message": msg
+      };
+      if (type === Constants.WAN_TYPE_LB) {
+        // an active backup means not every nextHop is up, so the alarm must not report restore.all
+        payload["p.wan.total"] = Object.keys(currentStatus).filter(i => currentStatus[i] && currentStatus[i].backup !== true).length;
+        if (Object.keys(currentStatus).some(i => currentStatus[i] && currentStatus[i].backup === true && currentStatus[i].active))
+          payload["p.wan.backup.active"] = "true";
+      }
+      let alarm = new Alarm.DualWanAlarm(Date.now() / 1000, ifaceName, payload);
       am2.enqueueAlarm(alarm);
     }
   }

@@ -51,6 +51,7 @@ const fs = require('fs');
 const { execFile } = require('child-process-promise');
 
 const _ = require('lodash');
+const scheduler = require('../util/scheduler.js');
 
 const ALARM_UPNP = 'alarm_upnp';
 
@@ -103,28 +104,39 @@ class UPNPSensor extends Sensor {
     return {fullMappings, newMappings};
   }
 
-  scheduleReload() {
+  // a forced reload is kept on the gate until the timer below runs, a later call in the same window cannot drop it
+  scheduleReload(force = false) {
+    if (force)
+      this.watcherGate.requestForce();
     if (this.reloadTask)
       clearTimeout(this.reloadTask);
     this.reloadTask = setTimeout(async () => {
       // UPnP lease file only exists on FireRouter enabled devices
       if (!platform.isFireRouterManaged())
         return;
-      for (const watcher of this.upnpLeaseFileWatchers) {
-        watcher.close();
-      }
-      this.upnpLeaseFileWatchers = [];
-      const monitoringInterfaces = sysManager.getMonitoringInterfaces();
-      for (const iface of monitoringInterfaces) {
-        if (iface.name && iface.name.endsWith(":0"))
-          continue;
-        const leaseFile = `/var/run/upnp.${iface.name}.leases`;
-        await this._watchLeaseFile(leaseFile);
-      }
+      await this.watcherGate.run(async () => {
+        for (const watcher of this.upnpLeaseFileWatchers) {
+          watcher.close();
+        }
+        this.upnpLeaseFileWatchers = [];
+        let ok = true;
+        const monitoringInterfaces = sysManager.getMonitoringInterfaces();
+        for (const iface of monitoringInterfaces) {
+          if (iface.name && iface.name.endsWith(":0"))
+            continue;
+          const leaseFile = `/var/run/upnp.${iface.name}.leases`;
+          if (!await this._watchLeaseFile(leaseFile))
+            ok = false;
+        }
+        return ok;
+      }).catch((err) => {
+        log.error(`Failed to reload UPnP lease file watchers`, err.message);
+      });
       this.scheduleCheckUPnPLeases();
     }, 5000);
   }
 
+  // resolves false when the file could not be watched
   async _watchLeaseFile(leaseFile) {
     try {
       await execFile("sudo", ["touch", leaseFile]);
@@ -135,17 +147,19 @@ class UPNPSensor extends Sensor {
         }
         if (e === "rename") {
           log.info(`UPnP lease file ${leaseFile} is renamed, schedule reload UPNPSensor ...`);
-          this.scheduleReload();
+          this.scheduleReload(true);
         }
       });
       log.verbose(`Watching UPnP lease file change on ${leaseFile} ...`);
       this.upnpLeaseFileWatchers.push(watcher);
+      return true;
     } catch (err) {
       if (err.code === 'ENOENT') {
         await delay(5000);
-        await this._watchLeaseFile(leaseFile);
+        return this._watchLeaseFile(leaseFile);
       } else {
         log.error(`Failed to watch file change ${leaseFile}`, err.message);
+        return false;
       }
     }
   }
@@ -222,11 +236,14 @@ class UPNPSensor extends Sensor {
   }
 
   run() {
+    // the lease files are named after the monitored interfaces
+    this.watcherGate = new scheduler.ChangeGate("UPNPSensor", async () => ({ names: sysManager.getMonitoringInterfaces().map(i => i.name).sort() }), () => sysManager.isInputGateOn());
     sem.once('IPTABLES_READY', () => {
       this.scheduleReload();
 
       sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
         log.info("Schedule reload UPNPSensor since network info is reloaded");
+        this.watcherGate.touch();
         this.scheduleReload();
       })
 

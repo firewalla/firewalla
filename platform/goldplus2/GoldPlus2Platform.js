@@ -16,6 +16,7 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js');
 const { exec, execFile } = require('child-process-promise');
 const log = require('../../net2/logger.js')(__filename);
@@ -45,6 +46,10 @@ class GoldPlus2Platform extends Platform {
   // reserved wlan interfaces in case it supports USB wifi in future
   getAllNicNames() {
     return ["eth0", "eth1", "eth2", "eth3", "eth4", "wlan0", "wlan1"];
+  }
+
+  getSfpNicNames() {
+    return ["eth4"];
   }
 
   getNtpServiceName() {
@@ -202,7 +207,7 @@ class GoldPlus2Platform extends Platform {
   }
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }]

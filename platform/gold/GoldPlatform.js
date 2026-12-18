@@ -16,6 +16,7 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js')
 const { exec, execFile } = require('child-process-promise');
 const fs = require('fs').promises; // available after Node 10
@@ -82,7 +83,12 @@ class GoldPlatform extends Platform {
   }
 
   getLSBCodeName() {
-    return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
+    try {
+      return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
+    } catch (err) {
+      log.error("Failed to get codename of OS distribution", err.message);
+      return "";
+    }
   }
 
   isUbuntu18() {
@@ -242,7 +248,7 @@ class GoldPlatform extends Platform {
 
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }]
@@ -295,6 +301,9 @@ class GoldPlatform extends Platform {
     return false;
   }
 
+  getSuricataAssetPath() {
+    return "/gold/assets/u22/6.5.0-25-generic/suricata.tar.gz";
+  }
 
 }
 

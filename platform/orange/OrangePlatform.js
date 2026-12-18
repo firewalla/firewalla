@@ -16,6 +16,7 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js');
 const { exec, execFile } = require('child-process-promise');
 const log = require('../../net2/logger.js')(__filename);
@@ -180,7 +181,7 @@ class OrangePlatform extends Platform {
   }
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }]
@@ -501,12 +502,17 @@ class OrangePlatform extends Platform {
     }
   }
 
-  getInterfacesRedirectedToPcapTap(intfNameMap) {
+  // quiet: called from a change gate's input read, which runs on every network reload.
+  // monitoringIntfNames: FireRouter's own list, for callers that run before SysManager reloaded
+  getInterfacesRedirectedToPcapTap(intfNameMap, quiet = false, monitoringIntfNames = null) {
+    const logLevel = quiet ? "verbose" : "info";
     const resultMap = {};
     const candidateIntfs = []
     let numEthernetLANs = 0;
-    const sysManager = require('../../net2/SysManager.js');
-    const monitoringIntfNames = sysManager.getMonitoringInterfaces().map(intf => intf.name);
+    if (!monitoringIntfNames) {
+      const sysManager = require('../../net2/SysManager.js');
+      monitoringIntfNames = sysManager.getMonitoringInterfaces().map(intf => intf.name);
+    }
     for (const intfName of Object.keys(intfNameMap)) {
       const intf = intfNameMap[intfName];
       if (!monitoringIntfNames.includes(intfName))
@@ -526,12 +532,12 @@ class OrangePlatform extends Platform {
     }
     // do not redirect to pcap tap if number of ethernet LANs is less than MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP as redirection has performance penalty
     if (numEthernetLANs > MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP) {
-      log.info(`Number of ethernet LANs ${numEthernetLANs} is greater than ${MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP}, redirect interfaces to pcap tap: ${candidateIntfs}`);
+      log[logLevel](`Number of ethernet LANs ${numEthernetLANs} is greater than ${MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP}, redirect interfaces to pcap tap: ${candidateIntfs}`);
       for (const intf of candidateIntfs) {
         resultMap[intf] = true;
       }
     } else {
-      log.info(`Number of ethernet LANs ${numEthernetLANs} is not greater than ${MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP}, do not redirect to pcap tap`);
+      log[logLevel](`Number of ethernet LANs ${numEthernetLANs} is not greater than ${MIN_ETHERNET_LAN_COUNT_FOR_PCAP_TAP}, do not redirect to pcap tap`);
     }
     return resultMap;
   }

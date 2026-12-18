@@ -308,18 +308,11 @@ class RuleStatsPlugin extends Sensor {
     // update rule status to redis
     const batch = rclient.batch();
     for (const [pid, stat] of ruleStatMap) {
-      if (! await rclient.existsAsync(`policy:${pid}`)) {
-        continue;
-      }
       const resetTs = await this.getPolicyStatsResetTs(pid, resetTsCache);
       if (stat.lastHitStatsTs <= resetTs) {
         continue;
       }
-      batch.hincrby(`policy:${pid}`, "hitCount", stat.count);
-      const lastHitTs = Number(await rclient.hgetAsync(`policy:${pid}`, "lastHitTs") || "0");
-      if (stat.lastHitTs > lastHitTs) {
-        batch.hset(`policy:${pid}`, "lastHitTs", String(stat.lastHitTs));
-      }
+      pm2.batchAddHitStatsIfExists(batch, pid, stat.count, String(stat.lastHitTs));
     }
     await batch.execAsync();
 
@@ -328,18 +321,19 @@ class RuleStatsPlugin extends Sensor {
     if (now - this.lastHitFlowSyncTs >= lastHitFlowSyncThreshold && this.lastHitFlowMap.size > 0) {
       this.lastHitFlowSyncTs = now;
       const flowBatch = rclient.batch();
+      const flowPids = [];
       for (const [pid, { value, recordedAt }] of this.lastHitFlowMap) {
         const resetTs = await this.getPolicyStatsResetTs(pid, resetTsCache);
         if (recordedAt <= resetTs) {
           continue;
         }
-        if (! await rclient.existsAsync(`policy:${pid}`)) {
-          this.lastHitFlowMap.delete(pid);
-          continue;
-        }
-        flowBatch.hset(`policy:${pid}`, "lastHitFlow", JSON.stringify(value));
+        pm2.batchUpdateFieldsIfExists(flowBatch, pid, { lastHitFlow: JSON.stringify(value) });
+        flowPids.push(pid);
       }
-      await flowBatch.execAsync();
+      const written = await flowBatch.execAsync();
+      flowPids.forEach((pid, i) => {
+        if (written[i] === 0) this.lastHitFlowMap.delete(pid);
+      });
       // this.lastHitFlowMap.clear();
     }
   }
