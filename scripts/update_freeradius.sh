@@ -4,7 +4,18 @@
 : ${FIREWALLA_HIDDEN:=/home/pi/.firewalla}
 source ${FIREWALLA_HOME}/platform/platform.sh
 
-EXPECTED_CONTAINER_NAME="freeradius_freeradius_1"
+# containers of the freeradius compose service (pass -a to include stopped ones); found by label because
+# the name depends on the compose version: v1 freeradius_freeradius_1, v2 freeradius-freeradius-1
+function freeradius_containers() {
+    sudo docker ps "$@" --format '{{.Names}}' \
+        --filter label=com.docker.compose.project=freeradius \
+        --filter label=com.docker.compose.service=freeradius
+}
+
+# the running freeradius container, empty if none
+function freeradius_container() {
+    freeradius_containers | head -1
+}
 
 if [ -f ~/.fwrc ]; then
   source ~/.fwrc
@@ -17,17 +28,6 @@ image_tag=""
 if [ -n "$1" ]; then
   image_tag=$1
 fi
-
-# get expected container name
-function get_expected_container_name() {
-    if sudo docker compose version &>/dev/null; then
-    EXPECTED_CONTAINER_NAME="freeradius-freeradius-1"
-  else
-    EXPECTED_CONTAINER_NAME="freeradius_freeradius_1"
-  fi
-}
-
-get_expected_container_name
 
 function cleanup_dangling_images() {
     sudo docker images --filter "reference=public.ecr.aws/a0j1s2e9/freeradius*" -f "dangling=true" -q | xargs -t -r sudo docker rmi
@@ -86,7 +86,7 @@ function clear_pull_backoff() {
 function wait_for_freeradius_start() {
     local timeout=60
     local start_time=$(date +%s)
-    while ! sudo docker ps -q -f "name=$EXPECTED_CONTAINER_NAME" | grep -q .; do
+    while [ -z "$(freeradius_container)" ]; do
         local current_time=$(date +%s)
         local elapsed=$((current_time - start_time))
         if [ $elapsed -ge $timeout ]; then
@@ -95,7 +95,7 @@ function wait_for_freeradius_start() {
         fi
         sleep 5
     done
-    if ! sudo docker ps -q -f "name=$EXPECTED_CONTAINER_NAME" | grep -q .; then
+    if [ -z "$(freeradius_container)" ]; then
         echo "Freeradius server is not running"
         return 1
     else
@@ -106,6 +106,14 @@ function wait_for_freeradius_start() {
 
 # get image tag
 function get_image_tag() {
+  # test/debug override from ~/.fwrc
+  if [[ -n "$RADIUS_TAG" ]]; then
+    if [[ "$RADIUS_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+      image_tag=$RADIUS_TAG
+      return
+    fi
+    echo "Ignoring invalid RADIUS_TAG in ~/.fwrc" >&2
+  fi
   image_tag=$(redis-cli hget policy:system freeradius_server | jq -r '.options.image_tag // empty')
   if [ -z "$image_tag" ]; then
       image_tag=$(get_release_type|tail -n 1)
@@ -156,7 +164,7 @@ fi
 if in_pull_backoff; then
   echo "in image-pull backoff window, skipping docker pull"
   # during backoff, disable the unit to stop the pull/start loop unless a container is serving
-  if ! sudo docker ps -q -f "name=$EXPECTED_CONTAINER_NAME" | grep -q .; then
+  if [ -z "$(freeradius_container)" ]; then
     echo "no freeradius container running, disabling docker-compose@freeradius during backoff"
     disable_compose_service
     exit 0
@@ -179,7 +187,7 @@ new_image=$(sudo docker images --format "{{.ID}}" --filter "reference=${image}")
 if [ -z "$new_image" ]; then
   echo "image ${image} not found"
   # stop then disable only if no freeradius container is running
-  if ! sudo docker ps -q -f "name=$EXPECTED_CONTAINER_NAME" | grep -q .; then
+  if [ -z "$(freeradius_container)" ]; then
     disable_compose_service
   fi
   exit 1
@@ -202,7 +210,7 @@ if [[ "$feature_on" == "1" ]]; then
       COMPOSE_IMAGE=$(grep "image: " "$COMPOSE_FILE" | head -1 | awk '{print $2}' | tr -d "'\"")
       COMPOSE_IMAGE_TAG="${COMPOSE_IMAGE##*:}"
     fi
-    running_image_full=$(sudo docker inspect --format='{{.Image}}' "$EXPECTED_CONTAINER_NAME" 2>/dev/null)
+    running_image_full=$(sudo docker inspect --format='{{.Image}}' "$(freeradius_container)" 2>/dev/null)
     running_image=$(echo "$running_image_full" | sed 's/sha256://' | cut -c1-12)
     if [[ -n "$running_image" && "$running_image" != "$new_image" && "$COMPOSE_IMAGE_TAG" != "latest" ]]; then
       echo "running freeradius container is not on latest image (running on ${running_image}), updating to ${new_image}"
@@ -235,7 +243,9 @@ else
 fi
 
 # cleanup unexpected containers
-sudo docker ps -a --format "{{.Names}}" -f "ancestor=${image}" | grep -vFx "${EXPECTED_CONTAINER_NAME}" | xargs -t -r sudo docker rm -f
+# one listing with labels: a failed or empty query removes nothing, and a concurrent restart can't split the lists
+sudo docker ps -a -f "ancestor=${image}" --format '{{.Names}} {{.Label "com.docker.compose.project"}}/{{.Label "com.docker.compose.service"}}' \
+  | awk '$2 != "freeradius/freeradius" {print $1}' | xargs -t -r sudo docker rm -f
 echo "unexpected containers cleaned up"
 
 # remove other freeradius images except the current image

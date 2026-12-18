@@ -133,6 +133,28 @@ class Alarm {
     return this.type;
   }
 
+  // the action event logged to event:log when the alarm activates, null for none
+  toActionEvent() {
+    return null;
+  }
+
+  shouldGenerateEvent() {
+    return false;
+  }
+
+  shouldGenerateAlarm() {
+    return true;
+  }
+
+  shouldNotify() {
+    return this.shouldGenerateAlarm();
+  }
+
+  // stored and listed as an event instead of an alarm
+  isEventOnly() {
+    return this.shouldGenerateEvent() && !this.shouldGenerateAlarm();
+  }
+
   getIdentitySuffix() {
     if (this["p.device.guid"]) {
       const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
@@ -143,8 +165,21 @@ class Alarm {
     return null;
   }
 
+  // the identity (VPN) names the device its own way in a push
+  getDeviceNameInNotification() {
+    if (this["p.device.guid"]) {
+      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
+      if (identity)
+        return identity.getDeviceNameInNotificationContent(this);
+    }
+    return this["p.device.name"];
+  }
+
   needPolicyMatch() {
     return false;
+  }
+  needCloudArbitration() {
+    return true;
   }
   isSecurityAlarm() {
     return false;
@@ -207,6 +242,16 @@ class Alarm {
     return [];
   }
 
+  // {title, body} pushed as plain text, null for loc keys
+  plainNotification() {
+    return null;
+  }
+
+  // not decoded as JSON on load
+  isRawStringKey(key) {
+    return false;
+  }
+
   cloudAction() {
     const decision = this["p.cloud.decision"];
     switch (decision) {
@@ -233,7 +278,7 @@ class Alarm {
     //   //this.localizedRelativeTime = moment(parseFloat(this.timestamp) * 1000).fromNow();
     //   this.localizedRelativeTime = "%@"; // will be fullfilled @ ios side
 
-    return this.localizedMessage() + this.timestamp ? " %@" : "";
+    return this.localizedMessage() + (this.timestamp ? " %@" : "");
   }
 
   toString() {
@@ -383,7 +428,15 @@ class NewDeviceAlarm extends Alarm {
   keysToCompareForDedup() {
     return ["p.device.mac"];
   }
-  
+
+  // a quarantine alarm is not a repeat of the discovery alarm, and a device put back into quarantine
+  // after a move is reported every time. p.quarantine is a number when new and a string out of redis
+  isDup(alarm) {
+    if (this["p.quarantine.move"] == "1")
+      return false;
+    return super.isDup(alarm) && (alarm["p.quarantine"] == "1") == (this["p.quarantine"] == "1");
+  }
+
   localizedNotificationContentKey() {
     //default key: newalarm.message.ALARM_NEW_DEVICE
     //in case added to the Quarantine Group: newalarm.message.ALARM_NEW_DEVICE.block
@@ -469,7 +522,14 @@ class SpoofingDeviceAlarm extends Alarm {
   }
 }
 
-class CustomizedAlarm extends Alarm {
+// cooldown set by the sender
+class SenderCooldownAlarm extends Alarm {
+  getExpirationTime() {
+    return this["p.cooldown"] || 900;
+  }
+}
+
+class CustomizedAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED", timestamp, device, info);
   }
@@ -480,10 +540,6 @@ class CustomizedAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.ip", "p.pid", "p.local.uid", "p.remote.uid"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   localizedNotificationContentArray() {
@@ -500,7 +556,7 @@ class CustomizedAlarm extends Alarm {
   }
 }
 
-class CustomizedSecurityAlarm extends Alarm {
+class CustomizedSecurityAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_CUSTOMIZED_SECURITY", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -515,10 +571,6 @@ class CustomizedSecurityAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.description"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   isSecurityAlarm() {
@@ -546,7 +598,54 @@ class CustomizedSecurityAlarm extends Alarm {
   }
 }
 
-class SuricataNoticeAlarm extends Alarm {
+// title and message come from MSP
+class CustomizedMspAlarm extends SenderCooldownAlarm {
+  constructor(timestamp, device, info) {
+    super("ALARM_CUSTOMIZED_MSP", timestamp, device, info);
+    this["p.showMap"] = false;
+  }
+
+  // MSP already decided on it
+  needCloudArbitration() {
+    return false;
+  }
+
+  // the sender decides what is the same event, whatever the device
+  keysToCompareForDedup() {
+    return ["p.msp.ext.type", "p.msp.ext.id"];
+  }
+
+  requiredKeys() {
+    return ["p.notif.title", "p.notif.message", "p.msp.ext.type", "p.msp.ext.id"];
+  }
+
+  // MSP text stays as is
+  isRawStringKey(key) {
+    return key === "message" || key.startsWith("p.notif.") || key.startsWith("p.msp.ext.");
+  }
+
+  plainNotification() {
+    return { title: this["p.notif.title"], body: this["p.notif.message"] };
+  }
+
+  // the msp fields a push carries: strings of at most 64 characters, in key order, while the keys and values add up to
+  // at most 512 bytes; the alarm keeps them all
+  mspExtForPush() {
+    const out = {};
+    let bytes = 0;
+    for (const key of Object.keys(this).filter(k => k.startsWith("p.msp.ext.")).sort()) {
+      const value = this[key];
+      if (!_.isString(value) || value.length > 64) continue;
+      const size = Buffer.byteLength(key) + Buffer.byteLength(value);
+      if (bytes + size > 512) continue;
+      bytes += size;
+      out[key] = value;
+    }
+    return out;
+  }
+}
+
+class SuricataNoticeAlarm extends SenderCooldownAlarm {
   constructor(timestamp, device, info) {
     super("ALARM_SURICATA_NOTICE", timestamp, device, info);
     if (this['p.event.ts']) {
@@ -565,10 +664,6 @@ class SuricataNoticeAlarm extends Alarm {
 
   requiredKeys() {
     return ["p.device.ip", "p.dest.name", "p.message", "p.suricata.extra.classtype", "p.suricata.extra.classtypeDesc", "p.suricata.extra.cause"];
-  }
-
-  getExpirationTime() {
-    return this["p.cooldown"] || 900;
   }
 
   // suricata notice alarm will be muted by ALARM_INTEL exception
@@ -592,13 +687,7 @@ class SuricataNoticeAlarm extends Alarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [ deviceName,  this["p.dest.name"], this["p.suricata.extra.classtypeDesc"], this["p.event.timestampTimezone"]];
     const username = this.getUserName();
     if (username)
@@ -618,6 +707,73 @@ class SuricataNoticeAlarm extends Alarm {
   // suppress notification of intel alarm should also apply to suricata notice alarm
   getNotifPolicyKey() {
     return "ALARM_INTEL";
+  }
+}
+
+// an abnormal connection finding of zssids (aca.log) that a rule of AcaLogPlugin turned into an alarm
+class AcaAlarm extends Alarm {
+  constructor(timestamp, device, info) {
+    super("ALARM_ACA", timestamp, device, info);
+    this["p.showMap"] = false;
+  }
+
+  // the evidence can list LAN addresses, which must not go to the cloud
+  needCloudArbitration() {
+    return false;
+  }
+
+  // a blocked flow raises no alarm, but a scan has no destination and a device-wide internet block misses its LAN targets
+  needPolicyMatch() {
+    if (this["p.aca.skipPolicyMatch"]) {
+      return false;
+    }
+    if (this["p.dest.ip"] || this["p.dest.name"]) {
+      return true;
+    }
+    return false;
+  }
+
+  // muted and notified together with the other security alarms, like the IDS alarms
+  isSecurityAlarm() {
+    return true;
+  }
+
+  getNotifPolicyKey() {
+    return "ALARM_INTEL";
+  }
+
+  keysToCompareForDedup() {
+    return ["p.aca.dedup"];
+  }
+
+  requiredKeys() {
+    return ["p.device.ip", "p.aca.type", "p.aca.message", "p.aca.dedup"];
+  }
+
+  // the rule's own cooldown runs in AcaLogPlugin, this only stops repeats within the hour
+  getExpirationTime() {
+    return 3600;
+  }
+
+  // a new country has its own sentence with the country's name, other findings show dap or zssids' message
+  getI18NCategory() {
+    if (this["p.aca.type"] !== "new_country") {
+      return super.getI18NCategory();
+    }
+
+    let evidence = this["p.aca.evidence"];
+    if (_.isString(evidence)) {
+      evidence = JSON.parse(evidence);
+    }
+    this["p.aca.countryLocalized"] = getCountryName(evidence.country) || evidence.country;
+    if (evidence.blocked) {
+      return `${this.type}_NEW_COUNTRY_BLOCKED`;
+    }
+    return `${this.type}_NEW_COUNTRY`;
+  }
+
+  localizedNotificationContentArray() {
+    return [this.getDeviceNameInNotification(), this["p.aca.message"]];
   }
 }
 
@@ -848,6 +1004,19 @@ class VulnerabilityAlarm extends Alarm {
   }
 }
 
+const NOTICE_TYPES_WITH_TITLE = new Set([
+  'SSL::Invalid_Server_Cert',
+  'SSH::Password_Guessing',
+  'Scan::Port_Scan',
+  'Heartbleed::SSL_Heartbeat_Attack',
+  'Heartbleed::SSL_Heartbeat_Attack_Success',
+]);
+
+// redis stores every field as a string, jsonToAlarm turns these back into numbers
+const numberKeys = new Set([
+  'p.dest.asn',
+]);
+
 class BroNoticeAlarm extends Alarm {
   constructor(timestamp, device, notice, message, info) {
     super("ALARM_BRO_NOTICE", timestamp, device, info);
@@ -860,13 +1029,45 @@ class BroNoticeAlarm extends Alarm {
     if (alarm['p.noticeType'] != alarm2['p.noticeType']) {
       return false;
     }
+    const failedIssuer = _.get(alarm2, ['p.dest.ssl.validation_failed_cert', 'issuer']);
+    // one alarm per device per failing CA, whichever server it was hit through; dest ip when either CA is unknown
+    if (alarm2['p.noticeType'] == 'SSL::Invalid_Server_Cert' && failedIssuer && _.get(alarm, ['p.dest.ssl.validation_failed_cert', 'issuer'])) {
+      // a DN object, parsed back from its JSON string when an earlier alarm is loaded
+      return alarm['p.device.ip'] == alarm2['p.device.ip'] && _.isEqual(alarm['p.dest.ssl.validation_failed_cert'].issuer, failedIssuer);
+    }
     if (alarm['p.dest.ip'] != alarm2['p.dest.ip'] || alarm['p.device.ip'] != alarm2['p.device.ip']) {
       return false;
     }
     return true;
   }
   getExpirationTime() {
+    if (this['p.noticeType'] == 'SSL::Invalid_Server_Cert')
+      return fc.getTimingConfig("alarm.invalidServerCert.cooldown") || 86400
     return fc.getTimingConfig("alarm.sshPwdGuess.cooldown") || 60 * 60
+  }
+
+  shouldGenerateEvent() {
+    return this['p.noticeType'] == 'SSL::Invalid_Server_Cert';
+  }
+
+  shouldGenerateAlarm() {
+    return !this.shouldGenerateEvent();
+  }
+
+  toActionEvent() {
+    if (!this.shouldGenerateEvent())
+      return null;
+    const labels = {
+      aid: this.aid,
+      device: this['p.device.mac'],
+      deviceName: this.getDeviceNameInNotification(),
+      dest: this['p.dest.name'],
+      error: this['p.dest.ssl.validation_status'],
+    };
+    const user = this.getUserName();
+    if (user)
+      labels.user = user;
+    return { action_type: 'alarm_invalid_cert', action_value: 1, labels };
   }
 
   needPolicyMatch(){
@@ -903,9 +1104,19 @@ class BroNoticeAlarm extends Alarm {
     return category;
   }
 
+  localizedNotificationTitleKey() {
+    if (NOTICE_TYPES_WITH_TITLE.has(this["p.noticeType"]))
+      return `notif.title.${this.getNoticeKeyBase()}`;
+    return super.localizedNotificationTitleKey();
+  }
+
+  getNoticeKeyBase() {
+    return `${super.getNotifKeyPrefix()}.${this["p.noticeType"]}`;
+  }
+
   getNotifKeyPrefix() {
     if (this["p.noticeType"]) {
-      let prefix = `${super.getNotifKeyPrefix()}.${this["p.noticeType"]}`;
+      let prefix = this.getNoticeKeyBase();
       if (this["p.noticeType"] === "TeamCymruMalwareHashRegistry::Match")
         prefix += ".v2";
       if (this["p.local_is_client"] != undefined) {
@@ -927,18 +1138,12 @@ class BroNoticeAlarm extends Alarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [deviceName, this["p.device.ip"], this["p.dest.name"]];
     const username = this.getUserName();
     result.push(username);
-    if (this["p.message.noticeType"] === "TeamCymruMalwareHashRegistry::Match")
-      result.push(this["p.file.type"]);
+    if (this["p.noticeType"] === "TeamCymruMalwareHashRegistry::Match")
+      result.push(this["p.file.type"] || "");
     return result;
   }
 }
@@ -1025,7 +1230,7 @@ class IntelAlarm extends Alarm {
   keysToCompareForDedup() {
     const keys = ["p.device.mac", "p.dest.name", "p.dest.port", "p.intf.id", Constants.TAG_TYPE_MAP.user.alarmIdKey];
     const url = this["p.dest.url"];
-    if (url) keys.push(url)
+    if (url) keys.push("p.dest.url")
 
     return keys
   }
@@ -1051,13 +1256,7 @@ class IntelAlarm extends Alarm {
     // dest category
     // device port
     // device url
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
 
     const result = [deviceName,
     this.getReadableDestination(),
@@ -1155,7 +1354,7 @@ class OverDataPlanUsageAlarm extends Alarm {
     if (alarm.type !== alarm2.type) {
       return false;
     }
-    if (alarm['p.monthly.endts'] != alarm2['p.monthly.endts'] || alarm['p.alarm.level'] != alarm2['p.alarm.level'] || alarm['p.wan.uuid'] != alarm2['p.wan.uuid']) {
+    if (alarm['p.monthly.endts'] != alarm2['p.monthly.endts'] || alarm['p.alarm.level'] != alarm2['p.alarm.level'] || alarm['p.wan.uuid'] != alarm2['p.wan.uuid'] || alarm['p.planUsage'] != alarm2['p.planUsage']) {
       return false;
     }
     return true;
@@ -1223,13 +1422,7 @@ class AbnormalUploadAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [
       deviceName,
       this["p.transfer.outbound.humansize"],
@@ -1286,13 +1479,7 @@ class LargeUploadAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [
       deviceName,
       this["p.transfer.outbound.humansize"],
@@ -1315,13 +1502,7 @@ class VideoAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [deviceName];
     const dest = this.getAppName() || this["p.dest.name"];
     result.push(dest);
@@ -1343,13 +1524,7 @@ class GameAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [deviceName];
     const dest = this.getAppName() || this["p.dest.name"];
     result.push(dest);
@@ -1371,13 +1546,7 @@ class PornAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     const result = [deviceName];
     // although there is no application for porn, but still follow the same logic
     const dest = this.getAppName() || this["p.dest.name"];
@@ -1396,13 +1565,7 @@ class VpnAlarm extends OutboundAlarm {
   }
 
   localizedNotificationContentArray() {
-    let deviceName = this["p.device.name"];
-    if (this["p.device.guid"]) {
-      const identity = IdentityManager.getIdentityByGUID(this["p.device.guid"]);
-      if (identity) {
-        deviceName = identity.getDeviceNameInNotificationContent(this);
-      }
-    }
+    const deviceName = this.getDeviceNameInNotification();
     return [deviceName, this["p.dest.name"]];
   }
 }
@@ -1604,7 +1767,8 @@ class DualWanAlarm extends Alarm {
         key += ".lost.remain";
       }
     } else {
-      if (wan && (!this["p.wan.total"] && wan.length > 1 || this["p.wan.total"] && wan.length === this["p.wan.total"])) {
+      // counts can match while a nextHop is down (active backup); firerouter flags every nextHop return as switched, so an unswitched return is a standby backup
+      if (wan && this["p.wan.backup.active"] !== "true" && this["p.wan.switched"] == "true" && (!this["p.wan.total"] && wan.length > 1 || this["p.wan.total"] && wan.length === Number(this["p.wan.total"]))) {
         key += ".restore.all";
       } else {
         if (this["p.wan.switched"] == "true") {
@@ -1753,6 +1917,59 @@ class FwApcAlarm extends Alarm {
   }
 }
 
+// informational, the category rule has already blocked the flow. Never set p.action.block or
+// p.cloud.decision here: shouldAutoBlock turns either into a global dns block rule that allowing the alarm cannot undo
+class CategoryAlarm extends Alarm {
+  constructor(timestamp, device, info) {
+    super('ALARM_CATEGORY', timestamp, device, info);
+  }
+
+  // the category, such as nrd, tells the blocks apart in the push strings
+  getNotifKeyPrefix() {
+    const prefix = super.getNotifKeyPrefix();
+    return this['p.dest.category'] ? `${prefix}.${this['p.dest.category']}` : prefix;
+  }
+
+  localizedNotificationTitleKey() {
+    const key = super.localizedNotificationTitleKey();
+    return this['p.dest.category'] ? `${key}.${this['p.dest.category']}` : key;
+  }
+
+  // nothing for the cloud to decide, and arbitration would upload the domain with the device ip and mac
+  needCloudArbitration() {
+    return false;
+  }
+
+  // Send Alarm Only and the ALARM_INTEL exception are the switches of the security alarms
+  getNotifPolicyKey() {
+    return 'ALARM_INTEL';
+  }
+
+  isSecurityAlarm() {
+    return true;
+  }
+
+  keysToCompareForDedup() {
+    return ['p.device.mac', 'p.dest.name', 'p.dest.category'];
+  }
+
+  requiredKeys() {
+    return this.keysToCompareForDedup();
+  }
+
+  getExpirationTime() {
+    return this['p.cooldown'] || super.getExpirationTime();
+  }
+
+  localizedNotificationContentArray() {
+    const result = [this.getDeviceNameInNotification(), this["p.dest.name"]];
+    const username = this.getUserName();
+    if (username)
+      result.push(username);
+    return result;
+  }
+}
+
 class NetworkMonitorRTTAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_NETWORK_MONITOR_RTT", timestamp, device, info);
@@ -1839,16 +2056,20 @@ const classMapping = {
   ALARM_VWG_CONN: VWGConnAlarm.prototype,
   ALARM_SCREEN_TIME: ScreenTimeAlarm.prototype,
   ALARM_FW_APC: FwApcAlarm.prototype,
+  ALARM_CATEGORY: CategoryAlarm.prototype,
   ALARM_NETWORK_MONITOR_RTT: NetworkMonitorRTTAlarm.prototype,
   ALARM_NETWORK_MONITOR_LOSSRATE: NetworkMonitorLossrateAlarm.prototype,
   ALARM_SURICATA_NOTICE: SuricataNoticeAlarm.prototype,
+  ALARM_ACA: AcaAlarm.prototype,
   ALARM_CUSTOMIZED: CustomizedAlarm.prototype,
-  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype
+  ALARM_CUSTOMIZED_SECURITY: CustomizedSecurityAlarm.prototype,
+  ALARM_CUSTOMIZED_MSP: CustomizedMspAlarm.prototype
 }
 
 module.exports = {
   Alarm,
   FwApcAlarm,
+  CategoryAlarm,
   OutboundAlarm,
   VideoAlarm,
   GameAlarm,
@@ -1864,11 +2085,13 @@ module.exports = {
   SpoofingDeviceAlarm,
   CustomizedAlarm,
   CustomizedSecurityAlarm,
+  CustomizedMspAlarm,
   VPNClientConnectionAlarm,
   VPNRestoreAlarm,
   VPNDisconnectAlarm,
   BroNoticeAlarm,
   SuricataNoticeAlarm,
+  AcaAlarm,
   IntelAlarm,
   VulnerabilityAlarm,
   IntelReportAlarm,
@@ -1882,5 +2105,6 @@ module.exports = {
   NetworkMonitorRTTAlarm,
   NetworkMonitorLossrateAlarm,
   alarmType2alias, alias2alarmType, isSecurityAlarm,
+  numberKeys,
   mapping: classMapping
 }

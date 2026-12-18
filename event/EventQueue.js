@@ -16,7 +16,7 @@
 'use strict';
 
 const log = require('../net2/logger.js')(__filename, 'info');
-const Queue = require('bee-queue');
+const Queue = require('../util/BeeQueue.js');
 
 class EventQueue {
     constructor(name, idleTimeout=3600) {
@@ -91,24 +91,12 @@ class EventQueue {
         });
     }
 
-    addEvent(event, timeout=3000, retry = true) {
+    addEvent(event, timeout=3000) {
         this.lastJobTs = Date.now();
         // set job process timeout to 5s
         return this.queue.createJob({event: event}).timeout(timeout).save((err) => {
             if (err) {
                 log.warn(`event queue ${this.name} failed to create job, ${JSON.stringify(event)}, ${err.message}`);
-                if (err.message && err.message.includes("NOSCRIPT")) {
-                    // this is usually caused by unexpected redis restart and previously loaded scripts are flushed
-                    log.info(`recreating event queue ${this.name} due to connection error, ${err.message}`);
-                    this.queue.close(3000, () => {
-                        this.setupEventQueue().then(() => {
-                            log.info(`event queue ${this.name}  re-created successfully`);
-                            if (retry) this.addEvent(event, timeout, false);
-                        }).catch((rerr) => {
-                            log.error(`event queue ${this.name} failed to recreate, ${rerr.message}`);
-                        });
-                    });
-                }
             } else {
                 log.debug(`event queue ${this.name} received job: ${JSON.stringify(event)}`);
             }

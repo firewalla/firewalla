@@ -27,6 +27,8 @@ const MSG_OVPN_CLIENT_ROUTE_UP = "ovpn_client.route_up";
 const MSG_FR_WAN_CONN_CHANGED = "firerouter.wan_conn_changed";
 const MSG_FR_WAN_STATE_CHANGED = "firerouter.wan_state_changed";
 const MSG_PCAP_RESTART_NEEDED = "pcap_restart_needed";
+// optional reason of MSG_PCAP_RESTART_NEEDED: an interface change that may not touch what pcap listens on
+const PCAP_RESTART_REASON_IFACE_CHANGE = "iface_change";
 const MSG_NEBULA_VPN_ROUTE_UPDATE = "nebula_vpn.route_update"
 
 const MSG_SYS_TIMEZONE_RELOADED = "System:timezone_reloaded";
@@ -79,6 +81,7 @@ const MSG_DEBUG = 'DEBUG'
 const MSG_FWAPC_SSID_STA_UPDATE = "fwapc:ssid_station_update";
 const MSG_FWAPC_CONNTRACK_UPDATE = "fwapc:conntrack_update";
 const MSG_FWAPC_BLOCK_FLOW = "fwapc:block_flow";
+const MSG_ACA_FINDING = "aca:finding";
 const MSG_FWAPC_SWITCH_ACL_ACCOUNTING = "fwapc:switch_acl_accounting";
 
 const MSG_HAPD_EVENT = "hostapd.event";
@@ -99,6 +102,7 @@ module.exports = {
   MSG_FR_WAN_CONN_CHANGED,
   MSG_FR_WAN_STATE_CHANGED,
   MSG_PCAP_RESTART_NEEDED,
+  PCAP_RESTART_REASON_IFACE_CHANGE,
   MSG_WG_SUBNET_CHANGED,
   MSG_OVPN_CONN_ACCEPTED,
   MSG_WG_CONN_ACCEPTED,
@@ -134,6 +138,7 @@ module.exports = {
   MSG_FWAPC_SSID_STA_UPDATE,
   MSG_FWAPC_CONNTRACK_UPDATE,
   MSG_FWAPC_BLOCK_FLOW,
+  MSG_ACA_FINDING,
   MSG_FWAPC_SWITCH_ACL_ACCOUNTING,
   MSG_HAPD_EVENT,
 }
