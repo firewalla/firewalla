@@ -895,10 +895,10 @@ class FreeRadiusSensor extends Sensor {
       if (result && result.err) {
         // if apply error, reset to previous saved policy
         log.error('fail to apply policy,', result.err);
-        log.error("try to recover previous config", target, this._policy[target] || "");
+        log.error("try to recover previous config", target, freeradius.maskLog(JSON.stringify(this._policy[target] || "")));
         await this.revertPolicy(target);
         const systemPolicy = this._policy["0.0.0.0"] || await this._getHostPolicy();
-        log.warn("reapply system-level policy", systemPolicy);
+        log.warn("reapply system-level policy", freeradius.maskLog(JSON.stringify(systemPolicy || "")));
         result = await this._apply(systemPolicy, "0.0.0.0", true); // reapply system-level policy
         if (result && result.err) {
           log.error('fail to revert policy,', result.err);
