@@ -17,6 +17,7 @@ const log = require('./logger.js')(__filename);
 const stats = require('stats-lite');
 
 const rclient = require('../util/redis_manager.js').getRedisClient()
+const flowCodecCompat = require('./FlowCodecCompat');
 const fc = require('../net2/config.js')
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('info');
@@ -356,13 +357,14 @@ module.exports = class FlowManager {
     let sorted = [];
     try {
       const key = direction == 'local' ? `flow:local:${mac}` : `flow:conn:${direction}:${mac}`
-      const result = await rclient.zrevrangebyscoreAsync([key, end, start, "LIMIT", 0, QUERY_MAX_FLOW]);
+      const reader = require('../util/redis_manager.js').getBufferRedisClient();
+      const result = await reader.zrevrangebyscoreAsync([key, end, start, "LIMIT", 0, QUERY_MAX_FLOW]);
       let conndb = {};
 
       if (result != null && result.length > 0)
         log.debug("### Flow:Summarize", key, direction, end, start, result.length);
       for (let i in result) {
-        const o = JSON.parse(result[i]);
+        const o = flowCodecCompat.decode(result[i]);
 
         if (!this.isFlowValid(o))
           continue;

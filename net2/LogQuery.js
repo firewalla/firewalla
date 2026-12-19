@@ -81,6 +81,8 @@ class LogQuery {
     }
   }
 
+  getLogReadClient() { return rclient; }
+
   optionsToFilter(options) {
     const filterKeys = ["include", "exclude"];
     const filter = JSON.parse(JSON.stringify(_.pick(options, filterKeys)));
@@ -593,7 +595,8 @@ class LogQuery {
 
     const key = this.getLogKey(target, options);
 
-    const zrange = (options.asc ? rclient.zrangebyscoreAsync : rclient.zrevrangebyscoreAsync).bind(rclient);
+    const reader = this.getLogReadClient();
+    const zrange = (options.asc ? reader.zrangebyscoreAsync : reader.zrevrangebyscoreAsync).bind(reader);
     const results = await zrange(key, '(' + options.ts, options.ets, "LIMIT", 0 , options.count);
 
     log.silly(key, '(' + options.ts, options.ets, "LIMIT", 0 , options.count)

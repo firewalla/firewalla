@@ -22,6 +22,11 @@ const log = require('./logger.js')(__filename);
 const LogReader = require('../util/LogReader.js');
 
 const rclient = require('../util/redis_manager.js').getRedisClient()
+const flowCodecCompat = require('./FlowCodecCompat');
+// Keep experimental packed writes opt-in until all raw readers and rollback
+// procedures have been validated on an appliance.
+const packedFlowWrites = process.env.FIREWALLA_PACKED_FLOW_WRITES === '1';
+const encodeStoredFlow = packedFlowWrites ? require('./FlowCodecSimple').encodeFlow : JSON.stringify;
 
 const ipUtil = require("../util/IPUtil.js");
 
@@ -1630,7 +1635,7 @@ class BroDetect {
       // Single flow written to redis (carries the intel snapshot when resolved above);
       // aggregated on flow stash expiration and removed in most cases
       const key = flowTool.getLogKey(localMac, {direction: tmpspec.fd, local: localFlow})
-      let strdata = JSON.stringify(tmpspec);
+      let strdata = encodeStoredFlow(tmpspec);
 
       // beware that _ts is used as score in flow:conn:* zset, since _ts is always monotonically increasing
       let redisObj = [key, tmpspec._ts, strdata];
@@ -1649,7 +1654,7 @@ class BroDetect {
       // mac has been added to tmpspec here
       if (!localFlow || !reverseLocal) {
         const systemKey = localFlow ? 'flow:local:system' : 'flow:conn:system'
-        multi.zadd(systemKey, tmpspec._ts, JSON.stringify(tmpspec))
+        multi.zadd(systemKey, tmpspec._ts, encodeStoredFlow(tmpspec))
       }
       // no need to set ttl here, OldDataCleanSensor will take care of it
       if (flowAggrTool.shouldUpdateDeviceLastFlowTs(localMac, now))
@@ -1686,12 +1691,37 @@ class BroDetect {
       log.info(`${type}:Save:Summary ${start} ${end}`);
 
       for (const key of flowstash.keys) try {
-        const flows = await rclient.zrangebyscoreAsync(key, '(' + start, end)
+        const reader = type === 'dns' ? rclient : require('../util/redis_manager.js').getBufferRedisClient();
+        const flows = await reader.zrangebyscoreAsync(key, '(' + start, end, ...(type === 'dns' ? [] : ['WITHSCORES']))
         const systemFlow = key.endsWith(':system')
 
+        // Redis orders tied scores by member bytes, which differ across formats.
+        // Compare logical JSON content only within tied-score groups. Non-tied
+        // records retain their existing order and DNS rotation is unchanged.
+        const records = [];
+        if (type === 'dns') {
+          for (const member of flows) records.push(JSON.parse(member));
+        } else {
+          const canonical = value => JSON.stringify(value, (name, item) => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+            return Object.fromEntries(Object.keys(item).sort().map(k => [k, item[k]]));
+          });
+          for (let i = 0; i < flows.length;) {
+            let j = i + 2;
+            while (j < flows.length && String(flows[j + 1]) === String(flows[i + 1])) j += 2;
+            const group = [];
+            for (let k = i; k < j; k += 2) {
+              const flow = flowCodecCompat.decode(flows[k]);
+              group.push({flow, order: j - i > 2 ? Buffer.from(canonical(flow)) : null});
+            }
+            if (group.length > 1) group.sort((a, b) => Buffer.compare(a.order, b.order));
+            for (const item of group) records.push(item.flow);
+            i = j;
+          }
+        }
+
         const stashed = {};
-        for (const flowStr of flows) {
-          const f = JSON.parse(flowStr);
+        for (const f of records) {
 
           // need to insert mac into flow descriptor for system flows
           const descriptor = (systemFlow ? f.mac+':' : '')
@@ -1775,7 +1805,7 @@ class BroDetect {
         // no need to set ttl here, OldDataCleanSensor will take care of it
 
         await rclient.pipelineAndLog(transaction)
-        log.verbose(`${type}:Save:Done`, key, start, end, flows.length, '=>', Object.keys(stashed).length);
+        log.verbose(`${type}:Save:Done`, key, start, end, records.length, '=>', Object.keys(stashed).length);
 
       } catch (err) {
         log.error(`${type}:Save:Error`, key, start, end, err);
