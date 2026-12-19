@@ -261,7 +261,7 @@ class FreeRadiusSensor extends Sensor {
         if (!await hostTool.getWirelessDeviceTagCandidate(mac))
           return;
         const parsed = await this._loadAutoGroup(mac);
-        if (!parsed || parsed.auth !== "mab" || !parsed.tag)
+        if (!parsed || (parsed.auth !== "mab" && parsed.src !== "ad") || !parsed.tag)
           return;
         if (!await hostManager.getHostAsync(mac))
           return;
@@ -287,6 +287,12 @@ class FreeRadiusSensor extends Sensor {
   async setDeviceTag(mac, username, ssid, options = {}) {
     await this._withDeviceTagLock(mac, async () => {
       const userTag = tagManager.getTagByRadiusUser(username);
+      if (!userTag) {
+        // an AD user has no local entry, its group came with the Access-Accept
+        const autoGroup = await this._loadAutoGroup(mac, await hostManager.getHostAsync(mac));
+        if (_.get(autoGroup, "src") === "ad" && (!autoGroup.ssid || autoGroup.ssid === ssid))
+          return;
+      }
       await this._applyDeviceTag(mac, userTag, ssid, options, `radius user`);
     });
   }
@@ -424,7 +430,7 @@ class FreeRadiusSensor extends Sensor {
     return true;
   }
 
-  // mac no longer in any group's mab list, only undo a group that mab itself assigned
+  // mac no longer in any group's mab list or AD group, only undo a group that mab or AD itself assigned
   async removeMabAutoGroup(mac) {
     await this._withDeviceTagLock(mac, () => this._removeMabAutoGroup(mac));
   }
@@ -434,7 +440,7 @@ class FreeRadiusSensor extends Sensor {
     const monitorable = await hostManager.getHostAsync(mac);
     if (!autoGroup)
       autoGroup = await this._loadAutoGroup(mac, monitorable);
-    if (!autoGroup || autoGroup.auth !== "mab")
+    if (!autoGroup || (autoGroup.auth !== "mab" && autoGroup.src !== "ad"))
       return;
     if (!monitorable) {
       await hostTool.resetWirelessAutoGroup(mac);
@@ -574,6 +580,20 @@ class FreeRadiusSensor extends Sensor {
           await this.setDeviceTagByUid(mac, tagUid, ssid, options);
           return;
         }
+        // AD users: the event tag is the tag uid of the mapped AD group (the reply has no Filter-Id)
+        if (msg.src === "ad") {
+          if (msg.result && msg.result !== "Access-Accept")
+            return;
+          const options = { auth: "dot1x", src: "ad" };
+          if (msg.vlan || msg.vlan_id)
+            options.dvlanId = String(msg.vlan || msg.vlan_id);
+          const tagUid = msg.tag;
+          if (tagUid)
+            await this.setDeviceTagByUid(mac, tagUid, ssid, options);
+          else // accepted with no mapped group: drop an earlier AD group
+            await this.removeMabAutoGroup(mac);
+          return;
+        }
         await this.setDeviceTag(mac, msg.user_name, ssid, { auth: "dot1x" });
       }
     } catch (err) {
@@ -658,6 +678,7 @@ class FreeRadiusSensor extends Sensor {
     log.debug("freeradius options", freeradius.maskLog(JSON.stringify(this._options)));
     await freeradius.prepare(this._options); // prepare in background
     await freeradius.recoverImageMismatch(this._options); // restart if container branch not matching image tag
+    if (_.get(this._policy, ["0.0.0.0", "radius", "ad", "enabled"])) await this._warnAdUnsupported();
     // check if need to start server
     if (this.policyReady() && await freeradius.ready() && !await freeradius.isListening()) {
       await freeradius.startServer(this._options);
@@ -812,8 +833,19 @@ class FreeRadiusSensor extends Sensor {
       // 3. save current policy
       this._policy[target] = JSON.parse(_policy);
       this._options = options;
+      if (radius && radius.ad && radius.ad.enabled) await this._warnAdUnsupported();
     } catch (err) {
       log.error("failed to apply policy", err.message);
+    }
+  }
+
+  // AD logins need image 1.1.8 or later, an older image ignores radius.ad
+  async _warnAdUnsupported() {
+    const info = await freeradius.getImageInfo().catch(() => null);
+    const v = info ? String(info.version || "").split(".").map(Number) : [];
+    if (v.length !== 3 || v.some(isNaN)) return;
+    if (v[0] < 1 || (v[0] === 1 && (v[1] < 1 || (v[1] === 1 && v[2] < 8)))) {
+      log.warn(`freeradius image ${info.version} does not support AD logins, needs 1.1.8 or later`);
     }
   }
 
