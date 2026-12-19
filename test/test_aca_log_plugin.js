@@ -224,6 +224,43 @@ describe('AcaLogPlugin', function () {
       });
     });
 
+    it('alarms on an executable download once a day per device and kind', async () => {
+      const elf = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'downloaded an ELF executable (mips) from http://203.0.113.80/bins/mips',
+        dst: '203.0.113.80', dst_p: 80, proto: 'tcp',
+        evidence: { kind: 'elf', url: 'http://203.0.113.80/bins/mips', arch: 'mips', user_agent: 'Wget' },
+      });
+      const otherElf = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'downloaded an ELF executable (arm) from http://203.0.113.80/bins/arm7',
+        dst: '203.0.113.80', dst_p: 80, proto: 'tcp',
+        evidence: { kind: 'elf', url: 'http://203.0.113.80/bins/arm7', arch: 'arm' },
+      });
+      const tftp = findingLine(CAMERA_MAC, {
+        type: 'exec_download', msg: 'TFTP read of arm7 from 203.0.113.81',
+        dst: '203.0.113.81', dst_p: 69, proto: 'udp',
+        evidence: { kind: 'tftp', file: 'arm7' },
+      });
+
+      await plugin.processLine(elf);
+      await plugin.processLine(otherElf);
+      await plugin.processLine(tftp);
+
+      expect(alarms).to.have.length(2);
+      expect(alarms[0]['p.aca.rule']).to.equal('exec_download');
+      expect(alarms[0]['p.dest.ip']).to.equal('203.0.113.80');
+      expect(alarms[0]['p.aca.dedup']).to.equal(`aca:cooldown:exec_download:${CAMERA_MAC}|elf`);
+      expect(cooldowns.get(alarms[0]['p.aca.dedup'])).to.equal(86400);
+      expect(alarms[1]['p.aca.dedup']).to.equal(`aca:cooldown:exec_download:${CAMERA_MAC}|tftp`);
+      expect(events).to.have.length(0);
+
+      features.aca_exec_download = false;
+      await plugin.processLine(findingLine(PRINTER_MAC, {
+        type: 'exec_download', msg: 'downloaded a shell script from http://203.0.113.80/x.sh',
+        evidence: { kind: 'script', url: 'http://203.0.113.80/x.sh' },
+      }));
+      expect(alarms).to.have.length(2);
+    });
+
     it('drops beacons unless their switch is turned on', async () => {
       const line = findingLine(CAMERA_MAC, {
         type: 'beacon', msg: '12 connections to 113.240.98.22:6101 every 1824s (jitter 0%)',
