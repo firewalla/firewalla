@@ -20,7 +20,7 @@
 
 const express = require('express');
 const path = require('path');
-const logger = require('morgan');
+const accessLog = require('./middlewares/accessLog.js');
 const bodyParser = require('body-parser');
 
 const log = require('../net2/logger.js')(__filename, 'info')
@@ -98,7 +98,7 @@ app.engine('mustache', require('mustache-express')());
 app.set('view engine', 'mustache');
 app.set('query parser', 'simple');
 
-app.use(logger('combined'));
+app.use(accessLog('combined'));
 app.use(require('./middlewares/networkApiAccess.js'));
 app.use(bodyParser.json({ limit: '5mb' }));
 
