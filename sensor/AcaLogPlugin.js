@@ -33,6 +33,7 @@ const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
+const sysManager = require('../net2/SysManager.js');
 
 const FEATURE_NAME = 'aca';
 const DEFAULT_LOG_FILE = '/blog/current/aca.log';
@@ -178,9 +179,10 @@ class AcaLogPlugin extends Sensor {
       return null;
     }
 
-    // devices the user stopped monitoring get neither alarms nor events
+    // devices the user stopped monitoring get neither alarms nor events; the box itself is never a monitored device, so it does not count
+    const isBoxItself = sysManager.isMyMac(deviceId);
     const isRecordingOn = await hostTool.isRecordingOn(monitorable, deviceFields['p.intf.id']);
-    if (!isRecordingOn) {
+    if (!isRecordingOn && !isBoxItself) {
       return null;
     }
 
