@@ -50,6 +50,7 @@ const INTERNET_OFF_ON_THRESHOLD = 2; // consecutive good checks to take it as up
 const INTERNET_UNKNOWN_THRESHOLD = 5; // consecutive checks that could not tell, before the link alone is taken as the verdict
 const INTERNET_TEST_IPS = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 const PING_TEST_MAX_COUNT = 8;
+const DEFAULT_PING_LOSS_RATE = 50;
 const START_PING_TEST_COUNT = 3; // the check after a start only has to tell a tunnel that works from one that does not
 const PING_TEST_TIMEOUT = 12000;
 // curl gives up after -m 5 itself, this only ends a wrapper that hangs
@@ -70,7 +71,8 @@ class VPNClient {
       instances[profileId] = this;
       this.profileId = profileId;
       if (f.isMain()) {
-        this._resetInternetCounters();
+        this._preferredRoutesSuspended = false;
+        this._resetProbeCounters();
         this.hookLinkStateChange();
         this.hookSettingsChange();
 
@@ -121,10 +123,20 @@ class VPNClient {
     });
   }
 
-  // a virtual wan group routes through its members whether or not they override the default route
+  // Explicit routes and groups can send traffic through a Direct client.
   _isInternetProbed() {
     const VirtWanGroup = require('../../net2/VirtWanGroup.js');
-    return Boolean(this.settings.overrideDefaultRoute) || VirtWanGroup.hasMember(this.profileId);
+    return Boolean(this.settings.overrideDefaultRoute) || this.settings.autoFallbackOnInternetLoss === true ||
+      VirtWanGroup.hasMember(this.profileId);
+  }
+
+  // A group member is no exception: a rule aimed at the member itself is not covered by the group. An unknown verdict keeps the link usable.
+  async isPreferredRouteAvailable(internet) {
+    if (this.settings.autoFallbackOnInternetLoss !== true)
+      return true;
+    if (internet === undefined)
+      internet = await this._getCachedInternetState();
+    return internet !== false;
   }
 
   static getInstance(profileId) {
@@ -288,6 +300,57 @@ class VPNClient {
     return true;
   }
 
+  async _populatePBRRouteIpset(hard, rtIdHex) {
+    const name = VPNClient.getPBRRouteIpsetName(this.profileId, hard);
+    const options = { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` };
+    await Ipset.add(name, Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, options);
+    await Ipset.add(name, Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, options);
+  }
+
+  // Suspend only the match-all and DNS entries of the hard set, never flush it: it also holds the VPN subnets.
+  // A strict client keeps the set as its kill switch, and a Direct client has nothing to suspend.
+  async _syncApplyToRoutes(rtId, suspend) {
+    if (this.settings.strictVPN)
+      return;
+    const override = Boolean(this.settings.overrideDefaultRoute);
+    const suspended = suspend && override;
+    if (!rtId && !suspended)
+      return;
+    const name = VPNClient.getRouteIpsetName(this.profileId);
+    const options = { skbmark: `0x${Number(rtId).toString(16)}/${routing.MASK_ALL}` };
+    const dns = Boolean(rtId) && !suspended && Boolean(this.settings.routeDNS);
+    const all = Boolean(rtId) && !suspended && override;
+    const entries = [[Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, dns], [Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, all], [Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, all]];
+    for (const [entry, add] of entries)
+      await (add ? Ipset.add(name, entry, options) : Ipset.del(name, entry));
+    await (dns ? this._enableDNSRoute("hard") : this._disableDNSRoute("hard"));
+  }
+
+  // A reconnect or settings refresh must not repopulate a suspended Preferred route.
+  async _syncPreferredRoutes({ internet, refresh = false, rtId }) {
+    await lock.acquire(`VC_PREFERRED_${this.profileId}`, async () => {
+      const suspend = !await this.isPreferredRouteAvailable(internet);
+      if (!this._started || (!refresh && suspend === this._preferredRoutesSuspended))
+        return;
+      if (!suspend && !refresh)
+        return this._scheduleRefreshRoutes();
+
+      // Retry a partial update on the next settled verdict, even if the verdict changes.
+      this._preferredRoutesSuspended = null;
+      await this._syncApplyToRoutes(rtId, suspend);
+      if (suspend) {
+        await this._clearSoftRoutes(true);
+      } else if (rtId) {
+        // PBR DNS is independent of routeDNS. Hard PBR belongs to _prepareRoutes.
+        await this._populatePBRRouteIpset(false, Number(rtId).toString(16));
+        await this._enablePBRDNSRoute("soft");
+      } else {
+        await this._disablePBRDNSRoute("soft");
+      }
+      this._preferredRoutesSuspended = suspend;
+    });
+  }
+
   async _refreshRoutes() {
     if (!this._started)
       return;
@@ -360,22 +423,11 @@ class VPNClient {
     if (dnsServers.length > 0)
       dnsmasqEntries.push(`server=${dnsServers[0]}$${VPNClient.getDnsMarkTag(this.profileId)}$*!${Constants.DNS_DEFAULT_WAN_TAG}`);
     await dnsmasq.writeConfig(this._getDnsmasqConfigPath(), dnsmasqEntries).catch((err) => { });
-    // PBR DNS route is independent of the "Force DNS over VPN" (routeDNS) toggle
-    if (rtId) {
-      await this._enablePBRDNSRoute("soft");
-      // PBR hard DNS route is owned by _prepareRoutes (enabled unconditionally, persists across disconnects)
-    } else {
-      await this._disablePBRDNSRoute("soft");
-    }
     // redirect dns to vpn channel
     if (settings.routeDNS) {
       if (rtId) {
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
         await this._enableDNSRoute("soft");
-        if (!settings.strictVPN) {
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-          await this._enableDNSRoute("hard");
-        }
       }
       if (dnsServers.length > 0) {
         await vpnClientEnforcer.enforceDNSRedirect(this.getInterfaceName(), dnsServers, dnsRedirectChain);
@@ -383,35 +435,30 @@ class VPNClient {
       dnsmasq.scheduleRestartDNSService();
     } else {
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET)
-      if (!settings.strictVPN)
-        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_DNS_PORT_SET)
       if (dnsServers.length > 0)
         await vpnClientEnforcer.unenforceDNSRedirect(this.getInterfaceName(), dnsServers, dnsRedirectChain);
-      await this._disableDNSRoute("hard");
       await this._disableDNSRoute("soft");
+      if (settings.strictVPN)
+        await this._disableDNSRoute("hard");
       dnsmasq.scheduleRestartDNSService();
     }
     if (settings.overrideDefaultRoute) {
       if (rtId) {
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
         await Ipset.add(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-        if (!settings.strictVPN) {
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-          await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-        }
       }
     } else {
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
       await Ipset.del(VPNClient.getRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
-      await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
-      await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
+      if (settings.strictVPN) {
+        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4)
+        await Ipset.del(VPNClient.getRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6)
+      }
     }
-    // PBR soft ipset is populated here, after the link is up. Soft route rules fall back to the default WAN when the tunnel is down, so this set is flushed on disconnect.
-    // PBR hard ipset is the kill-switch bucket and is owned by _prepareRoutes (always populated, never flushed on disconnect, independent of strictVPN), so it is intentionally not touched here.
-    if (rtId) {
-      await Ipset.add(VPNClient.getPBRRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-      await Ipset.add(VPNClient.getPBRRouteIpsetName(this.profileId, false), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
-    }
+    // the hard set entries of a client without strictVPN are written in _syncPreferredRoutes, with the fallback applied
+    await this._syncPreferredRoutes({ refresh: true, rtId }).catch(err => {
+      log.error(`Failed to refresh Preferred routes for VPN client ${this.profileId}`, err.message);
+    });
 
     if (rtId) {
       await Ipset.add(VPNClient.getRouteIpsetName(this.profileId), VPNClient.getNetIpsetName(this.profileId), { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` })
@@ -453,7 +500,7 @@ class VPNClient {
     if (this._lastStartTime && Date.now() - this._lastStartTime < 70000 && !force)
       return;
     const link = await this._isLinkUp();
-    // a client that carries no default route is not tested for the internet, it has it as long as its link is up
+    // Unprobed clients follow the link.
     let internet = link;
     if (link === false) {
       log.error(`VPN client ${this.profileId} underlying link is down.`);
@@ -491,6 +538,9 @@ class VPNClient {
           internet = false;
         else // internet success/failure count is within switching threshold, pending another consecutive result to decide
           internet = null;
+      } else {
+        // An unprobed period must not leave old evidence behind for when probing resumes.
+        this._resetProbeCounters();
       }
     }
     // Re-check after async tests so a stale successful check cannot override stop().
@@ -518,7 +568,18 @@ class VPNClient {
   }
 
   // a start needs 2 failed checks to be taken as down, and the first good check to be taken as up
+  // The Preferred routes of an opted-in or suspended client are unknown until the next refresh: the next verdict reconciles them.
   _resetInternetCounters() {
+    if (this._routesNeedSync())
+      this._preferredRoutesSuspended = null;
+    this._resetProbeCounters();
+  }
+
+  _routesNeedSync() {
+    return Boolean(this.settings && this.settings.autoFallbackOnInternetLoss === true) || this._preferredRoutesSuspended !== false;
+  }
+
+  _resetProbeCounters() {
     this.internetFailureCount = 0;
     this.internetSuccessCount = INTERNET_OFF_ON_THRESHOLD - 1;
     this.internetUnknownCount = 0;
@@ -569,42 +630,74 @@ class VPNClient {
     return true;
   }
 
+  async _clearSoftRoutes(pbrOnly = false) {
+    await VPNClient.ensureCreateEnforcementEnv(this.profileId);
+    if (!pbrOnly)
+      await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
+    await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
+    if (!pbrOnly)
+      await this._disableDNSRoute("soft");
+    await this._disablePBRDNSRoute("soft", pbrOnly);
+  }
+
+  async _clearLinkRoutes() {
+    await lock.acquire(`VC_PREFERRED_${this.profileId}`, () => this._clearSoftRoutes());
+    // Hard PBR keeps its kill switch independently of the device-level strictVPN setting.
+    if (!this.settings.strictVPN) {
+      await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
+      await this._disableDNSRoute("hard");
+      await this._resetRouteMarkInRedis();
+    }
+  }
+
+  async _raiseVpnAlarm(restore) {
+    if (!fc.isFeatureOn(restore ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT))
+      return;
+    try {
+      const Alarm = require('../../alarm/Alarm.js');
+      const AlarmManager2 = require('../../alarm/AlarmManager2.js');
+      const HostManager = require('../../net2/HostManager.js');
+      const deviceCount = await new HostManager().getVpnActiveDeviceCount(this.profileId);
+      const alarm = new (restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm)(new Date() / 1000, null, {
+        'p.vpn.profileid': this.profileId,
+        'p.vpn.subtype': this.settings && this.settings.subtype,
+        'p.vpn.devicecount': deviceCount,
+        'p.vpn.displayname': this.getDisplayName(),
+        'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
+        'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
+        'p.vpn.protocol': this.constructor.getProtocol()
+      });
+      new AlarmManager2().enqueueAlarm(alarm);
+    } catch (err) {
+      log.error(`Failed to raise the ${restore ? "restore" : "disconnect"} alarm of VPN client ${this.profileId}`, err.message);
+    }
+  }
+
+  // the alarms for an internet loss exist for the fallback: a strictVPN client keeps its kill switch and never falls back
+  _alarmsInternetLoss() {
+    return this.settings.autoFallbackOnInternetLoss === true && !this.settings.strictVPN;
+  }
+
+  // A tunnel that is up but has lost its internet alarms like a disconnect, once, and again when the internet is back. Routes and the tunnel are not touched.
+  async _alarmInternetState(internet) {
+    if (internet === false && this._alarmsInternetLoss() && !this._alarmedDown) {
+      this._alarmedDown = true;
+      await this._raiseVpnAlarm(false);
+    } else if (internet === true && this._alarmedDown) {
+      this._alarmedDown = false;
+      await this._raiseVpnAlarm(true);
+    }
+  }
+
   hookLinkStateChange() {
-    // the client acts on the link only. the internet is for the virtual wan group, losing it behind a tunnel that is up changes nothing here
     const onLinkBroken = async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
-          // clear soft route ipsets (soft routes fall back to the default WAN when the tunnel is down)
-          await VPNClient.ensureCreateEnforcementEnv(this.profileId);
-          await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
-          await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
-          await this._disableDNSRoute("soft");
-          await this._disablePBRDNSRoute("soft");
-          // PBR hard ipset / DNS route are intentionally NOT cleared here: a hard route rule keeps its kill-switch
-          // on disconnect, independent of the VPN client's strictVPN setting. They are cleared only in stop().
-          // clear the device-level hard route ipset only if strictVPN (kill-switch) is not enabled
-          if (!this.settings.strictVPN) {
-            await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
-            await this._disableDNSRoute("hard");
-            await this._resetRouteMarkInRedis();
-          }
-          if (fc.isFeatureOn(Constants.FEATURE_VPN_DISCONNECT)) {
-            const Alarm = require('../../alarm/Alarm.js');
-            const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-            const alarmManager2 = new AlarmManager2();
-            const HostManager = require('../../net2/HostManager.js');
-            const hostManager = new HostManager();
-            const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-            const alarm = new Alarm.VPNDisconnectAlarm(new Date() / 1000, null, {
-              'p.vpn.profileid': this.profileId,
-              'p.vpn.subtype': this.settings && this.settings.subtype,
-              'p.vpn.devicecount': deviceCount,
-              'p.vpn.displayname': this.getDisplayName(),
-              'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-              'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-              'p.vpn.protocol': this.constructor.getProtocol()
-            });
-            alarmManager2.enqueueAlarm(alarm);
+          await this._clearLinkRoutes();
+          // an internet loss that was alarmed already is the same outage
+          if (!this._alarmedDown) {
+            this._alarmedDown = true;
+            await this._raiseVpnAlarm(false);
           }
         }
         const autoReconnectNeeded = await this._autoReconnectNeeded();
@@ -618,52 +711,37 @@ class VPNClient {
       if (this._started === true && this._currentState === false && this.profileId === event.profileId) {
         // populate soft route ipset
         this._scheduleRefreshRoutes();
-        if (fc.isFeatureOn(Constants.FEATURE_VPN_RESTORE)) {
-          const Alarm = require('../../alarm/Alarm.js');
-          const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-          const alarmManager2 = new AlarmManager2();
-          const HostManager = require('../../net2/HostManager.js');
-          const hostManager = new HostManager();
-          const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-          const alarm = new Alarm.VPNRestoreAlarm(new Date() / 1000, null, {
-            'p.vpn.profileid': this.profileId,
-            'p.vpn.subtype': this.settings && this.settings.subtype,
-            'p.vpn.devicecount': deviceCount,
-            'p.vpn.displayname': this.getDisplayName(),
-            'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-            'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-            'p.vpn.protocol': this.constructor.getProtocol()
-          });
-          alarmManager2.enqueueAlarm(alarm);
+        // the link is back but the internet is still lost: the outage goes on, until the internet is back
+        if (!(this._alarmsInternetLoss() && event.internet === false)) {
+          this._alarmedDown = false;
+          await this._raiseVpnAlarm(true);
         }
         this._currentState = true;
       }
     };
 
     sem.on('link_state_change', async (event) => {
-      if (event.link === false)
-        await onLinkBroken(event);
-      else
-        await onLinkEstablished(event);
+      if (!this._started || this.profileId !== event.profileId)
+        return;
+      try {
+        if (event.link === false)
+          await onLinkBroken(event);
+        else if (this._currentState === false)
+          await onLinkEstablished(event);
+        else {
+          await this._alarmInternetState(event.internet);
+          if (this._routesNeedSync())
+            await this._syncPreferredRoutes({ internet: event.internet });
+        }
+      } catch (err) {
+        log.error(`Failed to handle link state for VPN client ${this.profileId}`, err.message);
+      }
     });
 
     sem.on('link_wan_switched', async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
-          // clear soft route ipsets (soft routes fall back to the default WAN when the tunnel is down)
-          await VPNClient.ensureCreateEnforcementEnv(this.profileId);
-          await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
-          await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
-          await this._disableDNSRoute("soft");
-          await this._disablePBRDNSRoute("soft");
-          // PBR hard ipset / DNS route are intentionally NOT cleared here: a hard route rule keeps its kill-switch
-          // on disconnect, independent of the VPN client's strictVPN setting. They are cleared only in stop().
-          // clear the device-level hard route ipset only if strictVPN (kill-switch) is not enabled
-          if (!this.settings.strictVPN) {
-            await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
-            await this._disableDNSRoute("hard");
-            await this._resetRouteMarkInRedis();
-          }
+          await this._clearLinkRoutes();
         }
         this.scheduleRestart();
         this._currentState = false;
@@ -690,8 +768,11 @@ class VPNClient {
 
     sem.on("VPNClient:Stopped", async (event) => {
       const profileId = event.profileId;
-      if (profileId === this.profileId)
+      if (profileId === this.profileId) {
         this._started = false;
+        // stop() ran in FireApi when the App stopped the client, so FireMain resets its own alarm state
+        this._alarmedDown = false;
+      }
     })
 
     sem.on("VPNClient:Started", async (event) => {
@@ -699,7 +780,11 @@ class VPNClient {
       if (profileId === this.profileId) {
         this._started = true;
         this._lastStartTime = Date.now();
+        // FireApi kept the cached verdict and the routes it suspended: refresh them from the cached verdict
+        const needsSync = this._routesNeedSync();
         this._resetInternetCounters();
+        if (needsSync)
+          this._scheduleRefreshRoutes();
         // the tunnel is started in FireApi, which arms no check of its own: FireMain checks 20 s after the start, as a start done here does
         if (f.isMain()) {
           clearTimeout(this.startCheckTask);
@@ -874,16 +959,21 @@ class VPNClient {
     });
   }
 
-  async saveSettings(settings) {
-    const settingsPath = this._getSettingsPath();
-    let defaultSettings = {
+  static _defaultSettings() {
+    return {
+      pingTestLossRate: DEFAULT_PING_LOSS_RATE,
+      autoFallbackOnInternetLoss: false,
       serverSubnets: [],
       overrideDefaultRoute: true,
-      routeDNS: true,
       c2sSNATDisabled: false,
+      routeDNS: true,
       strictVPN: false
-    }; // default settings
-    const mergedSettings = Object.assign({}, defaultSettings, settings);
+    };
+  }
+
+  async saveSettings(settings) {
+    const settingsPath = this._getSettingsPath();
+    const mergedSettings = Object.assign(VPNClient._defaultSettings(), settings);
     this.settings = mergedSettings;
     await fs.writeFileAsync(settingsPath, JSON.stringify(mergedSettings), { encoding: 'utf8' });
     sem.emitEvent({
@@ -896,13 +986,7 @@ class VPNClient {
 
   async loadSettings() {
     const settingsPath = this._getSettingsPath();
-    let settings = {
-      serverSubnets: [],
-      overrideDefaultRoute: true,
-      c2sSNATDisabled: false,
-      routeDNS: true,
-      strictVPN: false
-    }; // default settings
+    let settings = VPNClient._defaultSettings();
     if (await fs.accessAsync(settingsPath, fs.constants.R_OK).then(() => { return true; }).catch(() => { return false; })) {
       const settingsContent = await fs.readFileAsync(settingsPath, { encoding: 'utf8' });
       settings = Object.assign({}, settings, JSON.parse(settingsContent));
@@ -1010,14 +1094,24 @@ class VPNClient {
   async _enablePBRDNSRoute(routeType = "hard") {
     const DNSMASQ = require('../dnsmasq/dnsmasq.js');
     const dnsmasq = new DNSMASQ();
-    await dnsmasq.writeConfig(this._getDnsmasqPBRRouteConfigPath(routeType), `conf-dir=${VPNClient.getPBRDNSRouteConfDir(this.profileId, routeType)}`).catch((err) => { });
+    await dnsmasq.writeConfig(this._getDnsmasqPBRRouteConfigPath(routeType), `conf-dir=${VPNClient.getPBRDNSRouteConfDir(this.profileId, routeType)}`).catch(err => {
+      if (routeType === "soft")
+        throw err;
+      log.error(`Failed to enable PBR DNS for VPN client ${this.profileId}`, err.message);
+    });
     dnsmasq.scheduleRestartDNSService();
   }
 
-  async _disablePBRDNSRoute(routeType = "hard") {
+  async _disablePBRDNSRoute(routeType = "hard", retryOnFailure = false) {
     const DNSMASQ = require('../dnsmasq/dnsmasq.js');
     const dnsmasq = new DNSMASQ();
-    await fs.unlinkAsync(this._getDnsmasqPBRRouteConfigPath(routeType)).catch((err) => { });
+    await fs.unlinkAsync(this._getDnsmasqPBRRouteConfigPath(routeType)).catch(err => {
+      if (err.code === "ENOENT")
+        return;
+      if (retryOnFailure)
+        throw err;
+      log.error(`Failed to disable PBR DNS for VPN client ${this.profileId}`, err.message);
+    });
     dnsmasq.scheduleRestartDNSService();
   }
 
@@ -1084,8 +1178,7 @@ class VPNClient {
     // regardless of strictVPN. It is cleared only in stop(). PBR soft ipset is (re)populated in _refreshRoutes
     // once the link is up, so clear it here for a clean slate.
     if (rtId) {
-      await Ipset.add(VPNClient.getPBRRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET4, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` });
-      await Ipset.add(VPNClient.getPBRRouteIpsetName(this.profileId), Ipset.CONSTANTS.IPSET_MATCH_ALL_SET6, { skbmark: `0x${rtIdHex}/${routing.MASK_ALL}` });
+      await this._populatePBRRouteIpset(true, rtIdHex);
     } else {
       await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId));
     }
@@ -1132,6 +1225,7 @@ class VPNClient {
 
 
   async start() {
+    const wasStarted = this._started;
     if (!this._started) {
       this._started = true;
       sem.emitEvent({
@@ -1159,7 +1253,7 @@ class VPNClient {
           establishmentTask = null;
         }
         await this._setCachedState(true);
-        await this._setCachedInternetState(null); // unknown until the first check
+        await this._resetCachedInternetState(wasStarted);
         this._scheduleRefreshRoutes();
         await this.addRemoteEndpointRoutes().catch((err) => { });
         if (f.isMain()) {
@@ -1225,10 +1319,18 @@ class VPNClient {
     });
   }
 
+  // Unknown until the first check. A running client that is started again keeps a lost internet until a probe passes,
+  // or its soft routes would refill for the first probe window.
+  async _resetCachedInternetState(wasStarted) {
+    if (!wasStarted || await this._getCachedInternetState() !== false)
+      await this._setCachedInternetState(null);
+  }
+
   async stop() {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    this._alarmedDown = false;
     await this._resetRouteMarkInRedis();
     await VPNClient.ensureCreateEnforcementEnv(this.profileId);
     await vpnClientEnforcer.flushVPNClientRoutes(intf);
@@ -1251,16 +1353,13 @@ class VPNClient {
     });
     await vpnClientEnforcer.unenforceStrictVPN(this.getInterfaceName());
     await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
-    await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
     await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId));
-    await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
+    await lock.acquire(`VC_PREFERRED_${this.profileId}`, () => this._clearSoftRoutes());
     await Ipset.flush(VPNClient.getSelfIpsetName(this.profileId, 4));
     await iptc.addRule(new Rule('nat').chn('FW_PREROUTING_EXT_IP').set(VPNClient.getSelfIpsetName(this.profileId, 4), 'dst').iif(this.getInterfaceName()).jmp('FW_PRERT_PORT_FORWARD').opr('-D'));
     await fs.unlinkAsync(this._getDnsmasqConfigPath()).catch((err) => { });
     await this._disableDNSRoute("hard");
-    await this._disableDNSRoute("soft");
     await this._disablePBRDNSRoute("hard");
-    await this._disablePBRDNSRoute("soft");
     const DNSMASQ = require('../dnsmasq/dnsmasq.js');
     const dnsmasq = new DNSMASQ();
     dnsmasq.scheduleRestartDNSService();
@@ -1336,9 +1435,7 @@ class VPNClient {
       return null;
   }
 
-  // PBR (route rule) ipset is independent of the "Internet: VPN/Direct" toggle (overrideDefaultRoute).
-  // It is always populated with match_all so that route rules pointing to this VPN client work
-  // regardless of whether Apply To devices are routing all traffic via VPN.
+  // Explicit routes must work even when Apply To devices use Internet: Direct.
   static getPBRRouteIpsetName(uid, hard = true) {
     if (uid) {
       return `c_rt_pbr_${hard ? "hard" : "soft"}_${uid.substring(0, 13)}_set`;
@@ -1558,8 +1655,9 @@ class VPNClient {
     const targets = (_.isEmpty(configured) ? INTERNET_TEST_IPS : configured).slice(0, 3);
     const count = this.settings.pingTestCount || PING_TEST_MAX_COUNT;
     const results = await Promise.all(targets.map(target => this._runPingTest(target, quick ? Math.min(count, START_PING_TEST_COUNT) : count)));
-    const verdict = VPNClient._pingVerdict(results);
-    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] verdict ${verdict}`);
+    const lossRate = VPNClient.normalizePingLossRate(this.settings.pingTestLossRate);
+    const verdict = VPNClient._pingVerdict(results, lossRate);
+    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] max loss ${lossRate}% verdict ${verdict}`);
     return verdict;
   }
 
@@ -1597,9 +1695,14 @@ class VPNClient {
     return match ? Number(match[1]) : null;
   }
 
-  // true if any target got at least half of its replies, false if every target was conclusive and none did
-  static _pingVerdict(results) {
-    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null : r.successCount * 2 >= r.totalCount));
+  static normalizePingLossRate(value) {
+    // At 100% even a completely unreachable target would pass.
+    return Number.isFinite(value) ? _.clamp(value, 0, 99) : DEFAULT_PING_LOSS_RATE;
+  }
+
+  static _pingVerdict(results, lossRate = DEFAULT_PING_LOSS_RATE) {
+    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null :
+      (r.totalCount - r.successCount) * 100 <= r.totalCount * lossRate));
   }
 
   // true if any probe passed, false if all of them failed, null if none passed and some could not tell
