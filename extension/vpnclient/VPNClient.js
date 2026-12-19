@@ -759,24 +759,19 @@ class VPNClient {
     return (this.settings && (this.settings.displayName || this.settings.serverBoxName)) || this.profileId;
   }
 
+  _findBoundWanInterface() {
+    if (!this.settings || !this.settings.wanUUID)
+      return null;
+    return sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID) || null;
+  }
+
   getFwMark() {
-    if (this.settings && this.settings.wanUUID) {
-      const intf = sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID);
-      if (intf) {
-        return intf.rtid;
-      }
-    }
-    return null;
+    const intf = this._findBoundWanInterface();
+    return intf ? intf.rtid : null;
   }
 
   getWanInterface() {
-    if (this.settings && this.settings.wanUUID) {
-      const intf = sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID);
-      if (intf) {
-        return intf;
-      }
-    }
-    return sysManager.getDefaultWanInterface();
+    return this._findBoundWanInterface() || sysManager.getDefaultWanInterface();
   }
 
   async getRemoteEndpoints() {
