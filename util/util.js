@@ -129,6 +129,8 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "mfaSeed",
   "authKey", "identitySecret", "hostKey"]);
 const REDACTED = "*** redacted ***";
+// log output keeps only a prefix of these ids; an id used as an object key is not masked
+const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
 const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;
@@ -179,7 +181,13 @@ function redactWalk(obj, state) {
   let copy = null;
   for (const key of Object.keys(obj)) {
     const v = obj[key];
-    const nv = keysToRedact.has(key) ? redactAll(v, state) : redactWalk(v, state);
+    let nv;
+    if (keysToRedact.has(key))
+      nv = redactAll(v, state);
+    else if (state.maskIds && keysToMaskId.has(key) && typeof v === "string")
+      nv = maskId(v);
+    else
+      nv = redactWalk(v, state);
     if (nv !== v) {
       if (!copy)
         copy = redactCopy(obj);
@@ -192,10 +200,11 @@ function redactWalk(obj, state) {
   return result;
 }
 
-// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances
-function redactLog(obj) {
+// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances;
+// maskIds also cuts the ids in keysToMaskId to a prefix, for log text only, not for data that is stored
+function redactLog(obj, { maskIds = false } = {}) {
   try {
-    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0 });
+    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0, maskIds });
   } catch (err) {
     if (err === TOO_LARGE)
       return "*** too large to redact, not logged ***";
@@ -283,6 +292,55 @@ function omitSecrets(obj) {
   return result;
 }
 
+function maskId(id) {
+  return typeof id === "string" && id.length > 8 ? id.substring(0, 8) + "*****" : id;
+}
+
+// ids this process knows (box eid/gid, license uuid, app eids in request uris), masked by value in every
+// log line it writes. Capped and never evicted, so the box ids added first stay; ids past the cap print in full
+const MASKED_IDS_LIMIT = 64;
+const maskedIds = new Set();
+let maskedIdsRegex = null;
+
+function addMaskedIds(...ids) {
+  let added = false;
+  for (const id of ids) {
+    if (typeof id !== "string" || id.length <= 8)
+      continue;
+    // request uris carry ids encoded
+    for (const v of [id, encodeURIComponent(id)]) {
+      if (maskedIds.has(v) || maskedIds.size >= MASKED_IDS_LIMIT)
+        continue;
+      maskedIds.add(v);
+      added = true;
+    }
+  }
+  // longest first, so an id that is a prefix of another doesn't leave the rest of the longer one
+  if (added)
+    maskedIdsRegex = new RegExp(Array.from(maskedIds).sort((a, b) => b.length - a.length).map(_.escapeRegExp).join("|"), "g");
+}
+
+function maskKnownIds(str) {
+  if (typeof str !== "string" || !maskedIdsRegex)
+    return str;
+  return str.replace(maskedIdsRegex, m => maskId(m));
+}
+
+// JSON text for a log line of an object or a JSON string, secrets redacted and ids in keysToMaskId cut to a
+// prefix, for payloads built in another process, whose ids this process never registered
+function jsonForLog(v) {
+  let obj = v;
+  if (typeof v === "string") {
+    try {
+      obj = JSON.parse(v);
+    } catch (err) {
+      return maskKnownIds(v);
+    }
+  }
+  const r = redactLog(obj, { maskIds: true });
+  return typeof r === "string" ? r : JSON.stringify(r);
+}
+
 // pass in function arguments object and returns string with whitespaces
 function argumentsToString(v) {
   // convert arguments object to real array
@@ -290,13 +348,13 @@ function argumentsToString(v) {
   try {
     for (var k in args) {
       if (typeof args[k] === "object") {
-        args[k] = redactLog(args[k]);
+        args[k] = redactLog(args[k], { maskIds: true });
         if (typeof args[k] === "object")
           args[k] = require('util').inspect(args[k], false, null, true);
       }
     }
   } catch (err) {}
-  return args.join(" ");
+  return maskKnownIds(args.join(" "));
 }
 
 function isSimilarHost(h1, h2) {
@@ -604,6 +662,10 @@ module.exports = {
   argumentsToString,
   redactLog,
   redactPair,
+  maskId,
+  addMaskedIds,
+  maskKnownIds,
+  jsonForLog,
   omitSecrets,
   isSimilarHost,
   isSameOrSubDomain,

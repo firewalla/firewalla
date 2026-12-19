@@ -31,7 +31,7 @@ const License = require('../../util/license.js');
 const config = require('../../net2/config.js');
 
 const fConfig = require('../../net2/config.js').getConfig();
-const { delay } = require('../../util/util.js')
+const { delay, addMaskedIds, maskId } = require('../../util/util.js')
 const { rrWithErrHandling } = require('../../util/requestWrapper.js')
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 // const sem = require('../../sensor/SensorEventManager.js').getInstance();
@@ -96,7 +96,10 @@ let legoEptCloud = class {
       rclient.hgetAsync('sys:ept:me', 'eid').then(eid => this.eid = eid)
       // cache the box's own group id locally; used as the GCM AAD so it doesn't
       // depend on the (client-supplied) gid in the request URL.
-      rclient.hgetAsync('sys:ept', 'gid').then(gid => this.gid = gid).catch(() => {})
+      rclient.hgetAsync('sys:ept', 'gid').then(gid => {
+        this.gid = gid;
+        addMaskedIds(gid);
+      }).catch(() => {})
       this.groupCache = {};
       this.cryptoalgorithem = 'aes-256-cbc';
       this.name = name;
@@ -291,6 +294,7 @@ let legoEptCloud = class {
     const body = response.body
     this.token = body.access_token;
     this.eid = body.eid;
+    addMaskedIds(body.eid);
     this.groups = body.groups;
     this.aid = body.aid;
 
@@ -409,10 +413,13 @@ let legoEptCloud = class {
 
     const response = await this.rrWithEptRelogin(options)
 
-    return _.get(response, 'body.gid', null)
+    const gid = _.get(response, 'body.gid', null);
+    addMaskedIds(gid);
+    return gid;
   }
 
   async eptFind(eid) {
+    addMaskedIds(eid);
     const options = {
       uri: this.endpoint + '/ept/' + encodeURIComponent(eid),
       family: 4,
@@ -481,6 +488,7 @@ let legoEptCloud = class {
 
     for (const group of resp.body.groups) {
       group.gid = group._id;
+      addMaskedIds(group.gid);
       if (group["xname"]) {
         this.groupCache[group._id] = this.parseGroup(group);
       }
@@ -507,6 +515,7 @@ let legoEptCloud = class {
     if (!gid || !eid) {
       throw new Error("require gid and eid when deleting eid from group");
     }
+    addMaskedIds(eid);
 
     const options = {
       uri: `${this.endpoint}/group/${gid}/${eid}`,
@@ -1610,7 +1619,7 @@ let legoEptCloud = class {
   reKeyForEpt(skey, eid, ept, gid) {
     const publicKey = ept.publicKey;
 
-    log.debug("rekeying with symmetriKey", ept, " and ept ", eid);
+    log.debug("rekeying with symmetriKey for ept", maskId(eid));
     const symmetricKey = this.privateDecrypt(this.myPrivateKey, skey.key);
     log.info("Creating peer publicKey: ", publicKey);
     const peerPublicKey = this.nodeRSASupport
@@ -1636,7 +1645,7 @@ let legoEptCloud = class {
        group.rkey &&
        group.rkey.key) {
 
-      log.info("Creating rkey for eid", eid);
+      log.info("Creating rkey for eid", maskId(eid));
       const {ts, ttl, key, nkey} = group.rkey;
 
       const keyObj = this.encryptedAndSign(ts, ttl, key, publicKey);
@@ -1652,10 +1661,10 @@ let legoEptCloud = class {
       };
 
       keyforept.rkey = JSON.stringify(obj);
-      log.info("Rkey for eid is created:", eid);
+      log.info("Rkey for eid is created:", maskId(eid));
     }
 
-    log.info("new key created for ept ", eid, " : ", keyforept);
+    log.info("new key created for ept", maskId(eid));
     return keyforept;
   }
 
@@ -1739,9 +1748,10 @@ let legoEptCloud = class {
   }
 
   async eptInviteGroup(gid, eid) {
+    addMaskedIds(eid);
     log.info("eptinviteGroup:  Inviting ", eid, " to ", gid);
     const ept = await this.eptFind(eid)
-    log.debug("found ept: ", ept);
+    log.debug("found ept for", maskId(eid));
 
     if (ept.publicKey == null) return
 
@@ -1749,7 +1759,7 @@ let legoEptCloud = class {
     if (result == null) {
       throw new Error("Failed to invite: group not found");
     }
-    log.debug("finding group my eid", this.eid, " inviting ", eid, "grp", result.group);
+    log.debug("finding group my eid", maskId(this.eid), " inviting ", maskId(eid), "grp", maskId(result.group._id));
 
     const peerKey = this.reKeyForEpt(result.symmetricKey, eid, ept, gid);
     if (peerKey == null) return
@@ -1772,7 +1782,8 @@ let legoEptCloud = class {
   async eptinviteGroupByRid(gid, rid) {
     // log.info("inviting ", rid, " to ", gid);
     const rinfo = await this.rendezvousMap(rid)
-    log.info("found rinfo for", rinfo && rinfo.value);
+    addMaskedIds(rinfo && rinfo.value);
+    log.info("found rinfo for", rinfo && maskId(rinfo.value), "license:", Boolean(rinfo && rinfo.evalue));
     return rinfo
   }
 
