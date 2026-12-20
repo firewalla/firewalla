@@ -452,7 +452,7 @@ class VPNClient {
       await this._setCachedInternetState(null);
       return;
     }
-    if (this._restarting)
+    if (this._restarting || this._startDeferred)
       return;
     if (this._lastStartTime && Date.now() - this._lastStartTime < 70000 && !force)
       return;
@@ -695,8 +695,10 @@ class VPNClient {
 
     sem.on("VPNClient:Stopped", async (event) => {
       const profileId = event.profileId;
-      if (profileId === this.profileId)
+      if (profileId === this.profileId) {
         this._started = false;
+        this._startDeferred = false;
+      }
     })
 
     sem.on("VPNClient:Started", async (event) => {
@@ -761,6 +763,8 @@ class VPNClient {
       this._restarting = true;
       this.setup().then(() => this._stop()).then(() => this.start()).catch((err) => {
         log.error(`Failed to restart ${this.constructor.getProtocol()} vpn client ${this.profileId}`, err.message);
+        // a failure before _start would leave a deferred start's flag set and its connectivity check off
+        this._startDeferred = false;
       }).finally(() => {
         log.info(`Restart ${this.constructor.getProtocol()} vpn client ${this.profileId} complete`);
         this._restarting = false;
@@ -779,7 +783,7 @@ class VPNClient {
     return sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID) || null;
   }
 
-  // only OpenVPN and WireGuard clients use getFwMark and getWanInterface
+  // OpenConnect clients use neither getFwMark nor getWanInterface
   _isWanBindable() {
     return false;
   }
@@ -1198,6 +1202,9 @@ class VPNClient {
       this.wanUUIDEnforced = lastWanUUIDEnforced;
     });
     this.isFirstLaunch = false;
+    // the subclass put off bringing the tunnel up and restarts it by itself
+    if (this._startDeferred)
+      return { result: false };
 
     return new Promise((resolve, reject) => {
       let establishmentTask = null;
@@ -1285,6 +1292,7 @@ class VPNClient {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    this._startDeferred = false;
     await this._resetRouteMarkInRedis();
     await VPNClient.ensureCreateEnforcementEnv(this.profileId);
     await vpnClientEnforcer.flushVPNClientRoutes(intf);
