@@ -68,6 +68,10 @@ class OpenVPNClient extends VPNClient {
     return Message.MSG_OVPN_CLIENT_ROUTE_UP;
   }
 
+  _isWanBindable() {
+    return true;
+  }
+
   _getProfilePath() {
     const path = f.getHiddenFolder() + "/run/ovpn_profile/" + this.profileId + ".ovpn";
     return path;
@@ -261,7 +265,15 @@ class OpenVPNClient extends VPNClient {
     }
     
     const runtimeOvpnPath = this._getRuntimeProfilePath();
+    // the profile on disk is what a running daemon loaded, and systemctl start keeps that daemon on its old mark
+    const lastMark = await fs.readFileAsync(runtimeOvpnPath, {encoding: 'utf8'}).then((c) => this._getLastMark(c)).catch((err) => null);
     await fs.writeFileAsync(runtimeOvpnPath, revisedContent, {encoding: 'utf8'});
+    return lastMark !== this._getLastMark(revisedContent);
+  }
+
+  _getLastMark(content) {
+    const marks = content.match(/^\s*mark\s+\S+/gm);
+    return marks ? marks[marks.length - 1].trim().split(/\s+/)[1] : null;
   }
 
   async _getDNSServers() {
@@ -294,12 +306,12 @@ class OpenVPNClient extends VPNClient {
     const profileId = this.profileId;
     if (!profileId)
       throw new Error("profileId is not set");
-    await this._generateRuntimeProfile();
+    const markChanged = await this._generateRuntimeProfile();
     let cmd;
-    if (this.isFirstLaunch) {
+    if (this.isFirstLaunch || markChanged) {
       //Use `restart` to force the OpenVPN client to reconnect to the server, 
       //thus enabling it to fetch the new configuration from the server again after an upgrade.
-      log.debug("first launch using restart instead of start.");
+      log.debug("first launch or WAN binding change, using restart instead of start.");
       cmd = util.format("sudo systemctl restart \"%s@%s\"", SERVICE_NAME, this.profileId);
     } else {
       cmd = util.format("sudo systemctl start \"%s@%s\"", SERVICE_NAME, this.profileId);

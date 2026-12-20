@@ -133,6 +133,10 @@ class WGVPNClient extends VPNClient {
     return "wgvpnClientProfiles";
   }
 
+  _isWanBindable() {
+    return true;
+  }
+
   _getConfigPath() {
     return `${f.getHiddenFolder()}/run/wg_profile/${this.profileId}.conf`;
   }
@@ -153,6 +157,8 @@ class WGVPNClient extends VPNClient {
     const fwmark = this.getFwMark();
     if (fwmark)
       entries.push(`FwMark = ${fwmark}`);
+    else if (this.settings.wanUUID)
+      entries.push(`FwMark = off`); // setconf keeps a running interface's mark unless the config names one
     this._addObfuscationOptions(entries, config);
     const peers = config.peers || [];
     for (const peer of peers) {
