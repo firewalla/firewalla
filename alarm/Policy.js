@@ -30,7 +30,7 @@ const _ = require('lodash');
 const flat = require('flat');
 const iptool = require('ip');
 const Constants = require('../net2/Constants.js');
-const { hasControlChar } = require('../util/util.js');
+const { hasControlChar, isRuleIdValid } = require('../util/util.js');
 const POLICY_MIN_EXPIRE_TIME = 60 // if policy is going to expire in 60 seconds, don't bother to enforce it.
 
 function arraysEqual(a, b) {
@@ -150,6 +150,10 @@ class Policy {
     // values are checked too
     if (hasControlChar(this))
       throw new Error(`Invalid control character in policy id: ${this.pid}`);
+
+    const invalidIdField = Policy.invalidIdField(this);
+    if (invalidIdField)
+      throw new Error(`Invalid ${invalidIdField} in policy id: ${this.pid}`);
 
     if (this.target && this.type) {
       switch (this.type) {
@@ -796,6 +800,54 @@ class Policy {
     return target;
   }
 
+  // The fields that name something on the box: they end up in an ipset or iptables chain name,
+  // which is built into a command line that a shell runs as root, so only a value such a name can
+  // hold is accepted. Returns the first field that fails, or null. scope is not here, the
+  // constructor keeps only entries that are a MAC; a domain or an address target is checked
+  // where it is used.
+  static invalidIdField(policy) {
+    const bad = (value, base64) => !_.isNil(value) && value !== "" && !isRuleIdValid(value, base64);
+    const anyBad = (list, base64) => _.isArray(list) && list.some(v => bad(v, base64));
+
+    if (Policy.ID_TARGET_TYPES.includes(policy.type)) {
+      if (bad(policy.target)) return "target";
+      // only category and country rules carry targets, and they hold the same thing as target
+      if (anyBad(policy.targets)) return "targets";
+    }
+    // a device target is either a MAC or an identity guid, and getIdentityClassByGUID recognizes
+    // the namespace alone, so the uid behind it reaches getEnforcementIPsetName unchecked. the
+    // base64 set for the same reason guids use it. a disturb rule makes each entry of targets
+    // the target of a rule of its own, so both are checked
+    if (policy.type === "device") {
+      if (bad(policy.target, true)) return "target";
+      if (anyBad(policy.targets, true)) return "targets";
+    }
+    // qosSubKey is only ever generated on the box, but the App's payload is copied onto the rule
+    // as it arrives, so one sent from outside would be stored and used like a generated one
+    for (const field of ["wanUUID", "owanUUID", "targetRgId", "parentRgId", "qosSubKey"]) {
+      if (bad(policy[field])) return field;
+    }
+    // an entry whose prefix parseTagStr does not know is dropped by parseTags and never reaches
+    // a set name, so it is left alone here
+    if (_.isArray(policy.tag) && policy.tag.some(t => {
+      const parsed = _.isString(t) && Policy.parseTagStr(t);
+      return parsed && !isRuleIdValid(parsed.uid);
+    }))
+      return "tag";
+    // IdentityManager.isGUID only recognizes the namespace, it does not look at the uid, and a
+    // guid given directly rather than through scope is not filtered at all
+    if (anyBad(policy.guids, true)) return "guids";
+    // PolicyDisturbManager merges disturbMethod into the parameters it overlays on the rules it
+    // builds for each target, and it builds them from Policy.prototype rather than through this
+    // constructor. A key of any other name would quietly replace a field checked here, so only
+    // the disturbance controls are allowed through
+    if (!_.isNil(policy.disturbMethod) && policy.disturbMethod !== ""
+      && (!_.isObject(policy.disturbMethod)
+        || Object.keys(policy.disturbMethod).some(k => !Policy.DISTURB_METHOD_KEYS.includes(k))))
+      return "disturbMethod";
+    return null;
+  }
+
   // Splits a rule tag string into its type and uid. type is "intf" or a Constants.TAG_TYPE_MAP key.
   // Returns null for an unknown prefix.
   static parseTagStr(tagStr) {
@@ -811,6 +863,15 @@ class Policy {
   }
 
 }
+
+// rule types whose target names an object on the box instead of a remote address or domain.
+// a devicePort target is "<mac>:<port>:<protocol>", and enforcement takes the part before the
+// port as the device, after the constructor has filtered scope
+Policy.ID_TARGET_TYPES = ["tag", "network", "category", "country", "devicePort"];
+
+// what a rule may override in the disturbance parameters, i.e. what PolicyDisturbManager's own
+// defaults hold. anything else would be overriding a rule field instead
+Policy.DISTURB_METHOD_KEYS = ["rateLimit", "dropPacketRate", "increaseLatency"];
 
 Policy.ARRAR_VALUE_KEYS = ["scope", "tag", "guids", "applyRules", "targets", "affectedPids"];
 Policy.OBJ_VALUE_KEYS = ["appTimeUsage", "disturbMethod", "lastHitFlow"];

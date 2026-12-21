@@ -1582,7 +1582,7 @@ let legoEptCloud = class {
         msg: beepmsg
       };
       if (beepdata) beep.data = beepdata
-      log.info("APN notification payload: ", beep);
+      log.verbose("APN notification payload: ", beep);
     }
     this.sendMsgToGroup(gid, msg, beep, "msg", null, null, (e, r) => {
       log.debug("sending logs ", e, r);
