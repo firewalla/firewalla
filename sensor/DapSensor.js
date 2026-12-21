@@ -20,13 +20,14 @@ const Sensor = require('./Sensor.js').Sensor;
 const { exec } = require('child_process');
 const util = require('util');
 const execAsync = util.promisify(exec);
+const { execFile } = require('child-process-promise');
 const f = require('../net2/Firewalla.js');
 const PlatformLoader = require('../platform/PlatformLoader.js');
 const platform = PlatformLoader.getPlatform();
 const fsp = require('fs').promises;
 const { fileExist, fileRemove } = require('../util/util.js');
 const Config = require('../net2/config.js');
-const rp = util.promisify(require('request'));
+const localApi = require('../util/localApi.js');
 const extensionManager = require('./ExtensionManager.js');
 
 // internal properties
@@ -39,29 +40,19 @@ class DapSensor extends Sensor {
   }
 
   async apiCall(method, path, body) {
-    const options = {
-      method: method,
-      headers: {
-        "Accept": "application/json"
-      },
-      timeout: 5000,
-      url: dapInterface + path,
-      json: true
-    };
+    return localApi.call(dapInterface, method, path, body, { timeout: 5000, errorCode: () => 500 });
+  }
 
-    if(body) {
-      options.body = body;
+  // a no-op while DAP is off, as fwdap is stopped then
+  async resetDap(mac) {
+    if (!Config.isFeatureOn(this.featureName))
+      return true;
+    const result = await this.apiCall("POST", `/reset-dap/${mac}`);
+    if (result.code !== 200) {
+      log.warn(`Failed to reset DAP for ${mac}`, result.msg || result.code);
+      return false;
     }
-    try {
-      const resp = await rp(options);
-      let r =  {code: resp.statusCode, body: resp.body};
-      if (resp.statusCode === 500) {
-        r.msg = resp.body;
-      }
-      return r;
-    } catch (e) {
-      return {code: 500, msg: e.message};
-    }
+    return true;
   }
 
   async getCheckInData() {
@@ -125,7 +116,7 @@ class DapSensor extends Sensor {
       
       // Start the fwdap.service
       log.info('Starting fwdap.service...');
-      const { stdout, stderr } = await execAsync('sudo systemctl start fwdap.service');
+      const { stdout, stderr } = await execFile('sudo', ['systemctl', 'start', 'fwdap.service']);
       if (stderr) {
         log.warn('Warning when starting fwdap.service:', stderr);
       }
@@ -142,7 +133,7 @@ class DapSensor extends Sensor {
     try {
       // Stop the fwdap.service
       log.info('Stopping fwdap.service...');
-      const { stdout, stderr } = await execAsync('sudo systemctl stop fwdap.service');
+      const { stdout, stderr } = await execFile('sudo', ['systemctl', 'stop', 'fwdap.service']);
       if (stderr) {
         log.warn('Warning when stopping fwdap.service:', stderr);
       }
