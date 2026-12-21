@@ -112,6 +112,9 @@ class VPNClient {
       const lastInternet = await this._getCachedInternetState();
       if (lastInternet !== null)
         internet = lastInternet;
+      // a client held down by connectivityTest stays down until the first check after the restart gives a verdict
+      else if (this.settings.connectivityTest === true && this._currentState === false)
+        internet = false;
     }
     // stop() may have run while the cache was read
     if (!this._started)

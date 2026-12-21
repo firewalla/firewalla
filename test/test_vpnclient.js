@@ -445,6 +445,21 @@ describe('Test vpnClient internet check hysteresis', function() {
       expect(reported()).to.eql([[true, true, true]]);
     });
 
+    it('should keep a client held down by connectivityTest down until the first check gives a verdict', async() => {
+      const client = routeUpdateClient({ connectivityTest: true }, null);
+      client._currentState = false;
+      await client._handleRouteUpdated();
+      expect(reported()).to.eql([[true, false, true]]);
+      expect(client._isFinalUp(emitted[0])).to.equal(false);
+    });
+
+    it('should report the internet up with no verdict when connectivityTest is on and the client is not down', async() => {
+      const client = routeUpdateClient({ connectivityTest: true }, null);
+      client._currentState = null;
+      await client._handleRouteUpdated();
+      expect(reported()).to.eql([[true, true, true]]);
+    });
+
     it('should keep the internet of a member that does not override the default route', async() => {
       await routeUpdateClient({ overrideDefaultRoute: false }, false, true)._handleRouteUpdated();
       expect(reported()).to.eql([[true, false, true]]);
