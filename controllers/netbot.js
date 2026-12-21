@@ -1277,6 +1277,25 @@ class netBot extends ControllerBot {
         await fc.updateUserConfig(partialConfig);
         return
       }
+      case "minAppVersion": {
+        // value is the whole setting, e.g. {ios: "1.71-41", android: "1.71 (23)", msp: "2.13.0(116)"}; a platform left out has no minimum
+        // only an explicit {} clears it, so a malformed value cannot remove the protection
+        if (!_.isPlainObject(value))
+          throw { code: 400, msg: "Invalid minAppVersion setting" };
+        const versions = _.pickBy(value, v => v);
+        for (const platform of Object.keys(versions)) {
+          if (!["ios", "android", "msp"].includes(platform))
+            throw { code: 400, msg: `Unsupported platform ${platform}` };
+          if (!_.isString(versions[platform]) || !/^\d+(\.\d+)*(-\d+| ?\(\d+\))?$/.test(versions[platform]))
+            throw { code: 400, msg: `Invalid version ${versions[platform]} for ${platform}` };
+        }
+        const multi = rclient.multi();
+        multi.unlink(Constants.REDIS_KEY_APP_MIN_VERSION);
+        if (!_.isEmpty(versions))
+          multi.hmset(Constants.REDIS_KEY_APP_MIN_VERSION, versions);
+        await multi.execAsync();
+        return this.getMinAppVersions();
+      }
       case "dataPlan": {
         const { total, date, wanConfs } = value;
         await rclient.setAsync(Constants.REDIS_KEY_DATA_PLAN_SETTINGS, JSON.stringify({ total, date, wanConfs }));
@@ -2078,6 +2097,8 @@ class netBot extends ControllerBot {
         return fc.getMspConfig();
       case "userConfig":
         return fc.getUserConfig();
+      case "minAppVersion":
+        return this.getMinAppVersions();
       case "dhcpLease": {
         const intf = value.intf;
         if (!intf)
@@ -4258,6 +4279,17 @@ class netBot extends ControllerBot {
     return datamodel;
   }
 
+  // minimum app version per platform; the legacy sys:version:app:min still applies to ios and android
+  async getMinAppVersions() {
+    const result = await rclient.hgetallAsync(Constants.REDIS_KEY_APP_MIN_VERSION) || {};
+    const legacy = await rclient.getAsync("sys:version:app:min");
+    if (legacy) {
+      for (const platform of ["ios", "android"])
+        if (!result[platform]) result[platform] = legacy;
+    }
+    return result;
+  }
+
   async msgHandlerAsync(gid, rawmsg, from = 'app') {
     // msgHandlerAsync is direct callback mode
     // will return value directly, not send to cloud
@@ -4341,13 +4373,12 @@ class netBot extends ControllerBot {
           let wltargets = await rclient.smembersAsync("sys:eid:whitelist:item") || [];
 
           // check app version, block requests if too old
-          let minAppVer = await rclient.getAsync("sys:version:app:min");
-          if (minAppVer && rawmsg.message.from != "iRocoX" && msg.data.item != "ping" &&
-            (aplt == "ios" || aplt == "android" )
-          ) {
-            if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
+          // minAppVersion stays settable, so a minimum set too high can be lowered again
+          let minAppVer = aplt && (await this.getMinAppVersions())[aplt];
+          if (minAppVer && rawmsg.message.from != "iRocoX" && msg.data.item != "ping" && msg.data.item != "minAppVersion") {
+            if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && (!version || versionCompare(version, minAppVer))) {
               log.warn('deny access from eid', maskId(eid), "with", version, rawmsg.message.obj.mtype, msg.data.item);
-              return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
+              return this.simpleTxData(msg, null, { code: 403, msg: `Access Denied. ${aplt} ${minAppVer} or later is required to change this box. Please update the App.` }, cloudOptions);
             }
           }
 

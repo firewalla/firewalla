@@ -581,7 +581,13 @@ function _extractVersion(ver) {
   return v[0];
 }
 
-// check if ver1 < ver2
+// build number after the version: iOS "1.71-41", Android "1.71 (23)", MSP "2.13.0(116)"
+function extractBuild(ver) {
+  const m = ver.match(/^[0-9.]+\s*[-(]\s*(\d+)/);
+  return m ? parseInt(m[1]) : null;
+}
+
+// check if ver1 < ver2, the build number decides only when the versions are equal and both carry one
 function versionCompare(ver1, ver2) {
   const v1 = _extractVersion(ver1).split('.');
   const v2 = _extractVersion(ver2).split('.');
@@ -590,7 +596,12 @@ function versionCompare(ver1, ver2) {
     if (parseInt(v1[i]) > parseInt(v2[i])) return false;
     if (parseInt(v1[i]) < parseInt(v2[i])) return true;
   }
-  if (v1.length >= v2.length) return false;
+  if (v1.length > v2.length) return false;
+  if (v1.length == v2.length) {
+    const b1 = extractBuild(ver1);
+    const b2 = extractBuild(ver2);
+    return b1 !== null && b2 !== null && b1 < b2;
+  }
   return true;
 }
 
