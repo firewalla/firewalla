@@ -381,6 +381,26 @@ describe('Test vpnClient internet check hysteresis', function() {
     });
   });
 
+  it('should force one check per start, however many times the start is announced', async() => {
+    const client = newStubClient();
+    const timers = [];
+    const origSet = global.setTimeout, origClear = global.clearTimeout;
+    global.setTimeout = (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; };
+    global.clearTimeout = (t) => { if (t) t.cleared = true; };
+    const forced = [];
+    client._checkConnectivity = async(force) => { forced.push(force); };
+    try {
+      client._scheduleStartCheck();
+      client._scheduleStartCheck();
+      expect(timers.map(t => [t.ms, t.cleared])).to.eql([[20000, true], [20000, false]]);
+      timers.filter(t => !t.cleared).forEach(t => t.fn());
+    } finally {
+      global.setTimeout = origSet;
+      global.clearTimeout = origClear;
+    }
+    expect(forced).to.eql([true]);
+  });
+
   it('should ping less in the check after a start, which also tells the group to refresh', async() => {
     const client = newStubClient();
     const asked = [];

@@ -522,6 +522,16 @@ class VPNClient {
     });
   }
 
+  // one forced check per start, so a start counts as one sample and not two
+  _scheduleStartCheck() {
+    clearTimeout(this.startCheckTask);
+    this.startCheckTask = setTimeout(() => {
+      this._checkConnectivity(true).catch((err) => {
+        log.error(`Failed to check connectivity on VPN client ${this.profileId}`, err.message);
+      });
+    }, 20000);
+  }
+
   // a start needs 2 failed checks to be taken as down, and the first good check to be taken as up
   _resetInternetCounters() {
     this.internetFailureCount = 0;
@@ -695,14 +705,8 @@ class VPNClient {
             this._recheckWanBinding("start in FireApi");
         }
         // the tunnel is started in FireApi, which arms no check of its own: FireMain checks 20 s after the start, as a start done here does
-        if (f.isMain()) {
-          clearTimeout(this.startCheckTask);
-          this.startCheckTask = setTimeout(() => {
-            this._checkConnectivity(true).catch((err) => {
-              log.error(`Failed to check connectivity on VPN client ${this.profileId}`, err.message);
-            });
-          }, 20000);
-        }
+        if (f.isMain())
+          this._scheduleStartCheck();
       }
     })
   }
@@ -1203,11 +1207,7 @@ class VPNClient {
           log.info(`WAN binding of VPN client ${this.profileId} changed during start, leave endpoint routes to FireMain`);
         if (f.isMain()) {
           // check connectivity and emit link_state_change later, before which routes are already added and ping test using fwmark will work properly
-          setTimeout(() => {
-            this._checkConnectivity(true).catch((err) => {
-              log.error(`Failed to check connectivity on VPN client ${this.profileId}`, err.message);
-            });
-          }, 20000);
+          this._scheduleStartCheck();
         }
         if (!f.isMain()) {
           sem.emitEvent({
