@@ -358,13 +358,8 @@ class FreeRadius {
       return;
     }
 
-    // Convert EID to a 8-character alphanumeric hash
-    const hash = await exec(`echo -n "${eid}" | sha256sum | xxd -r -p | base64 | tr -cd 'a-zA-Z0-9' | cut -c1-8`).then(r => r.stdout.trim()).catch((err) => {
-      log.error(`legacy keypass: failed to hash seed,`, err.message);
-      return null;
-    });
-
-    return hash;
+    // 8 alphanumerics of base64(sha256(eid)), hashed in process so the eid stays off command lines and logs
+    return crypto.createHash('sha256').update(eid).digest('base64').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
   }
 
   async _verifyCerts(path = null) {
