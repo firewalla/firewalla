@@ -274,7 +274,7 @@ class TagManager {
             log.info(`users of tag ${tag.getUniqueId()} not found`);
             continue;
           }
-          log.verbose(`checking users of tag ${tag.getUniqueId()}`, users);
+          log.verbose(`checking users of tag ${tag.getUniqueId()}`);
           for (const user of users) {
             if (user.username == radiusUser) {
               return tag;
