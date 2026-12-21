@@ -22,6 +22,9 @@ const stream = require('stream');
 const moment = require('moment');
 const Constants = require('../net2/Constants.js');
 
+const { getCanonicalizedDomainname } = require('./getCanonicalizedURL.js');
+
+const DEFAULT_LOCAL_DOMAIN_SUFFIX = "lan";
 const validDomainRegex = /^[a-zA-Z0-9-_.]+$/
 const validVersionRegex = /^[0-9.]+/
 
@@ -407,6 +410,26 @@ function isDomainValid(domain) {
   return validDomainRegex.test(domain);
 }
 
+// what the box actually names local devices under, for every consumer of the stored suffix.
+// A suffix stored by an older build was never validated: it gets the same canonicalization the
+// hosts file entries get, so the block directive, the hosts file and the app agree on one name,
+// and only a value that is still not usable afterwards falls back to the default
+function getLocalDomainSuffix(stored) {
+  if (!stored || !_.isString(stored))
+    return DEFAULT_LOCAL_DOMAIN_SUFFIX;
+  const suffix = getCanonicalizedDomainname(stored.replace(/\s+/g, "."));
+  return isLocalDomainSuffixValid(suffix) ? suffix : DEFAULT_LOCAL_DOMAIN_SUFFIX;
+}
+
+// the local domain suffix, which is interpolated into a dnsmasq directive. On top of the
+// character set, dnsmasq's own parser rejects a label longer than 63 or a name longer than
+// 253, and a config it rejects stops the DNS service from starting at all
+function isLocalDomainSuffixValid(suffix) {
+  if (!isDomainValid(suffix) || suffix.length > 253)
+    return false;
+  return suffix.split(".").every(label => label.length >= 1 && label.length <= 63);
+}
+
 // a rule target or a TLS host, i.e. a domain name that may carry a leading "*." wildcard.
 // the same shape dnsmasq entries and iptables --tls-host arguments are built from
 function isDomainTargetValid(domain) {
@@ -692,6 +715,8 @@ module.exports = {
   isSameOrSubDomain,
   formulateHostname,
   isDomainValid,
+  isLocalDomainSuffixValid,
+  getLocalDomainSuffix,
   isDomainTargetValid,
   isCategoryDomainValid,
   isRuleIdValid,

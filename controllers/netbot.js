@@ -141,7 +141,7 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, gc, maskId } = require('../util/util.js');
+const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc, maskId } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
@@ -1173,6 +1173,9 @@ class netBot extends ControllerBot {
 
         if (macAddress == '0.0.0.0') {
           if (suffix) {
+            // the suffix ends up in a dnsmasq directive, so it is a domain name and nothing else
+            if (!isLocalDomainSuffixValid(suffix))
+              throw new Error("Invalid local domain suffix");
             await rclient.setAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX, suffix);
           }
           if (_.isBoolean(noForward)) {
