@@ -36,7 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
-const { omitSecrets } = require('../util/util.js');
+const { omitSecrets, maskId } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -1559,7 +1559,7 @@ module.exports = class HostManager extends Monitorable {
                   m.lastPairTs = lastPairTs;
               }
             } catch (err) {
-              log.error(`Failed to find lastPairTs of ${m.eid}`, err);
+              log.error(`Failed to find lastPairTs of ${maskId(m.eid)}`, err);
             }
           });
         }

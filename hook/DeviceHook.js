@@ -802,11 +802,13 @@ class DeviceHook extends Hook {
   }
 
   async getVendorInfo(mac) {
-    try {
-      mac = mac.toUpperCase();
+    mac = mac.toUpperCase();
+    // without a pseudonym key the cloud is skipped, the failure is logged by MacPseudonym
+    const pseudonymizer = await flowUtil.getMacPseudonymizer().catch(() => null);
+    if (pseudonymizer) try {
       let rawData = {
         ou: mac.slice(0, 13), // use 0,13 for better OU compatibility
-        uuid: flowUtil.hashMac(mac)
+        uuid: pseudonymizer.pseudonymize(mac)
       };
       const enrichedData = await bone.deviceAsync("identify", rawData)
 

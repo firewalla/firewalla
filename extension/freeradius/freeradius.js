@@ -43,6 +43,10 @@ const configDir = `${f.getUserConfigFolder()}/freeradius`
 const logDir = `${f.getUserHome()}/.forever/freeradius`
 const certsDir = `${f.getHiddenFolder()}/certs/freeradius`
 const fwrcFile = `${f.getUserHome()}/.fwrc`
+// the policy may only pick an image of these: the container runs as root with host networking
+const IMAGE_REPO = "public.ecr.aws/a0j1s2e9/freeradius";
+const DEV_IMAGE_REPO = "public.ecr.aws/a0j1s2e9/freeradius-dev";
+const IMAGE_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 // .fwrc is sourced by bash, so the last assignment wins
 function parseFwrc(lines, name) {
   const re = new RegExp(`^\\s*(?:export\\s+)?${name}=(.*)$`);
@@ -560,8 +564,8 @@ class FreeRadius {
       });
     }
     // generate new file
-    // fwrc_image_tag is a local override from ~/.fwrc, keep it out of .env
-    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret' && key !== 'fwrc_image_tag').map(([key, value]) => `${key}=${value}`);
+    // fwrc_* are local overrides from ~/.fwrc, keep them out of .env so removing them from ~/.fwrc undoes them
+    const lines = Object.entries(options).filter(([key, _value]) => key !== 'secret' && !key.startsWith('fwrc_')).map(([key, value]) => `${key}=${value}`);
     const content = lines.join("\n");
     await fs.writeFileAsync(configPath, content, 'utf8');
     return true;
@@ -610,7 +614,8 @@ class FreeRadius {
         );
         for (const line of envLines) {
           const [key, value] = line.split('=');
-          if (key && value) options[key] = value;
+          // an image_repo here is a RADIUS_REPO saved by older versions, it would never go away
+          if (key && value && key !== 'image_repo') options[key] = value;
         }
       }
 
@@ -624,9 +629,9 @@ class FreeRadius {
         const imageRepo = parseFwrc(envLines, "RADIUS_REPO");
         const imageTag = parseFwrc(envLines, "RADIUS_TAG");
         if (imageRepo) {
-          options.image_repo = imageRepo;
+          options.fwrc_image_repo = imageRepo;
         }
-        if (/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(imageTag || "")) {
+        if (IMAGE_TAG_RE.test(imageTag || "")) {
           options.fwrc_image_tag = imageTag;
         } else if (imageTag) {
           log.warn("Ignoring invalid RADIUS_TAG in ~/.fwrc");
@@ -1036,7 +1041,9 @@ class FreeRadius {
       return options.fwrc_image_tag;
     }
     if (options.image_tag) {
-      return options.image_tag;
+      if (IMAGE_TAG_RE.test(String(options.image_tag)))
+        return options.image_tag;
+      log.warn("Ignoring invalid image_tag in the policy");
     }
     const release = f.getReleaseType();
     if (release === "dev" || release === "unknown") {
@@ -1048,13 +1055,20 @@ class FreeRadius {
   getImage(options = {}) {
     const tag = this._getImageTag(options);
     if (tag === "dev" || tag === "test") {
-      return `public.ecr.aws/a0j1s2e9/freeradius-dev:${tag}`;
+      return `${DEV_IMAGE_REPO}:${tag}`;
     }
 
-    if (options.image_repo) {
-      return `${options.image_repo}:${tag}`;
+    // a policy repo, even an empty one, overrides the local one, as before; ~/.fwrc's is a local
+    // test override and is taken as it is
+    let repo = _.has(options, "image_repo") ? options.image_repo : options.fwrc_image_repo;
+    if (_.has(options, "image_repo") && repo && ![IMAGE_REPO, DEV_IMAGE_REPO].includes(repo)) {
+      log.warn("Ignoring image_repo in the policy, not a Firewalla image:", repo);
+      repo = null;
     }
-    return `public.ecr.aws/a0j1s2e9/freeradius:${tag}`;
+    if (repo) {
+      return `${repo}:${tag}`;
+    }
+    return `${IMAGE_REPO}:${tag}`;
   }
 
   async _checkImage(options) {
@@ -1430,6 +1444,10 @@ class FreeRadius {
   // redact secret values in a JSON string, values may contain escaped quotes
   mask(jsonStr) {
     return jsonStr.replace(/"(secret|passwd|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
+  }
+
+  maskLog(jsonStr) {
+    return this.mask(jsonStr).replace(/"(username|user_name)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
   }
 }
 

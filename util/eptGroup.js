@@ -18,6 +18,7 @@
 const log = require("../net2/logger.js")(__filename);
 
 const rclient = require('./redis_manager.js').getRedisClient();
+const { addMaskedIds } = require('./util.js');
 
 const LOCK_KEY = "lock:sys:ept:gid";
 const LOCK_TTL_SEC = 120;
@@ -38,6 +39,7 @@ async function readGid(storage) {
       log.warn("Failed to read sys:ept.gid:", err.message);
       return null;
     });
+  addMaskedIds(gid);
   return gid || null;
 }
 
@@ -58,6 +60,7 @@ async function createGroup(eptcloud, config, model) {
   });
   log.info("Creating new group", config.service, config.endpoint_name, "as eid", eptcloud.eid);
   const gid = await eptcloud.eptCreateGroup(config.service, meta, config.endpoint_name);
+  addMaskedIds(gid);
   if (!gid)
     throw new Error("eptCreateGroup returned no gid");
   log.forceInfo("Created group", gid);
