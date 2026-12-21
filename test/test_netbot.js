@@ -1208,6 +1208,25 @@ describe('test netbot input validation', function() {
     });
   });
 
+  describe('connectivityTest', function() {
+
+    const badSwitch = ['true', 1, 0, null, {}, [true], 'yes'];
+
+    for (const connectivityTest of badSwitch) {
+      for (const item of ['saveVpnProfile', 'saveOvpnProfile']) {
+        it(`${item} rejects ${JSON.stringify(connectivityTest)}`, async () => {
+          await shouldReject(() => cmd(item, {type: 'openvpn', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^'connectivityTest' should be a boolean$/);
+        });
+      }
+    }
+
+    for (const connectivityTest of [true, false]) {
+      it(`saveOvpnProfile accepts ${connectivityTest}`, async () => {
+        await shouldReject(() => cmd('saveOvpnProfile', {type: 'no_such_type', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
   describe('pingTestLossRate', function() {
 
     const badRate = [100, -1, 120, '30', null, true, {}, [50]];

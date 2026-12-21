@@ -126,10 +126,15 @@ class VPNClient {
     });
   }
 
-  // a virtual wan group routes through its members whether or not they override the default route
+  // a virtual wan group routes through its members whether or not they override the default route. with connectivityTest on, every client is probed
   _isInternetProbed() {
     const VirtWanGroup = require('../../net2/VirtWanGroup.js');
-    return Boolean(this.settings.overrideDefaultRoute) || VirtWanGroup.hasMember(this.profileId);
+    return Boolean(this.settings.overrideDefaultRoute) || this.settings.connectivityTest === true || VirtWanGroup.hasMember(this.profileId);
+  }
+
+  // the client is up when its link is, and with connectivityTest on, its internet too. a virtual wan group asks for both of its members whatever this says
+  _isFinalUp(event) {
+    return event.link !== false && (_.get(this.settings, 'connectivityTest') !== true || event.internet !== false);
   }
 
   static getInstance(profileId) {
@@ -445,6 +450,9 @@ class VPNClient {
     } else {
       await iptc.addRule(baseRule.opr('-D'))
     }
+    // the routing table above has to stay for the probe to go through the tunnel, the routes wait for the internet
+    if (settings.connectivityTest === true && this._currentState === false)
+      await this._clearRoutes();
   }
 
   async _checkConnectivity(force = false) {
@@ -624,15 +632,15 @@ class VPNClient {
   }
 
   hookLinkStateChange() {
-    // the client acts on the link only. the internet is for the virtual wan group, losing it behind a tunnel that is up changes nothing here
+    // the internet counts only with connectivityTest on, see _isFinalUp
     const onLinkBroken = async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
           await this._clearRoutes();
           await this._raiseVpnAlarm(false);
         }
-        const autoReconnectNeeded = await this._autoReconnectNeeded();
-        if (autoReconnectNeeded)
+        // a restart does not bring back the internet behind a tunnel that is up
+        if (event.link === false && await this._autoReconnectNeeded())
           this.scheduleRestart();
         this._currentState = false;
       }
@@ -640,18 +648,19 @@ class VPNClient {
 
     const onLinkEstablished = async (event) => {
       if (this._started === true && this._currentState === false && this.profileId === event.profileId) {
+        // set first, so the refresh in 3 s does not take the client as down
+        this._currentState = true;
         // populate soft route ipset
         this._scheduleRefreshRoutes();
         await this._raiseVpnAlarm(true);
-        this._currentState = true;
       }
     };
 
     sem.on('link_state_change', async (event) => {
-      if (event.link === false)
-        await onLinkBroken(event);
-      else
+      if (this._isFinalUp(event))
         await onLinkEstablished(event);
+      else
+        await onLinkBroken(event);
     });
 
     sem.on('link_wan_switched', async (event) => {
@@ -687,6 +696,8 @@ class VPNClient {
       if (profileId === this.profileId) {
         this._started = false;
         this._startDeferred = false;
+        // the next start is a first start, whatever the internet was when this one ended
+        this._currentState = null;
       }
     })
 
@@ -1272,6 +1283,7 @@ class VPNClient {
     const intf = this.getInterfaceName();
     this._started = false;
     this._startDeferred = false;
+    this._currentState = null;
     await this._resetRouteMarkInRedis();
     await VPNClient.ensureCreateEnforcementEnv(this.profileId);
     await vpnClientEnforcer.flushVPNClientRoutes(intf);
