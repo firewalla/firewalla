@@ -19,6 +19,7 @@ const log = require('../net2/logger.js')(__filename,"debug");
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const sclient = require('../util/redis_manager.js').getSubscriptionClient()
 const eventApi = require('./EventApi.js');
+const { jsonForLog } = require('../util/util.js');
 const EventQueue = require('../event/EventQueue.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const Message = require('../net2/Message.js');
@@ -151,7 +152,7 @@ class EventRequestHandler {
 
             // if this state_type doesn't need serialization, process directly
             if (!this.needsSerializedQueue(eventRequest)) {
-                log.debug(`process unserialized state event directly: ${JSON.stringify(eventRequest)}`);
+                log.debug("process unserialized state event directly:", eventRequest);
                 return await this.processStateEvent(eventRequest);
             }
 
@@ -164,16 +165,16 @@ class EventRequestHandler {
                 log.error(`failed to add to event queue ${requestKey}`);
             }
         } catch (err) {
-            log.error(`failed to process state event ${message}:`, err.message);
+            log.error(`failed to process state event ${jsonForLog(message)}:`, err.message);
         }
     }
 
     sendEvent(eventRequest,event_type) {
-        log.info(`sending eventRequest ${JSON.stringify(eventRequest)}`);
+        log.info(`sending eventRequest ${jsonForLog(eventRequest)}`);
         try {
             eventApi.addEvent(Object.assign({}, eventRequest,{"event_type":event_type}),eventRequest.ts);
         } catch (err) {
-            log.error(`failed to add ${event_type} event(${JSON.stringify(eventRequest)}):`,err);
+            log.error(`failed to add ${event_type} event(${jsonForLog(eventRequest)}):`,err);
         }
         // fan out to in-process consumers, e.g. EventSummarySensor. This is the only chokepoint all
         // state events pass through, note controllers/netbot.js adds firewalla_upgrade directly via
@@ -237,7 +238,7 @@ class EventRequestHandler {
 
     async processStateEvent(eventRequest) {
         try{
-            log.debug("process state event: ", JSON.stringify(eventRequest));
+            log.debug("process state event: ", eventRequest);
             const savedEvent = await eventApi.getSavedStateEvent(eventRequest);
             const savedValue = (savedEvent && 'state_value' in savedEvent) ? savedEvent.state_value : null;
             const newValue = eventRequest.state_value;
@@ -278,14 +279,14 @@ class EventRequestHandler {
                 await eventApi.saveStateEventRequestError(eventRequest);
             }
         } catch (err) {
-            log.error(`failed to process state event ${JSON.stringify(eventRequest)}:`, err.message);
+            log.error(`failed to process state event ${jsonForLog(eventRequest)}:`, err.message);
         } finally {
-            log.debug("finished state event: ", JSON.stringify(eventRequest));
+            log.debug("finished state event: ", eventRequest);
         }
     }
 
     async processActionEvent(message) {
-        log.info("got action event: ", message);
+        log.info("got action event: ", jsonForLog(message));
         try{
             const eventRequest = JSON.parse(message);
             for (const field of ACTION_REQUIRED_FIELDS) {
@@ -302,7 +303,7 @@ class EventRequestHandler {
             this.sendEvent(eventRequest,"action");
 
         } catch (err) {
-            log.error(`failed to process action event ${message}, ${err}`);
+            log.error(`failed to process action event ${jsonForLog(message)}, ${err}`);
         }
     }
 
