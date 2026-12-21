@@ -16,7 +16,12 @@
  'use strict';
 
 const exec = require('child-process-promise').exec;
+const execFile = require('child-process-promise').execFile;
 const log = require('../../net2/logger.js')(__filename);
+
+// docker's own container name pattern, which container IDs match as well. The leading
+// alphanumeric also keeps a name from being taken as a command line flag by docker
+const CONTAINER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 let instance = null;
 
@@ -29,9 +34,10 @@ class Docker {
         return instance;
     }
 
-    async _getShellOutput(cmd) {
+    // the command is started by the caller, so a synchronous argument error is caught here too
+    async _runCommand(run) {
         try {
-            const result = await exec(cmd, { encoding: 'utf8' });
+            const result = await run();
             return result && result.stdout && result.stdout.replace(/\n$/,'');
         } catch(err) {
             log.error("ERROR: "+err);
@@ -39,14 +45,33 @@ class Docker {
         }
     }
 
+    async _getShellOutput(cmd) {
+        return this._runCommand(() => exec(cmd, { encoding: 'utf8' }));
+    }
+
     async _getShellOutputJSON(cmd) {
+        return this._toJSON(await this._getShellOutput(cmd));
+    }
+
+    // container names come from the App, so they are never put in a shell command
+    async _getCommandOutput(args) {
+        return this._runCommand(() => execFile("sudo", args, { encoding: 'utf8' }));
+    }
+
+    _toJSON(data) {
         try {
-            const data = await this._getShellOutput(cmd);
             return JSON.parse(data);
         } catch (err) {
-            log.error(`Failed to get containers: ${err}`);
+            log.error(`Failed to parse docker output: ${err}`);
             return "";
         }
+    }
+
+    _isValidContainer(container) {
+        if (typeof container === "string" && CONTAINER_NAME.test(container))
+            return true;
+        log.error("Invalid container name:", container);
+        return false;
     }
 
     async listContainers() {
@@ -58,11 +83,15 @@ class Docker {
     }
 
     async inspectContainer(container) {
-        return await this._getShellOutputJSON(`sudo docker container inspect ${container}`);
+        if (!this._isValidContainer(container))
+            return "";
+        return this._toJSON(await this._getCommandOutput(["docker", "container", "inspect", container]));
     }
 
     async _opContainer(op,container) {
-        return this._getShellOutput(`sudo docker container ${op} ${container}`);
+        if (!this._isValidContainer(container))
+            return "";
+        return this._getCommandOutput(["docker", "container", op, container]);
     }
 
     async startContainer(container) {
