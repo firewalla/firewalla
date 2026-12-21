@@ -1208,6 +1208,44 @@ describe('test netbot input validation', function() {
     });
   });
 
+  describe('connectivityTest', function() {
+
+    const badSwitch = ['true', 1, 0, null, {}, [true], 'yes'];
+
+    for (const connectivityTest of badSwitch) {
+      for (const item of ['saveVpnProfile', 'saveOvpnProfile']) {
+        it(`${item} rejects ${JSON.stringify(connectivityTest)}`, async () => {
+          await shouldReject(() => cmd(item, {type: 'openvpn', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^'connectivityTest' should be a boolean$/);
+        });
+      }
+    }
+
+    for (const connectivityTest of [true, false]) {
+      it(`saveOvpnProfile accepts ${connectivityTest}`, async () => {
+        await shouldReject(() => cmd('saveOvpnProfile', {type: 'no_such_type', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
+  describe('pingTestLossRate', function() {
+
+    const badRate = [100, -1, 120, '30', null, true, {}, [50]];
+
+    for (const pingTestLossRate of badRate) {
+      for (const item of ['saveVpnProfile', 'saveOvpnProfile']) {
+        it(`${item} rejects ${JSON.stringify(pingTestLossRate)}`, async () => {
+          await shouldReject(() => cmd(item, {type: 'openvpn', profileId: 'vpn_1', settings: {pingTestLossRate}}), 400, /^'pingTestLossRate' should be a number between 0 and 99$/);
+        });
+      }
+    }
+
+    for (const pingTestLossRate of [0, 50, 99, 33.5]) {
+      it(`saveOvpnProfile accepts ${pingTestLossRate}`, async () => {
+        await shouldReject(() => cmd('saveOvpnProfile', {type: 'no_such_type', profileId: 'vpn_1', settings: {pingTestLossRate}}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
   describe('category domain', function() {
 
     // the old regex was neither anchored nor greedy, so it only ever looked at the first character

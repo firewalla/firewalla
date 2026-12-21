@@ -374,11 +374,37 @@ describe('Test vpnClient internet check hysteresis', function() {
       expect(emitted.map(e => [e.link, e.internet])).to.eql([[true, true]]);
     });
 
+    it('should be probed with connectivityTest on, and fall back on the internet', async() => {
+      VirtWanGroup.hasMember = () => false;
+      const client = newStubClient({ overrideDefaultRoute: false, connectivityTest: true });
+      expect(await run(client, [false, false])).to.eql(['', 'no-internet']);
+    });
+
     it('should be probed as a member of a group, which routes through it', async() => {
       VirtWanGroup.hasMember = () => true;
       const client = newStubClient({ overrideDefaultRoute: false });
       expect(await run(client, [false, false])).to.eql(['', 'no-internet']);
     });
+  });
+
+  it('should force one check per start, however many times the start is announced', async() => {
+    const client = newStubClient();
+    const timers = [];
+    const origSet = global.setTimeout, origClear = global.clearTimeout;
+    global.setTimeout = (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; };
+    global.clearTimeout = (t) => { if (t) t.cleared = true; };
+    const forced = [];
+    client._checkConnectivity = async(force) => { forced.push(force); };
+    try {
+      client._scheduleStartCheck();
+      client._scheduleStartCheck();
+      expect(timers.map(t => [t.ms, t.cleared])).to.eql([[20000, true], [20000, false]]);
+      timers.filter(t => !t.cleared).forEach(t => t.fn());
+    } finally {
+      global.setTimeout = origSet;
+      global.clearTimeout = origClear;
+    }
+    expect(forced).to.eql([true]);
   });
 
   it('should ping less in the check after a start, which also tells the group to refresh', async() => {
@@ -416,6 +442,21 @@ describe('Test vpnClient internet check hysteresis', function() {
 
     it('should report the internet up when there is no last verdict', async() => {
       await routeUpdateClient({}, null)._handleRouteUpdated();
+      expect(reported()).to.eql([[true, true, true]]);
+    });
+
+    it('should keep a client held down by connectivityTest down until the first check gives a verdict', async() => {
+      const client = routeUpdateClient({ connectivityTest: true }, null);
+      client._currentState = false;
+      await client._handleRouteUpdated();
+      expect(reported()).to.eql([[true, false, true]]);
+      expect(client._isFinalUp(emitted[0])).to.equal(false);
+    });
+
+    it('should report the internet up with no verdict when connectivityTest is on and the client is not down', async() => {
+      const client = routeUpdateClient({ connectivityTest: true }, null);
+      client._currentState = null;
+      await client._handleRouteUpdated();
       expect(reported()).to.eql([[true, true, true]]);
     });
 
@@ -457,7 +498,7 @@ describe('Test vpnClient internet check hysteresis', function() {
   });
 });
 
-// the client acts on the link only: the internet is for the virtual wan group
+// the client acts on the link only, unless connectivityTest is on: then the internet counts too
 describe('Test vpnClient link_state_change listener', function() {
   this.timeout(3000);
 
@@ -491,6 +532,7 @@ describe('Test vpnClient link_state_change listener', function() {
     client._resetRouteMarkInRedis = async() => calls.push('_resetRouteMarkInRedis');
     const listeners = captureListeners(events, () => client.hookLinkStateChange());
     hooks.push(listeners);
+    client.onWanSwitched = listeners.added.link_wan_switched[0];
     return listeners.added.link_state_change[0];
   }
 
@@ -545,6 +587,158 @@ describe('Test vpnClient link_state_change listener', function() {
     }
   });
 
+  describe('with connectivityTest on', () => {
+    const hardRoutes = (client) => [
+      `flush ${VPNClient.getRouteIpsetName(client.profileId, false)}`,
+      `flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`,
+      '_disableDNSRoute soft',
+      '_disablePBRDNSRoute soft',
+      `flush ${VPNClient.getRouteIpsetName(client.profileId)}`,
+      '_disableDNSRoute hard',
+      '_resetRouteMarkInRedis'
+    ];
+
+    it('should tell the final state from the link and, only when on, the internet', () => {
+      const on = newStubClient({ connectivityTest: true });
+      const off = newStubClient({ connectivityTest: false });
+      const unset = newStubClient();
+      const final = (client, link, internet) => client._isFinalUp({ link, internet });
+      expect(final(on, true, true)).to.equal(true);
+      expect(final(on, true, false)).to.equal(false);
+      expect(final(on, false, true)).to.equal(false);
+      expect(final(on, false, false)).to.equal(false);
+      for (const client of [off, unset]) {
+        expect(final(client, true, false)).to.equal(true);
+        expect(final(client, false, false)).to.equal(false);
+      }
+    });
+
+    it('should take only true as on', () => {
+      for (const connectivityTest of ['true', 1, 'yes', {}, [true], null, 0]) {
+        const client = newStubClient({ connectivityTest, overrideDefaultRoute: false });
+        expect(client._isFinalUp({ link: true, internet: false }), JSON.stringify(connectivityTest)).to.equal(true);
+        expect(client._isInternetProbed(), JSON.stringify(connectivityTest)).to.equal(false);
+      }
+    });
+
+    it('should take the loss of internet behind a tunnel that is up as a broken link, without a restart', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      const onChange = hook(client);
+      await onChange(state(client, true, false));
+      expect(calls).to.eql(hardRoutes(client));
+      expect(client.restarts).to.equal(0);
+      expect(client._currentState).to.equal(false);
+      // the same loss again changes nothing
+      calls.length = 0;
+      await onChange(state(client, true, false));
+      expect(calls).to.eql([]);
+      expect(client.restarts).to.equal(0);
+    });
+
+    it('should clear only the soft routes of a client with strictVPN', async() => {
+      const client = newStubClient({ connectivityTest: true, strictVPN: true });
+      await hook(client)(state(client, true, false));
+      expect(calls).to.eql(hardRoutes(client).slice(0, 4));
+    });
+
+    it('should still restart a tunnel whose link is broken', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      const onChange = hook(client);
+      await onChange(state(client, false, false));
+      expect(calls).to.eql(hardRoutes(client));
+      expect(client.restarts).to.equal(1);
+      // the link breaks behind a loss of internet that was already taken
+      await onChange(state(client, true, false));
+      await onChange(state(client, false, false));
+      expect(client.restarts).to.equal(2);
+    });
+
+    it('should not restart a broken link when autoReconnect is off', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      await hook(client, false)(state(client, false, false));
+      expect(client.restarts).to.equal(0);
+    });
+
+    it('should restore the client when the internet is back, with the state set before the refresh', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      const onChange = hook(client);
+      const stateAtRefresh = [];
+      client._scheduleRefreshRoutes = () => stateAtRefresh.push(client._currentState);
+      await onChange(state(client, true, false));
+      await onChange(state(client, true, true));
+      expect(stateAtRefresh).to.eql([true]);
+      expect(client._currentState).to.equal(true);
+      await onChange(state(client, true, true));
+      expect(stateAtRefresh).to.eql([true]);
+    });
+
+    it('should restore a client that is back when the switch is turned off', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      const onChange = hook(client);
+      await onChange(state(client, true, false));
+      client.settings.connectivityTest = false;
+      await onChange(state(client, true, false));
+      expect(client.refreshes).to.equal(1);
+      expect(client._currentState).to.equal(true);
+    });
+
+    it('should act as off for a value that is not true', async() => {
+      for (const connectivityTest of ['true', 1, 'yes']) {
+        const client = newStubClient({ connectivityTest });
+        await hook(client)(state(client, true, false));
+        expect(calls, JSON.stringify(connectivityTest)).to.eql([]);
+        expect(client._currentState).to.equal(true);
+      }
+    });
+
+    it('should not touch a client that is not started, or has no settings', async() => {
+      const stopped = newStubClient({ connectivityTest: true });
+      const onChange = hook(stopped);
+      stopped._started = false;
+      await onChange(state(stopped, true, false));
+      const bare = Object.create(VPNClient.prototype);
+      bare.profileId = stopped.profileId;
+      await hook(bare)(state(bare, true, false));
+      expect(calls).to.eql([]);
+      expect(stopped._currentState).to.equal(true);
+    });
+
+    it('should treat a start after a stop as a first start', async() => {
+      const client = newStubClient({ connectivityTest: true });
+      const onChange = hook(client);
+      await onChange(state(client, true, false));
+      expect(client._currentState).to.equal(false);
+      const hooked = captureListeners(['VPNClient:SettingsChanged', 'VPNClient:Stopped', 'VPNClient:Started'], () => client.hookSettingsChange());
+      try {
+        await hooked.added['VPNClient:Stopped'][0]({ profileId: client.profileId });
+      } finally {
+        hooked.remove();
+      }
+      expect(client._started).to.equal(false);
+      expect(client._currentState).to.equal(null);
+      // the first down verdict after the start clears and alarms again, and a first up verdict restores nothing
+      client._started = true;
+      calls.length = 0;
+      await onChange(state(client, true, true));
+      expect(client.refreshes).to.equal(0);
+      await onChange(state(client, true, false));
+      expect(calls).to.eql(hardRoutes(client));
+    });
+
+    it('should probe a client that does not override the default route', async() => {
+      const VW = require('../net2/VirtWanGroup.js');
+      const origHasMember = VW.hasMember;
+      VW.hasMember = () => false;
+      try {
+        const client = newStubClient({ connectivityTest: true, overrideDefaultRoute: false });
+        expect(client._isInternetProbed()).to.equal(true);
+        expect(newStubClient({ overrideDefaultRoute: false })._isInternetProbed()).to.equal(false);
+      } finally {
+        VW.hasMember = origHasMember;
+      }
+    });
+  });
+
   it('should reset the counters when FireApi starts the client', async() => {
     const client = newStubClient();
     client.internetFailureCount = 3;
@@ -592,6 +786,23 @@ describe('Test vpnClient link_state_change listener', function() {
       ]);
       expect(client.restarts).to.equal(1);
     });
+
+    it('should clear the same routes when the wan of the client is switched, and restart it', async() => {
+      const client = newStubClient({ strictVPN: false });
+      hook(client);
+      await client.onWanSwitched({ profileId: client.profileId });
+      expect(calls).to.eql([
+        `flush ${VPNClient.getRouteIpsetName(client.profileId, false)}`,
+        `flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`,
+        '_disableDNSRoute soft',
+        '_disablePBRDNSRoute soft',
+        `flush ${VPNClient.getRouteIpsetName(client.profileId)}`,
+        '_disableDNSRoute hard',
+        '_resetRouteMarkInRedis'
+      ]);
+      expect(client.restarts).to.equal(1);
+      expect(client._currentState).to.equal(false);
+    });
   });
 });
 
@@ -613,10 +824,46 @@ describe('Test vpnClient internet probes', function() {
       expect(VPNClient._pingVerdict([r(null), r(8)])).to.equal(true);
     });
 
+    it('should pass as before at the default rate, for every count', () => {
+      for (let total = 1; total <= 8; total++)
+        for (let success = 0; success <= total; success++) {
+          expect(VPNClient._pingVerdict([r(success, total)]), `${success}/${total}`).to.equal(success * 2 >= total);
+          expect(VPNClient._pingVerdict([r(success, total)], 50), `${success}/${total} at 50`).to.equal(success * 2 >= total);
+        }
+    });
+
+    it('should let a target lose the given percent of its pings', () => {
+      expect(VPNClient._pingVerdict([r(8)], 0)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(7)], 0)).to.equal(false);
+      expect(VPNClient._pingVerdict([r(6)], 25)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(5)], 25)).to.equal(false);
+      expect(VPNClient._pingVerdict([r(1)], 99)).to.equal(true);
+      // even the loosest rate fails a dead target
+      expect(VPNClient._pingVerdict([r(0)], 99)).to.equal(false);
+    });
+
     it('should fail only when every target was conclusive', () => {
       expect(VPNClient._pingVerdict([r(0), r(1), r(3)])).to.equal(false);
       expect(VPNClient._pingVerdict([r(0), r(null)])).to.equal(null);
       expect(VPNClient._pingVerdict([r(null), r(null)])).to.equal(null);
+    });
+  });
+
+  describe('normalizePingLossRate', () => {
+    it('should keep a number from 0 to 99', () => {
+      for (const rate of [0, 1, 33.5, 50, 99])
+        expect(VPNClient.normalizePingLossRate(rate)).to.equal(rate);
+    });
+
+    it('should clamp a number out of range', () => {
+      expect(VPNClient.normalizePingLossRate(-5)).to.equal(0);
+      expect(VPNClient.normalizePingLossRate(100)).to.equal(99);
+      expect(VPNClient.normalizePingLossRate(1e9)).to.equal(99);
+    });
+
+    it('should take anything but a finite number as the default', () => {
+      for (const rate of [undefined, null, '30', NaN, Infinity, {}, [], true])
+        expect(VPNClient.normalizePingLossRate(rate), String(rate)).to.equal(50);
     });
   });
 
@@ -726,6 +973,22 @@ describe('Test vpnClient internet probes', function() {
       const calls = pingStub(client);
       await client._runPingTests();
       expect(calls).to.eql([['10.0.0.1', 3], ['10.0.0.2', 3], ['10.0.0.3', 3]]);
+    });
+
+    it('should judge the pings by the configured loss rate', async() => {
+      // 2 of 8 pings come back on every target
+      const verdictAt = async(pingTestLossRate) => {
+        const client = newStubClient({ pingTestLossRate });
+        client._runPingTest = async(target, count) => ({ target, totalCount: count, successCount: 2 });
+        return client._runPingTests();
+      };
+      expect(await verdictAt(undefined)).to.equal(false);
+      expect(await verdictAt(50)).to.equal(false);
+      expect(await verdictAt(75)).to.equal(true);
+      expect(await verdictAt(99)).to.equal(true);
+      expect(await verdictAt(0)).to.equal(false);
+      // a value the App did not check is taken as the default
+      expect(await verdictAt('99')).to.equal(false);
     });
 
     it('should ping less when asked for the check after a start, but never more than configured', async() => {
