@@ -113,6 +113,10 @@ scrubLogs() {
     '/"psks"[[:space:]]*:[[:space:]]*[{[][[:space:]]*$/,/^[[:space:]]*[]}],?[[:space:]]*$/ { s/^([[:space:]]*"([^"\\]|\\.)*"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"******"/; s/^([[:space:]]*)"([^"\\]|\\.)*"([[:space:]]*,?[[:space:]]*)$/\1"******"\3/ }'
     # 802.11r key holder lists end with the shared key; no key name on the line
     's/^([[:space:]]*list[[:space:]]+r[01]kh[[:space:]]+\x27.*[[:space:]])[^[:space:]\x27]+\x27/\1******\x27/'
+    # freeradius -X trace (radius.log): any *-Password attribute as `Attr = value` or `&list:Attr := value`,
+    # and the --> result of an EXPAND that names one (NT-Password is a password hash)
+    's/([A-Za-z]-Password[[:space:]]*:?=[[:space:]]*).+/\1******/'
+    '/EXPAND .*-Password/ { n; s/^(.*-->[[:space:]]*).+/\1******/ }'
     # every rule below needs a key name on the line, and most log lines have none
     '/(KEYS|PRIVATE KEY)/I!b'
   )
