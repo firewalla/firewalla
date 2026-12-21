@@ -31,6 +31,15 @@ const lockSysPatch = 'LOCK_SYSPATCH'
 const assetFilePath = `${f.getHiddenFolder()}/config/assets.d/10_hotfix.lst`
 const featureName = 'sys_patch'
 
+// both fields end up in an assets.d line that update_assets.sh splits with eval
+const validName = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/
+const validRemotePath = /^\/[A-Za-z0-9._~%+\/-]+$/
+
+function isValidPatch(p) {
+  return p && typeof p.name == 'string' && validName.test(p.name)
+    && typeof p.remotePath == 'string' && validRemotePath.test(p.remotePath)
+}
+
 /* How things work here
  * 1. gets hotfix list from cloudConfig
  * 2. convert the list to hotfix.lst under ~/.firewalla/config/assets.d
@@ -86,7 +95,13 @@ class SysPatchSensor extends Sensor {
       }
 
       const lines = list
-        .filter(p => p.remotePath.includes(this.releaseHash))
+        .filter(p => {
+          if (!isValidPatch(p)) {
+            log.error('Invalid hotfix entry, skipped', p)
+            return false
+          }
+          return p.remotePath.includes(this.releaseHash)
+        })
         .map(p => `/data/patch/deb/${p.name} ${p.remotePath} 644\n`)
 
       log.debug(lines)

@@ -32,6 +32,18 @@ const SOURCE_MSP = "msp";
 const basicPolicyKeyName = `${SOURCE_BASIC}_suricata`;
 const mspPolicyKeyName = `${SOURCE_MSP}_suricata`;
 
+// id and hashsetId end up in file paths and in an assets.d line that update_assets.sh splits with eval
+const validId = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function isValidName(name) {
+  return (_.isString(name) || _.isNumber(name)) && validId.test(String(name));
+}
+
+function isValidRuleSet(ruleSet) {
+  const {id, hashsetId} = ruleSet;
+  return isValidName(id) && (!hashsetId || isValidName(hashsetId));
+}
+
 class SuricataRuleSetSensor extends Sensor {
   async run() {
     this.mspEnabled = false;
@@ -137,6 +149,10 @@ class SuricataRuleSetSensor extends Sensor {
         const {id} = ruleSet;
         if (!id) {
           log.error(`"id" is not defined in rule set config`, ruleSet);
+          continue;
+        }
+        if (!isValidRuleSet(ruleSet)) {
+          log.error(`Invalid id or hashsetId in rule set config, skipped`, ruleSet);
           continue;
         }
         if (_.has(effectiveRuleSets, id) && _.isEqual(effectiveRuleSets[id], ruleSet)) {
