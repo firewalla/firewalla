@@ -1299,6 +1299,9 @@ module.exports = class HostManager extends Monitorable {
     for (const section of ['freeradius_server', 'mspd'])
       if (json.policy && json.policy[section])
         json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
+    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them
+    if (_.isPlainObject(json.assets))
+      json.assets = _.mapValues(json.assets, a => _.isPlainObject(a) ? _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']) : a);
     return json;
   }
 
