@@ -138,6 +138,7 @@ module.exports = {
   REDIS_KEY_DATA_PLAN_SETTINGS: "sys:data:plan",
   REDIS_KEY_MSP_SYNC_OPS: "msp_sync_ops",
   REDIS_KEY_EID_BLACKLIST: "sys:eid:blacklist",
+  REDIS_KEY_APP_MIN_VERSION: "sys:version:app:min:platform",
 
   REDIS_CHANNEL_FLOW_BLOCK: "flow:block",
 
