@@ -110,7 +110,8 @@ class ScreenTime {
             });
             await this.createRule(policy, timeFrame);
             policy.recent_reached_ts = timeFrame.begin;
-            await rclient.hsetAsync('policy:' + policy.pid, 'recent_reached_ts', timeFrame.begin);
+            const PM2 = require('../../alarm/PolicyManager2.js');
+            await new PM2().updateFieldsIfExists(policy.pid, { recent_reached_ts: timeFrame.begin });
         } else {
             policy.recent_reached_ts = '';
         }
