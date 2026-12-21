@@ -36,7 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
-const { omitSecrets, maskId } = require('../util/util.js');
+const { omitSecrets, maskId, getLocalDomainSuffix } = require('../util/util.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -2153,8 +2153,7 @@ module.exports = class HostManager extends Monitorable {
 
     json.bootingComplete = await f.isBootingComplete()
 
-    const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-    json.localDomainSuffix = suffix ? suffix : 'lan';
+    json.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
     const noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
     json.localDomainNoForward = noForward && JSON.parse(noForward) || false;
     json.cpuProfile = await this.getCpuProfile();
