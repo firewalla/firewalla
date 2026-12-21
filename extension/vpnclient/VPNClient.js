@@ -39,6 +39,7 @@ const Ipset = require('../../net2/Ipset.js');
 const PlatformLoader = require('../../platform/PlatformLoader.js');
 const { rclient } = require('../../util/redis_manager.js');
 const Constants = require('../../net2/Constants.js');
+const Message = require('../../net2/Message.js');
 const AsyncLock = require('../../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const platform = PlatformLoader.getPlatform()
@@ -73,6 +74,9 @@ class VPNClient {
         this._resetInternetCounters();
         this.hookLinkStateChange();
         this.hookSettingsChange();
+        sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, () => {
+          this._recheckWanBinding("network info reload");
+        });
 
         setInterval(() => {
           this._checkConnectivity().catch((err) => {
@@ -448,7 +452,7 @@ class VPNClient {
       await this._setCachedInternetState(null);
       return;
     }
-    if (this._restarting)
+    if (this._restarting || this._startDeferred)
       return;
     if (this._lastStartTime && Date.now() - this._lastStartTime < 70000 && !force)
       return;
@@ -684,14 +688,17 @@ class VPNClient {
           log.info(`Settings of VPN Client ${this.profileId} is changed, schedule prepare and refresh routes ...`, this.settings);
           await this._prepareRoutes();
           this._scheduleRefreshRoutes();
+          this._recheckWanBinding("settings change");
         }
       }
     });
 
     sem.on("VPNClient:Stopped", async (event) => {
       const profileId = event.profileId;
-      if (profileId === this.profileId)
+      if (profileId === this.profileId) {
         this._started = false;
+        this._startDeferred = false;
+      }
     })
 
     sem.on("VPNClient:Started", async (event) => {
@@ -700,6 +707,14 @@ class VPNClient {
         this._started = true;
         this._lastStartTime = Date.now();
         this._resetInternetCounters();
+        // a late event from an earlier start in FireApi must not override a newer start's binding
+        if (event.startTime >= (this._wanBindingTime || 0)) {
+          this.wanUUIDEnforced = !!event.wanUUIDEnforced;
+          this._wanBindingTime = event.startTime;
+          // the binding may have flipped while FireApi was establishing the tunnel, after the last reload check here
+          if (event.established && f.isMain())
+            this._recheckWanBinding("start in FireApi");
+        }
         // the tunnel is started in FireApi, which arms no check of its own: FireMain checks 20 s after the start, as a start done here does
         if (f.isMain()) {
           clearTimeout(this.startCheckTask);
@@ -748,9 +763,12 @@ class VPNClient {
       this._restarting = true;
       this.setup().then(() => this._stop()).then(() => this.start()).catch((err) => {
         log.error(`Failed to restart ${this.constructor.getProtocol()} vpn client ${this.profileId}`, err.message);
+        // a failure before _start would leave a deferred start's flag set and its connectivity check off
+        this._startDeferred = false;
       }).finally(() => {
         log.info(`Restart ${this.constructor.getProtocol()} vpn client ${this.profileId} complete`);
         this._restarting = false;
+        this._nextWanUUIDEnforced = undefined;
       });
     }, 5000);
   }
@@ -759,24 +777,51 @@ class VPNClient {
     return (this.settings && (this.settings.displayName || this.settings.serverBoxName)) || this.profileId;
   }
 
-  getFwMark() {
-    if (this.settings && this.settings.wanUUID) {
-      const intf = sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID);
-      if (intf) {
-        return intf.rtid;
-      }
-    }
+  _findBoundWanInterface() {
+    if (!this.settings || !this.settings.wanUUID)
+      return null;
+    return sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID) || null;
+  }
+
+  // OpenConnect clients use neither getFwMark nor getWanInterface
+  _isWanBindable() {
+    return false;
+  }
+
+  // the bound WAN if the binding applies now: a soft binding (the default) is dropped while the WAN is not ready
+  _resolveBoundWan() {
+    const intf = this._findBoundWanInterface();
+    if (!intf)
+      return null;
+    // ready is unreliable while firerouter is testing the WAN, so keep the last decision
+    if (intf.pendingTest)
+      return this.wanUUIDEnforced === false ? null : intf;
+    // no readiness reported keeps the binding, unlike a soft route policy, which needs the WAN ready
+    if (intf.ready !== false || this.settings.wanRouteType === "hard")
+      return intf;
     return null;
   }
 
+  _recheckWanBinding(reason) {
+    if (!this._started || !this._isWanBindable())
+      return;
+    const enforced = !!this._resolveBoundWan();
+    // wanUUIDEnforced changes only when the restart runs, so a later reload within the restart delay is the same change
+    if (enforced === !!this.wanUUIDEnforced || enforced === this._nextWanUUIDEnforced)
+      return;
+    // the value wanUUIDEnforced is expected to take when the queued restart runs
+    this._nextWanUUIDEnforced = enforced;
+    log.info(`WAN binding of VPN client ${this.profileId} changes from ${!!this.wanUUIDEnforced} to ${enforced} on ${reason}, route type ${this.settings.wanRouteType || "soft"}, schedule restart`);
+    this.scheduleRestart();
+  }
+
+  getFwMark() {
+    const intf = this.wanUUIDEnforced && this._findBoundWanInterface();
+    return intf ? intf.rtid : null;
+  }
+
   getWanInterface() {
-    if (this.settings && this.settings.wanUUID) {
-      const intf = sysManager.getWanInterfaces().find(iface => iface && iface.uuid === this.settings.wanUUID);
-      if (intf) {
-        return intf;
-      }
-    }
-    return sysManager.getDefaultWanInterface();
+    return (this.wanUUIDEnforced && this._findBoundWanInterface()) || sysManager.getDefaultWanInterface();
   }
 
   async getRemoteEndpoints() {
@@ -1132,12 +1177,18 @@ class VPNClient {
 
 
   async start() {
+    const lastWanUUIDEnforced = this.wanUUIDEnforced;
+    this.wanUUIDEnforced = !!this._resolveBoundWan();
+    this._wanBindingTime = Date.now();
+    this._nextWanUUIDEnforced = undefined;
     if (!this._started) {
       this._started = true;
       sem.emitEvent({
         type: "VPNClient:Started",
         profileId: this.profileId,
-        toProcess: "FireMain"
+        toProcess: "FireMain",
+        wanUUIDEnforced: this.wanUUIDEnforced,
+        startTime: this._wanBindingTime
       });
     }
 
@@ -1147,8 +1198,13 @@ class VPNClient {
     await this.flushRemoteEndpointRoutes().catch((err) => { });
     await this._start().catch((err) => {
       log.error(`Failed to exec _start of VPN client ${this.profileId}`, err.message);
+      // the tunnel did not take the new binding
+      this.wanUUIDEnforced = lastWanUUIDEnforced;
     });
     this.isFirstLaunch = false;
+    // the subclass put off bringing the tunnel up and restarts it by itself
+    if (this._startDeferred)
+      return { result: false };
 
     return new Promise((resolve, reject) => {
       let establishmentTask = null;
@@ -1161,7 +1217,11 @@ class VPNClient {
         await this._setCachedState(true);
         await this._setCachedInternetState(null); // unknown until the first check
         this._scheduleRefreshRoutes();
-        await this.addRemoteEndpointRoutes().catch((err) => { });
+        // FireApi never re-checks the binding: once it no longer holds, FireMain restarts the tunnel and adds the endpoint routes itself
+        if (f.isMain() || !this._isWanBindable() || !!this._resolveBoundWan() === !!this.wanUUIDEnforced)
+          await this.addRemoteEndpointRoutes().catch((err) => { });
+        else
+          log.info(`WAN binding of VPN client ${this.profileId} changed during start, leave endpoint routes to FireMain`);
         if (f.isMain()) {
           // check connectivity and emit link_state_change later, before which routes are already added and ping test using fwmark will work properly
           setTimeout(() => {
@@ -1174,7 +1234,10 @@ class VPNClient {
           sem.emitEvent({
             type: "VPNClient:Started",
             profileId: this.profileId,
-            toProcess: "FireMain"
+            toProcess: "FireMain",
+            wanUUIDEnforced: this.wanUUIDEnforced,
+            startTime: this._wanBindingTime,
+            established: true
           });
         }
         const timeElapsed = (Date.now() - this._lastStartTime) / 1000;
@@ -1229,6 +1292,7 @@ class VPNClient {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    this._startDeferred = false;
     await this._resetRouteMarkInRedis();
     await VPNClient.ensureCreateEnforcementEnv(this.profileId);
     await vpnClientEnforcer.flushVPNClientRoutes(intf);
