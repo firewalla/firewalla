@@ -665,7 +665,7 @@ class netBot extends ControllerBot {
 
       if (!notifMsg) return;
 
-      log.info("Sending notification: " + JSON.stringify(alarm));
+      log.info("Sending notification:", alarm);
       if (this.hostManager.policy && this.hostManager.policy["notify"]) {
         if (this.hostManager.policy['notify']['state'] == false) {
           log.info("ALARM_NOTIFY_GLOBALL_BLOCKED", alarm);
