@@ -22,7 +22,7 @@
 
 # one list for every key-name rule below, matched case-insensitively; util.inspect quotes the dotted
 # p.device.hmid key and colors it in a colored log, hence its extra forms
-SECRET_KEYS='password|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer|mfaSeed|authKey|identitySecret|hostKey|user_name|hmid|p\.device\.hmid|\x27p\.device\.hmid\x27|\x1b\[[0-9;]*m\x27p\.device\.hmid\x27\x1b\[[0-9;]*m'
+SECRET_KEYS='password|email|passwd|pass|user_password|key|privateKey|privKey|priv_key|wgKey|presharedKey|serverKey|secret|psk|pskhash|wpa_passphrase|wpa_psk|sae_password|wep_key[0-3]|passhash|keypass|private_key_pass|private_key_passwd|private_key2_passwd|auth_secret|acct_secret|ddnsToken|jwtToken|token|bearer|mfaSeed|authKey|identitySecret|hostKey|user_name|hmid|p\.device\.hmid|\x27p\.device\.hmid\x27|\x1b\[[0-9;]*m\x27p\.device\.hmid\x27\x1b\[[0-9;]*m'
 
 # a new file or dir takes its intended name only if nothing (file, dir or link) holds it yet
 takeName() {
@@ -113,6 +113,10 @@ scrubLogs() {
     '/"psks"[[:space:]]*:[[:space:]]*[{[][[:space:]]*$/,/^[[:space:]]*[]}],?[[:space:]]*$/ { s/^([[:space:]]*"([^"\\]|\\.)*"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"******"/; s/^([[:space:]]*)"([^"\\]|\\.)*"([[:space:]]*,?[[:space:]]*)$/\1"******"\3/ }'
     # 802.11r key holder lists end with the shared key; no key name on the line
     's/^([[:space:]]*list[[:space:]]+r[01]kh[[:space:]]+\x27.*[[:space:]])[^[:space:]\x27]+\x27/\1******\x27/'
+    # freeradius -X trace (radius.log): any *-Password attribute as `Attr = value` or `&list:Attr := value`,
+    # and the --> result of an EXPAND that names one (NT-Password is a password hash)
+    's/([A-Za-z]-Password[[:space:]]*:?=[[:space:]]*).+/\1******/'
+    '/EXPAND .*-Password/ { n; s/^(.*-->[[:space:]]*).+/\1******/ }'
     # every rule below needs a key name on the line, and most log lines have none
     '/(KEYS|PRIVATE KEY)/I!b'
   )

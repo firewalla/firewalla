@@ -22,6 +22,9 @@ const stream = require('stream');
 const moment = require('moment');
 const Constants = require('../net2/Constants.js');
 
+const { getCanonicalizedDomainname } = require('./getCanonicalizedURL.js');
+
+const DEFAULT_LOCAL_DOMAIN_SUFFIX = "lan";
 const validDomainRegex = /^[a-zA-Z0-9-_.]+$/
 const validVersionRegex = /^[0-9.]+/
 
@@ -129,7 +132,9 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "mfaSeed",
   "authKey", "identitySecret", "hostKey",
   // MAC pseudonyms: a log line or an upload must not pair them with the MACs they hide
-  "hmid", "p.device.hmid"]);
+  "hmid", "p.device.hmid",
+  // account and MSP operator emails, a log line has no use for them
+  "email"]);
 const REDACTED = "*** redacted ***";
 // log output keeps only a prefix of these ids; an id used as an object key is not masked
 const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
@@ -405,12 +410,49 @@ function isDomainValid(domain) {
   return validDomainRegex.test(domain);
 }
 
+// what the box actually names local devices under, for every consumer of the stored suffix.
+// A suffix stored by an older build was never validated: it gets the same canonicalization the
+// hosts file entries get, so the block directive, the hosts file and the app agree on one name,
+// and only a value that is still not usable afterwards falls back to the default
+function getLocalDomainSuffix(stored) {
+  if (!stored || !_.isString(stored))
+    return DEFAULT_LOCAL_DOMAIN_SUFFIX;
+  const suffix = getCanonicalizedDomainname(stored.replace(/\s+/g, "."));
+  return isLocalDomainSuffixValid(suffix) ? suffix : DEFAULT_LOCAL_DOMAIN_SUFFIX;
+}
+
+// the local domain suffix, which is interpolated into a dnsmasq directive. On top of the
+// character set, dnsmasq's own parser rejects a label longer than 63 or a name longer than
+// 253, and a config it rejects stops the DNS service from starting at all
+function isLocalDomainSuffixValid(suffix) {
+  if (!isDomainValid(suffix) || suffix.length > 253)
+    return false;
+  return suffix.split(".").every(label => label.length >= 1 && label.length <= 63);
+}
+
 // a rule target or a TLS host, i.e. a domain name that may carry a leading "*." wildcard.
 // the same shape dnsmasq entries and iptables --tls-host arguments are built from
 function isDomainTargetValid(domain) {
   if (!domain || !_.isString(domain))
     return false;
   return isDomainValid(domain.startsWith("*.") ? domain.substring(2) : domain);
+}
+
+// a rule field that names something on the box rather than a remote address: a tag uid, a
+// network, rule group or wan uuid, an identity guid, a category or a country code. these are
+// interpolated into ipset and iptables chain names, and those names are joined into one command
+// line that a shell runs as root, so a value is held to what such a name can hold. the colon is
+// in the set because it carries the "VC:" wan prefix and the guid namespace.
+// "/" is not, even though no shell treats it specially: a rule group or wan uuid also becomes a
+// path component of a dnsmasq config file. base64 opens it for a guid alone, because a wireguard
+// peer's uid is its base64 public key, and that uid is not used as a path
+function isRuleIdValid(id, base64 = false) {
+  // a number cannot carry a shell metacharacter whichever way it is stringified
+  if (_.isNumber(id))
+    return true;
+  if (!id || !_.isString(id))
+    return false;
+  return (base64 ? /^[A-Za-z0-9_:.+/=-]{1,64}$/ : /^[A-Za-z0-9_:.-]{1,64}$/).test(id);
 }
 
 // a category or target list member. unlike a rule target these carry "*" anywhere, not
@@ -673,8 +715,11 @@ module.exports = {
   isSameOrSubDomain,
   formulateHostname,
   isDomainValid,
+  isLocalDomainSuffixValid,
+  getLocalDomainSuffix,
   isDomainTargetValid,
   isCategoryDomainValid,
+  isRuleIdValid,
   hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,

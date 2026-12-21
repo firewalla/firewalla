@@ -36,7 +36,7 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
-const { omitSecrets, maskId } = require('../util/util.js');
+const { omitSecrets, maskId, getLocalDomainSuffix } = require('../util/util.js');
 const flowUtil = require('./FlowUtil.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
@@ -1299,6 +1299,9 @@ module.exports = class HostManager extends Monitorable {
     for (const section of ['freeradius_server', 'mspd'])
       if (json.policy && json.policy[section])
         json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
+    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them
+    if (_.isPlainObject(json.assets))
+      json.assets = _.mapValues(json.assets, a => _.isPlainObject(a) ? _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']) : a);
     return json;
   }
 
@@ -2155,8 +2158,7 @@ module.exports = class HostManager extends Monitorable {
 
     json.bootingComplete = await f.isBootingComplete()
 
-    const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-    json.localDomainSuffix = suffix ? suffix : 'lan';
+    json.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
     const noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
     json.localDomainNoForward = noForward && JSON.parse(noForward) || false;
     json.cpuProfile = await this.getCpuProfile();
