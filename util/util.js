@@ -411,6 +411,23 @@ function isDomainTargetValid(domain) {
   return isDomainValid(domain.startsWith("*.") ? domain.substring(2) : domain);
 }
 
+// a rule field that names something on the box rather than a remote address: a tag uid, a
+// network, rule group or wan uuid, an identity guid, a category or a country code. these are
+// interpolated into ipset and iptables chain names, and those names are joined into one command
+// line that a shell runs as root, so a value is held to what such a name can hold. the colon is
+// in the set because it carries the "VC:" wan prefix and the guid namespace.
+// "/" is not, even though no shell treats it specially: a rule group or wan uuid also becomes a
+// path component of a dnsmasq config file. base64 opens it for a guid alone, because a wireguard
+// peer's uid is its base64 public key, and that uid is not used as a path
+function isRuleIdValid(id, base64 = false) {
+  // a number cannot carry a shell metacharacter whichever way it is stringified
+  if (_.isNumber(id))
+    return true;
+  if (!id || !_.isString(id))
+    return false;
+  return (base64 ? /^[A-Za-z0-9_:.+/=-]{1,64}$/ : /^[A-Za-z0-9_:.-]{1,64}$/).test(id);
+}
+
 // a category or target list member. unlike a rule target these carry "*" anywhere, not
 // only as a leading label, e.g. "*webapp*.tiktok.com" and "vod-hulu-*.media.dssott.com"
 function isCategoryDomainValid(domain) {
@@ -673,6 +690,7 @@ module.exports = {
   isDomainValid,
   isDomainTargetValid,
   isCategoryDomainValid,
+  isRuleIdValid,
   hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,
