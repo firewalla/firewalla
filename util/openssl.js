@@ -28,14 +28,21 @@ function q(s) {
     return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
+// the passphrase goes to openssl in its environment, not on its command line, which any user can read
+const PASS_ENV = 'FW_KEYPASS';
+function passin(keypass) {
+    if (keypass == null) return { arg: '', opts: {} };
+    return { arg: `-passin env:${PASS_ENV}`, opts: { env: Object.assign({}, process.env, { [PASS_ENV]: String(keypass) }) } };
+}
+
 function redactMsg(msg) {
     return String(msg == null ? '' : msg).replace(/pass:('(?:[^']|'\\'')*'|\S*)/g, 'pass:***');
 }
 
 async function getKeyType(keyPath, keypass = null) {
-    const passArg = keypass != null ? `-passin pass:${q(keypass)}` : '';
-    const cmd = `openssl pkey -in ${q(keyPath)} ${passArg} -noout -text`;
-    const output = await execAsync(cmd).then(r => r.stdout.trim()).catch((err) => {
+    const pass = passin(keypass);
+    const cmd = `openssl pkey -in ${q(keyPath)} ${pass.arg} -noout -text`;
+    const output = await execAsync(cmd, pass.opts).then(r => r.stdout.trim()).catch((err) => {
         log.warn(`Failed to ${redactMsg(cmd)},`, redactMsg(err.message));
         return null;
     });
@@ -49,9 +56,9 @@ async function getKeyType(keyPath, keypass = null) {
 }
 
 async function isPrivateKeyValid(keyPath, keypass = null) {
-    const passArg = keypass != null ? `-passin pass:${q(keypass)}` : '';
-    const cmd = `openssl rsa -in ${q(keyPath)} ${passArg} -check`;
-    return await execAsync(cmd).then(r => true).catch((err) => {
+    const pass = passin(keypass);
+    const cmd = `openssl rsa -in ${q(keyPath)} ${pass.arg} -check`;
+    return await execAsync(cmd, pass.opts).then(r => true).catch((err) => {
         log.warn(`Check private key ${keyPath} failed,`, redactMsg(err.message));
         return false;
     });
@@ -87,9 +94,9 @@ async function getKeyModulusHash(keyPath, keypass = null) {
         log.warn(`Key file ${keyPath} does not exist`);
         return null;
     }
-    const passArg = keypass != null ? `-passin pass:${q(keypass)}` : '';
-    const cmd = `openssl rsa -in ${q(keyPath)} ${passArg} -noout -modulus | openssl md5`;
-    return _getModulus(cmd);
+    const pass = passin(keypass);
+    const cmd = `openssl rsa -in ${q(keyPath)} ${pass.arg} -noout -modulus | openssl md5`;
+    return _getModulus(cmd, pass.opts);
 }
 
 // certificate -> pubkey
@@ -103,9 +110,9 @@ async function getCertPubKey(certPath) {
 
 // private key -> pubkey
 async function getKeyPubKey(keyPath, keypass = null) {
-    const passArg = keypass != null ? `-passin pass:${q(keypass)}` : '';
-    const cmd = `openssl pkey -in ${q(keyPath)} ${passArg} -pubout`;
-    return await execAsync(cmd).then(r => r.stdout.trim()).catch((err) => {
+    const pass = passin(keypass);
+    const cmd = `openssl pkey -in ${q(keyPath)} ${pass.arg} -pubout`;
+    return await execAsync(cmd, pass.opts).then(r => r.stdout.trim()).catch((err) => {
         log.warn(`Failed to ${redactMsg(cmd)},`, redactMsg(err.message));
         return null;
     });
@@ -125,8 +132,8 @@ async function isKeyMatchCert(certPath, keyPath, keyType, keypass = null) {
     return certPub && keyPub && certPub === keyPub;
 }
 
-async function _getModulus(cmd) {
-    const output = await execAsync(cmd).then(r => r.stdout.trim()).catch((err) => {
+async function _getModulus(cmd, opts = {}) {
+    const output = await execAsync(cmd, opts).then(r => r.stdout.trim()).catch((err) => {
         log.warn(`Failed to ${redactMsg(cmd)},`, redactMsg(err.message));
         return null;
     });
