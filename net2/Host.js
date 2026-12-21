@@ -1300,13 +1300,9 @@ class Host extends Monitorable {
 
     await this.calculateDType();
 
-    let pseudonymizer;
-    try {
-      pseudonymizer = await flowUtil.getMacPseudonymizer();
-    } catch (err) {
-      // never fall back to the reversible sha256, the caller backs off and retries
-      return null;
-    }
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
+    // never fall back to the reversible sha256, the caller backs off and retries
+    if (!pseudonymizer) return null;
 
     let obj = {
       human: this.o.dtype,

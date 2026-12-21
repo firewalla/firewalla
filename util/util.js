@@ -127,7 +127,9 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
   // OpenConnect VPN client OTP seed
   "mfaSeed",
-  "authKey", "identitySecret", "hostKey"]);
+  "authKey", "identitySecret", "hostKey",
+  // MAC pseudonyms: a log line or an upload must not pair them with the MACs they hide
+  "hmid", "p.device.hmid"]);
 const REDACTED = "*** redacted ***";
 // log output keeps only a prefix of these ids; an id used as an object key is not masked
 const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
