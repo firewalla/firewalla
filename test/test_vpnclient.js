@@ -631,10 +631,46 @@ describe('Test vpnClient internet probes', function() {
       expect(VPNClient._pingVerdict([r(null), r(8)])).to.equal(true);
     });
 
+    it('should pass as before at the default rate, for every count', () => {
+      for (let total = 1; total <= 8; total++)
+        for (let success = 0; success <= total; success++) {
+          expect(VPNClient._pingVerdict([r(success, total)]), `${success}/${total}`).to.equal(success * 2 >= total);
+          expect(VPNClient._pingVerdict([r(success, total)], 50), `${success}/${total} at 50`).to.equal(success * 2 >= total);
+        }
+    });
+
+    it('should let a target lose the given percent of its pings', () => {
+      expect(VPNClient._pingVerdict([r(8)], 0)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(7)], 0)).to.equal(false);
+      expect(VPNClient._pingVerdict([r(6)], 25)).to.equal(true);
+      expect(VPNClient._pingVerdict([r(5)], 25)).to.equal(false);
+      expect(VPNClient._pingVerdict([r(1)], 99)).to.equal(true);
+      // even the loosest rate fails a dead target
+      expect(VPNClient._pingVerdict([r(0)], 99)).to.equal(false);
+    });
+
     it('should fail only when every target was conclusive', () => {
       expect(VPNClient._pingVerdict([r(0), r(1), r(3)])).to.equal(false);
       expect(VPNClient._pingVerdict([r(0), r(null)])).to.equal(null);
       expect(VPNClient._pingVerdict([r(null), r(null)])).to.equal(null);
+    });
+  });
+
+  describe('normalizePingLossRate', () => {
+    it('should keep a number from 0 to 99', () => {
+      for (const rate of [0, 1, 33.5, 50, 99])
+        expect(VPNClient.normalizePingLossRate(rate)).to.equal(rate);
+    });
+
+    it('should clamp a number out of range', () => {
+      expect(VPNClient.normalizePingLossRate(-5)).to.equal(0);
+      expect(VPNClient.normalizePingLossRate(100)).to.equal(99);
+      expect(VPNClient.normalizePingLossRate(1e9)).to.equal(99);
+    });
+
+    it('should take anything but a finite number as the default', () => {
+      for (const rate of [undefined, null, '30', NaN, Infinity, {}, [], true])
+        expect(VPNClient.normalizePingLossRate(rate), String(rate)).to.equal(50);
     });
   });
 
@@ -744,6 +780,22 @@ describe('Test vpnClient internet probes', function() {
       const calls = pingStub(client);
       await client._runPingTests();
       expect(calls).to.eql([['10.0.0.1', 3], ['10.0.0.2', 3], ['10.0.0.3', 3]]);
+    });
+
+    it('should judge the pings by the configured loss rate', async() => {
+      // 2 of 8 pings come back on every target
+      const verdictAt = async(pingTestLossRate) => {
+        const client = newStubClient({ pingTestLossRate });
+        client._runPingTest = async(target, count) => ({ target, totalCount: count, successCount: 2 });
+        return client._runPingTests();
+      };
+      expect(await verdictAt(undefined)).to.equal(false);
+      expect(await verdictAt(50)).to.equal(false);
+      expect(await verdictAt(75)).to.equal(true);
+      expect(await verdictAt(99)).to.equal(true);
+      expect(await verdictAt(0)).to.equal(false);
+      // a value the App did not check is taken as the default
+      expect(await verdictAt('99')).to.equal(false);
     });
 
     it('should ping less when asked for the check after a start, but never more than configured', async() => {

@@ -58,6 +58,7 @@ const CURL_TEST_TIMEOUT = 10000;
 // a dig that gets no reply ends by itself after DIG_TRIES x DIG_TIMEOUT seconds with exit 9, the kill only has to come after that
 const DNS_TEST_TIMEOUT = (DIG_TIMEOUT * DIG_TRIES + 4) * 1000;
 const DEFAULT_DNS_TEST_DOMAIN = "github.com";
+const DEFAULT_PING_LOSS_RATE = 50; // percent of pings a target may lose and still pass
 
 const instances = {};
 
@@ -1600,8 +1601,9 @@ class VPNClient {
     const targets = (_.isEmpty(configured) ? INTERNET_TEST_IPS : configured).slice(0, 3);
     const count = this.settings.pingTestCount || PING_TEST_MAX_COUNT;
     const results = await Promise.all(targets.map(target => this._runPingTest(target, quick ? Math.min(count, START_PING_TEST_COUNT) : count)));
-    const verdict = VPNClient._pingVerdict(results);
-    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] verdict ${verdict}`);
+    const rate = VPNClient.normalizePingLossRate(this.settings.pingTestLossRate);
+    const verdict = VPNClient._pingVerdict(results, rate);
+    log.verbose(`VPN client ${this.profileId} ping tests [${results.map(r => `${r.target} ${r.successCount}/${r.totalCount}`)}] max loss ${rate}% verdict ${verdict}`);
     return verdict;
   }
 
@@ -1639,9 +1641,14 @@ class VPNClient {
     return match ? Number(match[1]) : null;
   }
 
-  // true if any target got at least half of its replies, false if every target was conclusive and none did
-  static _pingVerdict(results) {
-    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null : r.successCount * 2 >= r.totalCount));
+  // a finite number clamped to 0..99, anything else is the default. 100 would pass a dead target
+  static normalizePingLossRate(rate) {
+    return typeof rate === 'number' && Number.isFinite(rate) ? Math.min(Math.max(rate, 0), 99) : DEFAULT_PING_LOSS_RATE;
+  }
+
+  // true if any target lost no more than rate percent of its pings, false if every target was conclusive and none did
+  static _pingVerdict(results, rate = DEFAULT_PING_LOSS_RATE) {
+    return VPNClient._anyVerdict(results.map(r => r.successCount === null ? null : (r.totalCount - r.successCount) * 100 <= r.totalCount * rate));
   }
 
   // true if any probe passed, false if all of them failed, null if none passed and some could not tell

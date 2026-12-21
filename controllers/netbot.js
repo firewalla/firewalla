@@ -3595,6 +3595,8 @@ class netBot extends ControllerBot {
         // the domain is queried by the client's DNS test, which runs it in a root shell line
         if (settings.dnsTestDomain && !(_.isString(settings.dnsTestDomain) && validator.isFQDN(settings.dnsTestDomain)))
           throw { code: 400, msg: "'dnsTestDomain' should be a domain name" };
+        if (settings.pingTestLossRate !== undefined && VPNClient.normalizePingLossRate(settings.pingTestLossRate) !== settings.pingTestLossRate)
+          throw { code: 400, msg: "'pingTestLossRate' should be a number between 0 and 99" };
         const vpnClient = await netBotTool.getVPNClient({ type: value.type || "openvpn", profileId });
         await vpnClient.checkAndSaveProfile(value);
         if (settings)
