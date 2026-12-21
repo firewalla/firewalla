@@ -286,6 +286,7 @@ module.exports = {
   hashMac,
   // keyed pseudonyms for MACs sent to the cloud, the key never leaves the box
   getMacPseudonymizer: macPseudonym.getPseudonymizer,
+  getMacPseudonymizerOrNull: macPseudonym.getPseudonymizerOrNull,
   hashIp,
   hashApp,
   hashIntelFlow,
