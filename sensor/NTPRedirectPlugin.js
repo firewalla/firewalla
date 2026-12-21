@@ -58,6 +58,8 @@ const UNSYNCED_LOG_DELAY = 10 * 60 * 1000
 const HOLD_CHECK_INTERVAL = 60 * 60
 // chrony_nts.sh hold-expired: 0 expired, this when it has not (or there is no hold), anything else is a failed run
 const HOLD_NOT_EXPIRED = 3
+// chrony polls a settled source about every 17 minutes, so the selected source cannot change faster than this
+const TIME_SOURCE_INTERVAL = 30 * 60
 
 
 class NTPRedirectPlugin extends MonitorablePolicyPlugin {
@@ -99,6 +101,9 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     this.holdCheckedAt = null
     this.chronySince = 0
     this.unsyncedChecked = false
+    // null until chrony has had a selected source since this process started, checked on every job until then
+    this.timeSourceCheckedAt = null
+    this.timeSourceKnown = false
   }
 
   async run() {
@@ -190,6 +195,49 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     const out = await execAsync('chronyc -c tracking').then(r => r.stdout).catch(() => '');
     if (!NTPRedirectPlugin.upstreamSynced(out))
       log.info('chrony not synchronised to any upstream 10 minutes after it took over');
+  }
+
+  // the app shows whether the box takes its time over NTS; no selected source (not synced yet) keeps the last value
+  async updateTimeSource(service) {
+    // process.uptime() and not Date.now(): a clock set back must not stall the check
+    if (this.timeSourceKnown && process.uptime() - this.timeSourceCheckedAt < TIME_SOURCE_INTERVAL) return
+    this.timeSourceCheckedAt = process.uptime()
+    let value = 'ntp'
+    if (service === NTP_SVC_CHRONY) {
+      // chronyc failing (daemon down) means chrony is not what keeps the time, so plain ntp
+      const sources = await execAsync('chronyc -c sources', { timeout: 10000 }).then(r => r.stdout, () => null)
+      if (sources !== null) {
+        const selected = NTPRedirectPlugin.selectedSource(sources)
+        if (!selected) return
+        // authdata needs root on the system chrony, which runs as _chrony; a failure here must not pass as "ntp"
+        const auth = await execAsync('sudo -n chronyc -c authdata', { timeout: 10000 }).then(r => r.stdout, (err) => {
+          log.warn('chronyc authdata failed', err.message)
+          return null
+        })
+        if (auth === null) return
+        value = NTPRedirectPlugin.sourceIsNts(auth, selected) ? 'nts' : 'ntp'
+      }
+    }
+    await rclient.setAsync(Constant.REDIS_KEY_NTP_TIME_SOURCE, value)
+    this.timeSourceKnown = true
+  }
+
+  // csv of chronyc sources: mode,state,address,...; state * is the source chrony is synchronised to
+  static selectedSource(sourcesCsv) {
+    for (const line of String(sourcesCsv || '').split('\n')) {
+      const f = line.split(',')
+      if (f[1] === '*') return f[2]
+    }
+    return null
+  }
+
+  // csv of chronyc authdata: address,mode,...; an unreachable NTS source also reads NTS, so ask for the selected one only
+  static sourceIsNts(authdataCsv, address) {
+    for (const line of String(authdataCsv || '').split('\n')) {
+      const f = line.split(',')
+      if (f[0] === address) return f[1] === 'NTS'
+    }
+    return false
   }
 
   // same test as ntp_upstream_synced() in scripts/sync_clock.sh: csv field 3 is the stratum, field 14 the
@@ -340,6 +388,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     await this.ensureIfPending();
     const service = platform.getNtpServiceName();
     await this.logIfUnsynced(service);
+    await this.updateTimeSource(service).catch(err => log.warn('Failed to update time source', err.message));
 
     if (!fc.isFeatureOn(this.config.featureName)) return
 
