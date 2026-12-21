@@ -144,7 +144,7 @@ const intelManager = new IntelManager('info');
 const Identity = require('../net2/Identity.js');
 const IdentityManager = require('../net2/IdentityManager.js');
 const Constants = require('../net2/Constants.js');
-const { extractIP } = require('../net2/FlowUtil.js')
+const { extractIP, getMacPseudonymizerOrNull } = require('../net2/FlowUtil.js')
 
 const TimeUsageTool = require('../flow/TimeUsageTool.js');
 
@@ -633,7 +633,7 @@ module.exports = class {
         return;
       }
 
-      log.debug('processing job', JSON.stringify(event))
+      log.debug('processing job', event)
 
       if (alarm["p.local.decision"] === "ignore") {
         log.info("Alarm ignored by p.local.decision:", alarm);
@@ -1037,6 +1037,8 @@ module.exports = class {
       return;
     }
     log.debug('apply alarm attrs', alarm, 'to', orig_alarm);
+    // box-owned, an update keeps the stored pseudonym
+    delete alarm['p.device.hmid'];
     let attrs = {state: orig_alarm.state}; // origin attrs
     if (orig_alarm.hasOwnProperty('p.msp.decision')) {
       attrs['p.msp.decision'] = orig_alarm['p.msp.decision'];
@@ -1137,6 +1139,10 @@ module.exports = class {
   }
 
   async checkAndSaveAsync(alarm, profile) {
+    // the pseudonym is generated after arbitration from this box's key; a caller's copy, under either name,
+    // and a job queued before an upgrade must not reach the cloud with the MAC
+    delete alarm['p.device.hmid'];
+    delete alarm.hmid;
     const il = require('../intel/IntelLoader.js');
 
     alarm = await il.enrichAlarm(alarm);
@@ -1240,6 +1246,8 @@ module.exports = class {
       dnsTool.addReverseDns(destName, [destIP])
     }
 
+    // added after arbitration, which posts the alarm with its clear MAC to the cloud
+    await this.addDeviceHmid(alarm);
     const alarmID = await this.saveAlarm(alarm)
     await this.activateAlarm(alarm, {origin:{state: Constants.ST_INIT}});
 
@@ -2378,6 +2386,14 @@ module.exports = class {
       delete a[ref];
       delete a.result_method;
     });
+  }
+
+  // identities carry a guid in p.device.mac, and 0.0.0.0 alarms an all-zero placeholder
+  async addDeviceHmid(alarm) {
+    const mac = alarm['p.device.mac'];
+    if (typeof mac !== 'string' || !hostTool.isMacAddress(mac) || mac === '00:00:00:00:00:00') return;
+    const pseudonymizer = await getMacPseudonymizerOrNull();
+    if (pseudonymizer) alarm['p.device.hmid'] = pseudonymizer.pseudonymize(mac);
   }
 
   async _alignAlarmInfo(alarm) { // alarm object
