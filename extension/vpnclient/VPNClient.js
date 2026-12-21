@@ -573,43 +573,52 @@ class VPNClient {
     return true;
   }
 
+  // soft routes fall back to the default WAN when the tunnel is down
+  async _clearRoutes() {
+    await VPNClient.ensureCreateEnforcementEnv(this.profileId);
+    await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
+    await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
+    await this._disableDNSRoute("soft");
+    await this._disablePBRDNSRoute("soft");
+    // PBR hard ipset / DNS route are intentionally NOT cleared here: a hard route rule keeps its kill-switch
+    // on disconnect, independent of the VPN client's strictVPN setting. They are cleared only in stop().
+    // clear the device-level hard route ipset only if strictVPN (kill-switch) is not enabled
+    if (!this.settings.strictVPN) {
+      await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
+      await this._disableDNSRoute("hard");
+      await this._resetRouteMarkInRedis();
+    }
+  }
+
+  async _raiseVpnAlarm(restore) {
+    if (!fc.isFeatureOn(restore ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT))
+      return;
+    const Alarm = require('../../alarm/Alarm.js');
+    const AlarmManager2 = require('../../alarm/AlarmManager2.js');
+    const alarmManager2 = new AlarmManager2();
+    const HostManager = require('../../net2/HostManager.js');
+    const hostManager = new HostManager();
+    const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
+    const AlarmClass = restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm;
+    const alarm = new AlarmClass(new Date() / 1000, null, {
+      'p.vpn.profileid': this.profileId,
+      'p.vpn.subtype': this.settings && this.settings.subtype,
+      'p.vpn.devicecount': deviceCount,
+      'p.vpn.displayname': this.getDisplayName(),
+      'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
+      'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
+      'p.vpn.protocol': this.constructor.getProtocol()
+    });
+    alarmManager2.enqueueAlarm(alarm);
+  }
+
   hookLinkStateChange() {
     // the client acts on the link only. the internet is for the virtual wan group, losing it behind a tunnel that is up changes nothing here
     const onLinkBroken = async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
         if (this._currentState !== false) {
-          // clear soft route ipsets (soft routes fall back to the default WAN when the tunnel is down)
-          await VPNClient.ensureCreateEnforcementEnv(this.profileId);
-          await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
-          await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
-          await this._disableDNSRoute("soft");
-          await this._disablePBRDNSRoute("soft");
-          // PBR hard ipset / DNS route are intentionally NOT cleared here: a hard route rule keeps its kill-switch
-          // on disconnect, independent of the VPN client's strictVPN setting. They are cleared only in stop().
-          // clear the device-level hard route ipset only if strictVPN (kill-switch) is not enabled
-          if (!this.settings.strictVPN) {
-            await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
-            await this._disableDNSRoute("hard");
-            await this._resetRouteMarkInRedis();
-          }
-          if (fc.isFeatureOn(Constants.FEATURE_VPN_DISCONNECT)) {
-            const Alarm = require('../../alarm/Alarm.js');
-            const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-            const alarmManager2 = new AlarmManager2();
-            const HostManager = require('../../net2/HostManager.js');
-            const hostManager = new HostManager();
-            const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-            const alarm = new Alarm.VPNDisconnectAlarm(new Date() / 1000, null, {
-              'p.vpn.profileid': this.profileId,
-              'p.vpn.subtype': this.settings && this.settings.subtype,
-              'p.vpn.devicecount': deviceCount,
-              'p.vpn.displayname': this.getDisplayName(),
-              'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-              'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-              'p.vpn.protocol': this.constructor.getProtocol()
-            });
-            alarmManager2.enqueueAlarm(alarm);
-          }
+          await this._clearRoutes();
+          await this._raiseVpnAlarm(false);
         }
         const autoReconnectNeeded = await this._autoReconnectNeeded();
         if (autoReconnectNeeded)
@@ -622,24 +631,7 @@ class VPNClient {
       if (this._started === true && this._currentState === false && this.profileId === event.profileId) {
         // populate soft route ipset
         this._scheduleRefreshRoutes();
-        if (fc.isFeatureOn(Constants.FEATURE_VPN_RESTORE)) {
-          const Alarm = require('../../alarm/Alarm.js');
-          const AlarmManager2 = require('../../alarm/AlarmManager2.js');
-          const alarmManager2 = new AlarmManager2();
-          const HostManager = require('../../net2/HostManager.js');
-          const hostManager = new HostManager();
-          const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
-          const alarm = new Alarm.VPNRestoreAlarm(new Date() / 1000, null, {
-            'p.vpn.profileid': this.profileId,
-            'p.vpn.subtype': this.settings && this.settings.subtype,
-            'p.vpn.devicecount': deviceCount,
-            'p.vpn.displayname': this.getDisplayName(),
-            'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
-            'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
-            'p.vpn.protocol': this.constructor.getProtocol()
-          });
-          alarmManager2.enqueueAlarm(alarm);
-        }
+        await this._raiseVpnAlarm(true);
         this._currentState = true;
       }
     };
@@ -653,22 +645,8 @@ class VPNClient {
 
     sem.on('link_wan_switched', async (event) => {
       if (this._started === true && this.profileId === event.profileId) {
-        if (this._currentState !== false) {
-          // clear soft route ipsets (soft routes fall back to the default WAN when the tunnel is down)
-          await VPNClient.ensureCreateEnforcementEnv(this.profileId);
-          await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId, false));
-          await Ipset.flush(VPNClient.getPBRRouteIpsetName(this.profileId, false));
-          await this._disableDNSRoute("soft");
-          await this._disablePBRDNSRoute("soft");
-          // PBR hard ipset / DNS route are intentionally NOT cleared here: a hard route rule keeps its kill-switch
-          // on disconnect, independent of the VPN client's strictVPN setting. They are cleared only in stop().
-          // clear the device-level hard route ipset only if strictVPN (kill-switch) is not enabled
-          if (!this.settings.strictVPN) {
-            await Ipset.flush(VPNClient.getRouteIpsetName(this.profileId));
-            await this._disableDNSRoute("hard");
-            await this._resetRouteMarkInRedis();
-          }
-        }
+        if (this._currentState !== false)
+          await this._clearRoutes();
         this.scheduleRestart();
         this._currentState = false;
       }

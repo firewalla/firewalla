@@ -491,6 +491,7 @@ describe('Test vpnClient link_state_change listener', function() {
     client._resetRouteMarkInRedis = async() => calls.push('_resetRouteMarkInRedis');
     const listeners = captureListeners(events, () => client.hookLinkStateChange());
     hooks.push(listeners);
+    client.onWanSwitched = listeners.added.link_wan_switched[0];
     return listeners.added.link_state_change[0];
   }
 
@@ -591,6 +592,23 @@ describe('Test vpnClient link_state_change listener', function() {
         '_resetRouteMarkInRedis'
       ]);
       expect(client.restarts).to.equal(1);
+    });
+
+    it('should clear the same routes when the wan of the client is switched, and restart it', async() => {
+      const client = newStubClient({ strictVPN: false });
+      hook(client);
+      await client.onWanSwitched({ profileId: client.profileId });
+      expect(calls).to.eql([
+        `flush ${VPNClient.getRouteIpsetName(client.profileId, false)}`,
+        `flush ${VPNClient.getPBRRouteIpsetName(client.profileId, false)}`,
+        '_disableDNSRoute soft',
+        '_disablePBRDNSRoute soft',
+        `flush ${VPNClient.getRouteIpsetName(client.profileId)}`,
+        '_disableDNSRoute hard',
+        '_resetRouteMarkInRedis'
+      ]);
+      expect(client.restarts).to.equal(1);
+      expect(client._currentState).to.equal(false);
     });
   });
 });
