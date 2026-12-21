@@ -1,5 +1,5 @@
 {
-  "version": 1.985,
+  "version": 1.9851,
   "firewallaBoneServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneFallbackServerURL": "https://firewalla.encipher.io/bone/api/v3",
   "firewallaBoneServerDevURL": "https://firewalla.encipher.io/bone/api/v0",
@@ -108,8 +108,6 @@
       "rebootWindowEndHour": 5
     },
     "WOLSensor": {},
-    "APIRelaySensor": {},
-    "VPNRelaySensor": {},
     "BoneSensor": {},
     "AdditionalPairPlugin": {},
     "DockerPlugin": {},
@@ -246,11 +244,9 @@
     },
     "DNSMASQSensor": {},
     "IntelReportSensor": {},
-    "VPNRelaySensor": {},
     "PublicIPSensor": {
       "interval": 7200
     },
-    "APIRelaySensor": {},
     "CategoryUpdateSensor": {
       "regularInterval": 28800,
       "securityInterval": 14400,
@@ -1479,8 +1475,6 @@
     "naughty_monkey": false,
     "redirect_httpd": false,
     "ntp_redirect": false,
-    "api_relay": false,
-    "vpn_relay": false,
     "upstream_dns": false,
     "insane_mode": false,
     "doh": false,

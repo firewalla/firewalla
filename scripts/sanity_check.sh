@@ -205,14 +205,16 @@ declare -A WGPEER_NAME
 declare -A WGPEER_NID
 declare -A WGPEER_NS # redis namespace per peer: wg_peer (wireguard) or awg_peer (amneziawg)
 frcc_done=0
+SCC_CONFIG=$(mktemp /tmp/scc_config.XXXXXX)
+trap 'rm -f "$SCC_CONFIG"' EXIT
 frcc() {
     if [[ $ROUTER_MANAGED == "no" ]]; then
         NETWORK_UUID_NAME['00000000-0000-0000-0000-000000000000']='primary'
         NETWORK_UUID_NAME['11111111-1111-1111-1111-111111111111']='overlay'
     elif [ "$frcc_done" -eq "0" ]; then
-        curl localhost:8837/v1/config/active -s -o /tmp/scc_config
+        curl localhost:8837/v1/config/active -s -o "$SCC_CONFIG"
 
-        jq -r '.interface | to_entries[].value | to_entries[].value.meta | .uuid, .name' /tmp/scc_config |
+        jq -r '.interface | to_entries[].value | to_entries[].value.meta | .uuid, .name' "$SCC_CONFIG" |
         while mapfile -t -n 2 ARY && ((${#ARY[@]})); do
             NETWORK_UUID_NAME[${ARY[0]}]=${ARY[1]}
         done
@@ -223,14 +225,14 @@ frcc() {
           (.interface.wireguard.wg0  | select(.) | {ns:"wg_peer",  v:.}),
           (.interface.amneziawg.awg0 | select(.) | {ns:"awg_peer", v:.})
           | .ns as $ns | .v.meta.uuid as $uuid
-          | .v.peers[]? | .publicKey, $ns, $uuid, ([.allowedIPs[] | select(endswith("/32"))][0])' /tmp/scc_config |
+          | .v.peers[]? | .publicKey, $ns, $uuid, ([.allowedIPs[] | select(endswith("/32"))][0])' "$SCC_CONFIG" |
         while mapfile -t -n 4 ARY && ((${#ARY[@]})); do
             WGPEER_NS[${ARY[0]}]=${ARY[1]}
             WGPEER_NID[${ARY[0]}]=${ARY[2]}
             WGPEER_IP[${ARY[0]}]=${ARY[3]}
         done
 
-        jq -r '(.interface.wireguard.wg0, .interface.amneziawg.awg0) | select(.) | .extra.peers[]? | .publicKey, .name' /tmp/scc_config |
+        jq -r '(.interface.wireguard.wg0, .interface.amneziawg.awg0) | select(.) | .extra.peers[]? | .publicKey, .name' "$SCC_CONFIG" |
         while mapfile -t -n 2 ARY && ((${#ARY[@]})); do
             WGPEER_NAME[${ARY[0]}]=${ARY[1]}
         done
@@ -519,7 +521,7 @@ get_mode() {
     if [ "$MODE" = "spoof" ] && [ "${SP[enhancedSpoof]}" = "true" ]; then
         echo "enhancedSpoof"
     elif [ "$MODE" = "dhcp" ] && [ $ROUTER_MANAGED = "yes" ] && \
-        [[ $(jq -c '.interface.bridge[] | select(.meta.type=="wan")' /tmp/scc_config | wc -c ) -ne 0 ]]; then
+        [[ $(jq -c '.interface.bridge[] | select(.meta.type=="wan")' "$SCC_CONFIG" | wc -c ) -ne 0 ]]; then
         echo "bridge"
     else
         echo "$MODE"
@@ -566,7 +568,10 @@ check_system_config() {
     echo
 
     for hkey in "${!c[@]}"; do
-        print_config "$hkey" "${c[$hkey]}"
+        case $hkey in
+            frpToken|slack_url) print_config "$hkey" "(set)" ;;
+            *) print_config "$hkey" "${c[$hkey]}" ;;
+        esac
     done
     print_config 'version' "$(jq -c .version /home/pi/firewalla/net2/config.json)"
 
@@ -1194,8 +1199,6 @@ check_sys_features() {
         "dap_bg_task|DAP Background Task"
         "clash|Clash Proxy"
         "clashdns|Clash DNS"
-        "vpn_relay|VPN Relay"
-        "api_relay|API Relay"
         "alarm_vpnclient_internet_pause|VPN Client Alarm Transition Switch"
         "alarm_skip_device_info_enrich|Skip Alarm Device Info Enrich"
         "insane_mode|Insane Mode -lower alarm thresholds-"
@@ -1248,17 +1251,17 @@ check_network() {
     curl localhost:8837/v1/config/interfaces -s -o /tmp/scc_interfaces
     INTFS=$(jq -r 'keys | .[]' /tmp/scc_interfaces)
     frcc
-    DNS=$(jq '.dns' /tmp/scc_config)
+    DNS=$(jq '.dns' "$SCC_CONFIG")
     # read LAN DNS as '|' seperated string into associative array DNS_CONFIG
     declare -A DNS_CONFIG
-    jq -r '.dns | to_entries | map(select(.value.nameservers))[] | .key, (.value.nameservers | join("|"))' /tmp/scc_config |
+    jq -r '.dns | to_entries | map(select(.value.nameservers))[] | .key, (.value.nameservers | join("|"))' "$SCC_CONFIG" |
       while mapfile -t -n 2 ARY && ((${#ARY[@]})); do
         DNS_CONFIG[${ARY[0]}]=${ARY[1]}
       done
 
     declare -A DHCP
     declare -a DHCP_INTF
-    jq -r '.dhcp // {} | to_entries[] | .key,.value.range.from,.value.range.to' /tmp/scc_config |
+    jq -r '.dhcp // {} | to_entries[] | .key,.value.range.from,.value.range.to' "$SCC_CONFIG" |
       # mapfile -t -n 3 ARY reads 3 lines at a time into array ARY
       # ((${#ARY[@]})) checks if array ARY has any elements (length > 0)
       # Together they read 3 lines at a time until no more lines are left
@@ -1354,7 +1357,7 @@ check_network() {
     if  [[ "$(get_mode)" == "router" ]]; then
       #check source NAT
       mapfile -t WANS < <(jq -r ". | to_entries | .[] | select(.value.config.meta.type == \"wan\") | .key" /tmp/scc_interfaces)
-      mapfile -t SOURCE_NAT < <(jq -r ".nat | keys | .[]" /tmp/scc_config | cut -d - -f 2 | sort | uniq)
+      mapfile -t SOURCE_NAT < <(jq -r ".nat | keys | .[]" "$SCC_CONFIG" | cut -d - -f 2 | sort | uniq)
       echo "WAN Interfaces:"
       for WAN in "${WANS[@]}"; do
         if [[ " ${SOURCE_NAT[*]} " =~ " ${WAN} " ]]; then
@@ -1421,7 +1424,7 @@ check_tag() {
 check_ap() {
     echo "---------------------- AP ------------------"
     frcc
-    if [ "$(jq 'has("apc")' /tmp/scc_config)" == "false" ]; then
+    if [ "$(jq 'has("apc")' "$SCC_CONFIG")" == "false" ]; then
         echo "AP not configured"
         echo ""
         return
@@ -1456,7 +1459,7 @@ check_ap() {
         (.value.intf // ""),
         ((.value.ssidProfiles // []) | join(",")),
         ((.value.aliasSSIDs // []) | map(.id) | join(","))
-      ] | join("|")' /tmp/scc_config |
+      ] | join("|")' "$SCC_CONFIG" |
     while IFS='|' read -r idx network_intf ssid_profiles_str alias_ssids_str; do
       # Only process entries that have ssidProfiles (making it a valid entry)
       if [[ -n "$ssid_profiles_str" ]]; then
@@ -1481,7 +1484,7 @@ check_ap() {
     done
 
     printf "Profile\tSSID\tBand\tEncryption\tInterface\tPriSeg\tAddSeg\n" >/tmp/ap_csv
-    jq -r '.apc.profile | to_entries[] | [.key, .value.ssid, .value.band, .value.encryption] | @tsv' /tmp/scc_config |
+    jq -r '.apc.profile | to_entries[] | [.key, .value.ssid, .value.band, .value.encryption] | @tsv' "$SCC_CONFIG" |
     while read -r LINE; do
       mapfile -td $'\t' COL < <(printf "%s" "$LINE")
       local id="${COL[0]}"
