@@ -170,7 +170,7 @@ class EventRequestHandler {
     }
 
     sendEvent(eventRequest,event_type) {
-        log.info(`sending eventRequest ${jsonForLog(eventRequest)}`);
+        log.verbose(`sending eventRequest ${jsonForLog(eventRequest)}`);
         try {
             eventApi.addEvent(Object.assign({}, eventRequest,{"event_type":event_type}),eventRequest.ts);
         } catch (err) {
@@ -286,7 +286,7 @@ class EventRequestHandler {
     }
 
     async processActionEvent(message) {
-        log.info("got action event: ", jsonForLog(message));
+        log.verbose("got action event: ", jsonForLog(message));
         try{
             const eventRequest = JSON.parse(message);
             for (const field of ACTION_REQUIRED_FIELDS) {

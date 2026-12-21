@@ -169,4 +169,6 @@ const instance = new MacPseudonym(`${f.getRuntimeInfoFolder()}/mac_pseudonym.key
 module.exports = {
   MacPseudonym,
   getPseudonymizer: () => instance.getPseudonymizer(),
+  // null when the key is unavailable, MacPseudonym has logged why
+  getPseudonymizerOrNull: () => instance.getPseudonymizer().catch(() => null),
 };
