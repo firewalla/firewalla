@@ -20,15 +20,32 @@ if ! unsignedModuleAllowed; then
 fi
 
 sudo modprobe br_netfilter
-if tls_module_matches_ko br_netfilter "$BUNDLED_KO"; then
+tls_module_matches_ko br_netfilter "$BUNDLED_KO"
+match_result=$?
+if [[ $match_result -eq 0 ]]; then
   exit 0
+fi
+
+# 1 means different, anything else means the ids cannot be compared, e.g. the bundled file is damaged
+if [[ $match_result -ne 1 ]]; then
+  logger "$TAG:SKIP:UNKNOWN_MODULE_ID"
+  exit 1
 fi
 
 # keep the one from the image, swapKernelModule goes back to it if the fixed build does not load
 if [[ ! -f ${INSTALLED_KO}.orig ]]; then
-  sudo cp "$INSTALLED_KO" "${INSTALLED_KO}.orig"
+  if ! sudo cp "$INSTALLED_KO" "${INSTALLED_KO}.orig"; then
+    logger "$TAG:FAILED:BACKUP"
+    sudo rm -f "${INSTALLED_KO}.orig"
+    exit 1
+  fi
 fi
-sudo cp "$BUNDLED_KO" "$INSTALLED_KO"
+
+if ! sudo cp "$BUNDLED_KO" "$INSTALLED_KO"; then
+  logger "$TAG:FAILED:INSTALL"
+  sudo mv "${INSTALLED_KO}.orig" "$INSTALLED_KO"
+  exit 1
+fi
 
 if swapKernelModule br_netfilter "$INSTALLED_KO"; then
   logger "$TAG:REPLACED"
