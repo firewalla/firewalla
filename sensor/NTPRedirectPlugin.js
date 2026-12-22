@@ -133,8 +133,8 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
   // chrony_nts.sh cannot read the aggregated config, so hand it the list and let it re-render through pending
   async writeServerList() {
-    const nts = fc.getConfig().ntp && fc.getConfig().ntp.nts || {};
-    const content = JSON.stringify({ servers: nts.servers || [], plain: nts.plain || [] });
+    const { nts, ntp } = fc.getConfig();
+    const content = JSON.stringify({ servers: nts && nts.servers || [], plain: ntp && ntp.servers || [] });
     if (content === this.serverListWritten) return
     const current = await fsp.readFile(CHRONY_SERVERS, 'utf8').catch(() => null);
     if (current !== content) {
