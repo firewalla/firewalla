@@ -80,8 +80,11 @@ class OSIPlugin extends Sensor {
     })
 
     extensionManager.onSet("osiTimeout", async (msg, data) => {
-      const timeout = data.timeout || 600; // 10 mins
-      await rclient.setAsync(OSI_ADMIN_TIMEOUT, timeout);
+      const timeout = data.timeout == null ? 600 : data.timeout; // 10 mins
+      // the value ends up in ipset restore input, ipset timeout range is 0-2147483, 0 means never expire
+      if (!/^[1-9]\d{0,6}$/.test(String(timeout)) || Number(timeout) > 2147483)
+        throw new Error("Invalid osi timeout");
+      await rclient.setAsync(OSI_ADMIN_TIMEOUT, Number(timeout));
     })
 
   }
