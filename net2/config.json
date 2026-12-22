@@ -120,6 +120,7 @@
     },
     "GuardianSensor": {},
     "DNSCryptPlugin": {},
+    "NTPRedirectPlugin": {},
     "UnboundPlugin": {},
     "VPNCheckPlugin": {},
     "SafeSearchPlugin": {},
