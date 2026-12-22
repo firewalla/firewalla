@@ -162,7 +162,7 @@ class FWInvitation {
           return null;
         }
 
-        log.info("Going to pair through local:", maskId(invite.eid));
+        log.info("Going to pair through local:", invite.eid);
         return {
           value: invite.eid,
           evalue: JSON.stringify({
@@ -260,7 +260,7 @@ class FWInvitation {
 
       dName = await rclient.hgetAsync("sys:ept:memberNames", eid);
     } catch (err) {
-      log.error(`Failed to get member info of ${maskId(eid)} from redis:`, err.message);
+      log.error(`Failed to get member info of ${eid} from redis:`, err.message);
     }
 
     if (!name) {
@@ -270,7 +270,7 @@ class FWInvitation {
         const skey = Array.isArray(skeys) && skeys.find(k => k.eid === eid);
         name = skey && skey.displayName;
       } catch (err) {
-        log.error(`Failed to get member info of ${maskId(eid)} from cloud:`, err.message);
+        log.error(`Failed to get member info of ${eid} from cloud:`, err.message);
       }
     }
 
@@ -298,7 +298,6 @@ class FWInvitation {
       }
 
       let eid = rinfo.value;
-      addMaskedIds(eid);
       let userInfoString = rinfo.evalue;
       let userInfo = null
 
@@ -388,7 +387,7 @@ class FWInvitation {
       const memberInfo = await this.getPairedMemberInfo(eid);
       await pairedAppEventTool.addPending(eid, Object.assign(memberInfo, {"ts": Date.now()}));
 
-      log.forceInfo(`Linked App ${maskId(eid)} to this device successfully`);
+      log.forceInfo(`Linked App ${eid} to this device successfully`);
 
       return {
         status: "success",
