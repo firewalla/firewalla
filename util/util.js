@@ -139,7 +139,7 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "client.p12"]);
 const REDACTED = "*** redacted ***";
 // log output keeps only a prefix of these ids; an id used as an object key is not masked
-const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
+const keysToMaskId = new Set(["license"]);
 const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;
@@ -305,8 +305,8 @@ function maskId(id) {
   return typeof id === "string" && id.length > 8 ? id.substring(0, 8) + "*****" : id;
 }
 
-// ids this process knows (box eid/gid, license uuid, app eids in request uris), masked by value in every
-// log line it writes. Capped and never evicted, so the box ids added first stay; ids past the cap print in full
+// ids this process knows (license uuid, pairing invite id), masked by value in every log line it writes.
+// Capped and never evicted, so the ids added first stay; ids past the cap print in full
 const MASKED_IDS_LIMIT = 64;
 const maskedIds = new Set();
 let maskedIdsRegex = null;
