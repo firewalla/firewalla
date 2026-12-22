@@ -149,6 +149,12 @@ const scheduler = require('../util/scheduler.js');
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
 
+// Firewalla gear sends its MAC as the chassis ID, with type mac or local
+function isFirewallaLldpNeighbor(entry) {
+  return _.isPlainObject(entry) && ['mac', 'local'].includes(String(entry.chassis_type).toLowerCase())
+    && /^20:6d:31(:[0-9a-f]{2}){3}$/i.test(String(entry.chassis_id).trim());
+}
+
 module.exports = class HostManager extends Monitorable {
   constructor() {
     if (!instance) {
@@ -1306,9 +1312,16 @@ module.exports = class HostManager extends Monitorable {
     for (const section of ['freeradius_server', 'mspd'])
       if (json.policy && json.policy[section])
         json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
-    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them
+    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them.
+    // LLDP neighbors other than Firewalla gear (box, AP, switch) can be user devices
     if (_.isPlainObject(json.assets))
-      json.assets = _.mapValues(json.assets, a => _.isPlainObject(a) ? _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']) : a);
+      json.assets = _.mapValues(json.assets, a => {
+        if (!_.isPlainObject(a)) return a;
+        const asset = _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']);
+        if (_.isPlainObject(asset.lldp) && Array.isArray(asset.lldp.entries))
+          asset.lldp = Object.assign({}, asset.lldp, { entries: asset.lldp.entries.filter(isFirewallaLldpNeighbor) });
+        return asset;
+      });
     return json;
   }
 
