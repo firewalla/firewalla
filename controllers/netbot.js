@@ -141,7 +141,7 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc, maskId } = require('../util/util.js');
+const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
@@ -1365,7 +1365,7 @@ class netBot extends ControllerBot {
       // fire the phone_paired event of a freshly paired app, this is the first time its device name
       // is known. Nothing happens if there is no pending record, i.e. the app is not newly paired
       await pairedAppEventTool.claimPending(appInfo.eid, appInfo.deviceName).catch((err) => {
-        log.error("Failed to fire phone_paired event of", maskId(appInfo.eid), err.message)
+        log.error("Failed to fire phone_paired event of", appInfo.eid, err.message)
       })
 
       const keyName2 = "sys:ept:member:lastvisit"
@@ -3661,7 +3661,7 @@ class netBot extends ControllerBot {
             if (!eid)
               return;
             const success = await this.eptcloud.eptInviteGroup(gid, eid).then(() => true).catch((err) => {
-              log.error(`Failed to invite ${maskId(eid)} to group ${gid}`, err.message);
+              log.error(`Failed to invite ${eid} to group ${gid}`, err.message);
               return false;
             });
             const result = {eid, success};
@@ -3677,7 +3677,7 @@ class netBot extends ControllerBot {
                 await clientMgmt.registerWeb({eid});
                 break;
               default:
-                log.error(`Unrecognized type for eid ${maskId(eid)}: ${type}`);
+                log.error(`Unrecognized type for eid ${eid}: ${type}`);
             }
             await rclient.sremAsync(Constants.REDIS_KEY_EID_REVOKE_SET, eid);
           });
@@ -4325,7 +4325,7 @@ class netBot extends ControllerBot {
             (aplt == "ios" || aplt == "android" )
           ) {
             if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
-              log.warn('deny access from eid', maskId(eid), "with", version, rawmsg.message.obj.mtype, msg.data.item);
+              log.warn('deny access from eid', eid, "with", version, rawmsg.message.obj.mtype, msg.data.item);
               return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
             }
           }
@@ -4334,7 +4334,7 @@ class netBot extends ControllerBot {
           const forbid = (await rclient.typeAsync(Constants.REDIS_KEY_EID_BLACKLIST)) == "set" &&
             await rclient.sismemberAsync(Constants.REDIS_KEY_EID_BLACKLIST, eid || "") && aplt != "web" && aplt != "msp";
           if (eid && ["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && forbid){
-            log.warn('deny access from eid', maskId(eid), msg.data.item);
+            log.warn('deny access from eid', eid, msg.data.item);
             return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Contact Administrator." }, cloudOptions);
           }
 

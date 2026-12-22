@@ -22,7 +22,7 @@ const util = require('util')
 
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const license = require('../util/license.js')
-const { delay, maskId } = require('../util/util.js');
+const delay = require('../util/util.js').delay;
 const io = require('socket.io-client');
 
 const EncipherTool = require('../net2/EncipherTool.js');
@@ -291,7 +291,7 @@ module.exports = class {
     if (readonlyEids.length)
       multi.sadd(REDIS_KEY_EID_BLACKLIST, readonlyEids);
     await multi.execAsync();
-    log.info("Sync eid blacklist with readonly eids in msp mobileAccess", readonlyEids.map(maskId));
+    log.info("Sync eid blacklist with readonly eids in msp mobileAccess", readonlyEids);
   }
 
   async getMspData() {
