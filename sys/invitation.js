@@ -421,6 +421,8 @@ class FWInvitation {
     this.leftCheckCount = this.checkCount;
 
     let obj = this.cloud.eptGenerateInvite();
+    // the invite id is the pairing secret: mask it in every log line of this process, request uris included
+    addMaskedIds(obj.r);
 
     let txtfield = {
       'gid': this.gid,
