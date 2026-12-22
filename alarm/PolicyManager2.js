@@ -49,6 +49,7 @@ return 1`;
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_POLICY_ID = "LOCK_POLICY_ID";
+const LOCK_DEVICE_CLEANUP = "LOCK_DEVICE_CLEANUP";
 const { Address4, Address6 } = require('ip-address');
 const Host = require('../net2/Host.js');
 const Constants = require('../net2/Constants.js');
@@ -878,7 +879,12 @@ class PolicyManager2 {
   // await all async opertions here to ensure errors are caught
   // macs: a mac or guid, or an array of them
   async deleteMacRelatedPolicies(macs) {
-    macs = [].concat(macs)
+    // identities are removed one call per identity, concurrently. two calls reducing the same
+    // rule would each write the list they read, leaving the other's device on the rule
+    return lock.acquire(LOCK_DEVICE_CLEANUP, () => this._deleteMacRelatedPolicies([].concat(macs)));
+  }
+
+  async _deleteMacRelatedPolicies(macs) {
     const macSet = new Set(macs)
     let rules = await this.loadActivePoliciesAsync({ includingDisabled: 1 })
     let policyIds = [];
@@ -886,43 +892,55 @@ class PolicyManager2 {
     let changed = false;
 
     for (let rule of rules) {
-      if (rule.type == 'mac' && macSet.has(rule.target)) {
+      // a mac rule's target is the device the rule applies to, a device rule's target(s) are the
+      // remote devices of an Allowed Devices or disturb rule. both can be a MAC or an identity guid
+      const targets = rule.type == 'mac' || rule.type == 'device' ? Policy.getTargets(rule) : [];
+      // identity guids are moved from scope to guids when a rule is loaded, so both are checked
+      const reducedTargets = targets.filter(t => !macSet.has(t));
+      const reducedScope = (rule.scope || []).filter(m => !macSet.has(m));
+      const reducedGuids = (rule.guids || []).filter(g => !macSet.has(g));
+      const targetsShrank = reducedTargets.length < targets.length;
+      const scopeShrank = reducedScope.length < (rule.scope || []).length;
+      const guidsShrank = reducedGuids.length < (rule.guids || []).length;
+
+      if (!targetsShrank && !scopeShrank && !guidsShrank)
+        continue;
+
+      // no device left to match, or nothing left to apply the rule to. tags, networks and a rule
+      // group are applied beside scope and guids, so a rule that still has one of them stays
+      const appliedToGone = !reducedScope.length && !reducedGuids.length
+        && _.isEmpty(rule.tag) && _.isEmpty(rule.parentRgId);
+      if (targetsShrank && !reducedTargets.length || (scopeShrank || guidsShrank) && appliedToGone) {
         policyIds.push(rule.pid);
         policyKeys.push('policy:' + rule.pid);
         this.tryPolicyEnforcement(rule, 'unenforce');
-        continue
-      }
-
-      if (!_.isEmpty(rule.scope) && rule.scope.some(m => macSet.has(m))) {
-        let reducedScope = rule.scope.filter(m => !macSet.has(m));
-        // rule targets only deleted devices
-        if (!reducedScope.length) {
-          policyIds.push(rule.pid);
-          policyKeys.push('policy:' + rule.pid);
-
-          this.tryPolicyEnforcement(rule, 'unenforce');
-        }
-        // rule targets NOT only deleted devices
-        else {
-          if (!await this.updateFieldsIfExists(rule.pid, { scope: JSON.stringify(reducedScope) })) {
-            log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing scope`);
-            continue;
-          }
-          changed = true;
-          const newRule = await this.getPolicy(rule.pid)
-
-          this.tryPolicyEnforcement(newRule, 'reenforce', rule);
-
-          log.info('remove scope from policy:' + rule.pid, _.intersection(rule.scope, macs));
-        }
         continue;
       }
 
-      if (rule.type === 'mac' && rule.guids && macSet.has(rule.guids[0])) {
-        policyIds.push(rule.pid);
-        policyKeys.push('policy:' + rule.pid);
-        this.tryPolicyEnforcement(rule, 'unenforce');
+      const fields = {};
+      if (scopeShrank || guidsShrank) {
+        // both are written whenever either shrinks: a rule written before the guids field existed
+        // keeps its guids inside scope, and writing one field alone would drop the other's devices
+        // and leave the rule applied to everything
+        fields.scope = JSON.stringify(reducedScope);
+        fields.guids = JSON.stringify(reducedGuids);
       }
+      if (targetsShrank) {
+        if (macSet.has(rule.target))
+          fields.target = reducedTargets[0];
+        if (!_.isEmpty(rule.targets))
+          fields.targets = JSON.stringify(reducedTargets);
+      }
+      if (!await this.updateFieldsIfExists(rule.pid, fields)) {
+        log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing devices`);
+        continue;
+      }
+      changed = true;
+      const newRule = await this.getPolicy(rule.pid)
+
+      this.tryPolicyEnforcement(newRule, 'reenforce', rule);
+
+      log.info('remove devices from policy:' + rule.pid, _.intersection(_.concat(targets, rule.scope, rule.guids), macs));
     }
 
     if (policyIds.length) { // policyIds & policyKeys should have same length
