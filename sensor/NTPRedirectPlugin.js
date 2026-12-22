@@ -23,6 +23,7 @@ const MonitorablePolicyPlugin = require('./MonitorablePolicyPlugin.js')
 const NetworkProfile = require('../net2/NetworkProfile.js')
 const { Rule } = require('../net2/Iptables.js');
 const Constant = require('../net2/Constants.js')
+const { UpdateJob } = require('../util/scheduler.js')
 
 const execAsync = require('child-process-promise').exec
 const fs = require('fs')
@@ -97,7 +98,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
     this.localServerStatus = true
     this.runDone = false
-    this.ensuring = false
+    this.applyJob = new UpdateJob(this.applyServerList.bind(this))
     this.holdCheckedAt = null
     this.chronySince = 0
     this.unsyncedChecked = false
@@ -122,10 +123,10 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     await this.prepareConfig(service);
     await this.restartService(service);
 
-    await this.writeServerListSafe();
+    await this.applyJob.exec();
     sclient.on('message', (channel) => {
       if (channel === 'config:updated')
-        this.writeServerListSafe();
+        this.applyJob.exec();
     });
     sclient.subscribe('config:updated');
     this.runDone = true
@@ -152,6 +153,13 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     await this.writeServerList().catch((err) => log.error('Failed to write NTP server list', err.message));
   }
 
+  // the one path that writes the list and runs ensure; UpdateJob runs one at a time, so a list is never written
+  // between ensure reading it and ensure dropping pending
+  async applyServerList() {
+    await this.writeServerListSafe()
+    await this.ensureIfPending()
+  }
+
   // ensure drops pending while a hold exists, so nothing else would look at the hold again before the next boot or
   // list change; the expiry rule lives in chrony_nts.sh only, and ensure itself clears the expired hold
   async expireHold() {
@@ -171,15 +179,12 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
   // asset installs and server list changes set pending; ensure is serialised with the daemon restarts here by the lock
   async ensureIfPending() {
-    if (!this.runDone || this.ensuring || !fs.existsSync(CHRONY_PENDING)) return
-    this.ensuring = true
+    if (!this.runDone || !fs.existsSync(CHRONY_PENDING)) return
     try {
       log.info('Running chrony_nts.sh ensure');
       await execAsync(`sudo ${CHRONY_NTS_SH} ensure`, { timeout: 120000 });
     } catch (err) {
       log.warn('chrony_nts.sh ensure failed', err.message);
-    } finally {
-      this.ensuring = false
     }
   }
 
@@ -385,7 +390,7 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     super.job()
 
     await this.expireHold();
-    await this.ensureIfPending();
+    await this.applyJob.exec();
     const service = platform.getNtpServiceName();
     await this.logIfUnsynced(service);
     await this.updateTimeSource(service).catch(err => log.warn('Failed to update time source', err.message));
