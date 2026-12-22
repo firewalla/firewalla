@@ -553,13 +553,18 @@ class PolicyManager2 {
         await rclient.hdelAsync(policyKey, key);
     }
 
-    if (!merged.hasOwnProperty('scope') || _.isEmpty(merged.scope)) {
+    // an update that carries no device field must not delete one: the field is already empty in the
+    // snapshot this merged, and a device cleanup may have written it in the meantime. losing it
+    // would leave the rule applied to everything. scope and guids go together, since a rule written
+    // before the guids field existed keeps its identities in scope
+    const devicesGiven = policy.hasOwnProperty('scope') || policy.hasOwnProperty('guids');
+    if (devicesGiven && _.isEmpty(merged.scope)) {
       await rclient.hdelAsync(policyKey, "scope");
     }
-    if (!merged.hasOwnProperty('tag') || _.isEmpty(merged.tag)) {
+    if (policy.hasOwnProperty('tag') && _.isEmpty(merged.tag)) {
       await rclient.hdelAsync(policyKey, "tag");
     }
-    if (!merged.hasOwnProperty('guids') || _.isEmpty(merged.guids)) {
+    if (devicesGiven && _.isEmpty(merged.guids)) {
       await rclient.hdelAsync(policyKey, "guids");
     }
     if (!merged.hasOwnProperty('appTimeUsage') || _.isEmpty(merged.appTimeUsage)) {
