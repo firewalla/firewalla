@@ -515,7 +515,8 @@ class netBot extends ControllerBot {
       throw err
     }
     const password = require('../extension/common/key.js').randomPassword(10)
-    const filename = this.primarygid + ".tar.gz.gpg";
+    // local name only; no gid in it, the script's arguments end up in the bundle's ps.txt
+    const filename = "sendlog.tar.gz.gpg";
     const script = `${f.getFirewallaHome()}/scripts/encrypt-upload-s3.sh`;
     // reply before the upload: building the bundle outlasts the API request timeout.
     // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 40s

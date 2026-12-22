@@ -214,7 +214,9 @@ mkdir techsupport
 cd techsupport
 sudo dmesg > dmesg.txt
 ifconfig > ifconfig.txt
-ps -ef > ps.txt
+# another process's arguments can hold the full gid (fireapi-ping.sh) or the cloud token (fireupgrade_canary.sh)
+box_gid=$(redis-cli hget sys:ept gid)
+ps -ef | LC_ALL=C sed -E ${box_gid:+-e "s/$box_gid/${box_gid:0:8}*****/g"} -e 's/(Bearer )[^ ]+/\1******/gI' > ps.txt
 $FIREWALLA_HOME/scripts/status > service_status.txt
 curl localhost:8841/v1/status/checkin_data 2>/dev/null | jq . > fwapc_status
 if [[ $1 == 'reset' ]]; then
@@ -222,8 +224,9 @@ if [[ $1 == 'reset' ]]; then
   dumpEssentialLogs
 else
   top -n 3 -d 1 -b > top-output.txt
-  # radius certs hold private keys and their passphrases
-  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/ --exclude license
+  # radius certs hold private keys and their passphrases; ui.conf (and a leftover .tmp) holds the full gid,
+  # bootstrap.json the full gid, license uuid and web eid, onboard-config.json the mspd credential
+  rsync -rlpt /home/pi/.firewalla ./ --exclude run/ --exclude certs/freeradius/ --exclude config/freeradius/certs/ --exclude license --exclude 'ui.conf*' --exclude bootstrap.json --exclude onboard-config.json
   rsync -rlpt /home/pi/.router ./ --exclude run/ --exclude tmp/ --exclude config/sshd/keys
   # remove unnecessary files
   rm -f ./.sshpasswd
