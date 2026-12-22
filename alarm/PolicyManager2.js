@@ -1686,28 +1686,20 @@ class PolicyManager2 {
     if (policy.activatedTime) {
       activatedTime = policy.activatedTime;
     }
-    await this.updatePolicyAsync({
-      pid: policy.pid,
-      activatedTime: activatedTime,
-      // this field indicates the last time when the rule is activated and unlike activatedTime, it won't be removed when policy is unenforced
-      lastActivatedTime: activatedTime
-    })
+    // written as two fields, not through a merged copy of the whole rule: enforcement runs beside
+    // device cleanup, and rewriting the rest would undo its reductions. lastActivatedTime stays
+    // when the rule is unenforced, activatedTime does not
+    if (!await this.updateFieldsIfExists(policy.pid, { activatedTime, lastActivatedTime: activatedTime }))
+      throw new Error("Policy not exist");
     policy.activatedTime = activatedTime
     policy.lastActivatedTime = activatedTime;
     return policy
   }
 
   async _removeActivatedTime(policy) {
-    try {
-      await this.updatePolicyAsync({
-        pid: policy.pid,
-        activatedTime: ""
-      })
-    } catch (err) {
-      // already deleted, nothing to update; the caller must still tear the rule down
-      if (err.message !== "Policy not exist") throw err;
-      return;
-    }
+    // dropped on its own for the same reason as in _refreshActivatedTime. an already deleted
+    // policy leaves nothing to update, and the caller must still tear the rule down
+    await rclient.hdelAsync(policyPrefix + policy.pid, "activatedTime");
 
     delete policy.activatedTime;
     return policy;
