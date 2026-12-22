@@ -258,7 +258,7 @@ async function main(onboard) {
   mark('gid');
   const mac = await networkTool.getIdentifierMAC();
   if (!mac) throw new Error('failed to read identifier MAC');
-  log(`gid=${maskId(gid)} mac=${mac}`);
+  log(`gid=${gid} mac=${mac}`);
   await persistState({ stage: 'onboard_start', gid, mac, timing });
 
   await applyTimezone(_.get(onboard, 'timezone'))
@@ -278,7 +278,7 @@ async function main(onboard) {
   const { value: webEid, evalue } = await waitForInvitation(rid);
   const payload = parsePayload(evalue);
   mark('activated');
-  log(`activate confirmed: web_eid=${maskId(webEid)} msp=${_.get(payload, 'business.name')}`);
+  log(`activate confirmed: web_eid=${webEid} msp=${_.get(payload, 'business.name')}`);
   await persistState({ stage: 'activating', web_eid: webEid, payload_received_at: new Date().toISOString() });
 
   await installLicenseAndMark(payload.license, mac);
