@@ -15,6 +15,8 @@
 
 'use strict';
 
+const _ = require('lodash');
+
 // Reads an OpenVPN config the way openvpn does (options.c: read_config_file, parse_line,
 // read_inline_file), so the directive list seen here is the one openvpn would act on.
 
@@ -22,6 +24,19 @@
 const MAX_LINE_BYTES = 254;
 const BOM = '\uFEFF';
 const SAFE_TOKEN = /^[A-Za-z0-9_.:/@+=,%-]+$/;
+
+// options that run commands, load code, read other configs, change the process or write files as root
+const DENIED = new Set([
+  'up', 'down', 'route-up', 'route-pre-down', 'ipchange', 'tls-verify', 'auth-user-pass-verify',
+  'client-connect', 'client-disconnect', 'client-crresponse', 'learn-address', 'tls-crypt-v2-verify',
+  'dns-updown', 'iproute', 'script-security',
+  'plugin', 'engine', 'providers', 'pkcs11-providers', 'show-pkcs11-ids',
+  'config', 'cd', 'chroot', 'daemon', 'tmp-dir',
+  'log', 'log-append', 'status', 'writepid', 'replay-persist', 'ifconfig-pool-persist', 'tls-export-cert',
+  'genkey', 'mktun', 'rmtun', 'server', 'server-bridge', 'port-share',
+]);
+// setenv names openvpn acts on itself; any other setenv only reaches the hook scripts' environment
+const SETENV_ALLOWED = new Set(['FORWARD_COMPATIBLE', 'PUSH_PEER_INFO', 'REMOTE_RANDOM_HOSTNAME', 'SERVER_POLL_TIMEOUT']);
 
 const INITIAL = 0, UNQUOTED = 1, DQUOTED = 2, SQUOTED = 3;
 
@@ -201,7 +216,67 @@ function serialize(entries) {
   return serializeLines(entries).map(l => `${l}\n`).join('');
 }
 
+function isUnsafe(name, args, viaSetenv = false) {
+  while (name.length >= 3 && name.startsWith('--'))
+    name = name.slice(2);
+  if (DENIED.has(name) || name.startsWith('management'))
+    return true;
+  // the generator rewrites plain dev lines to the box interface; a setenv one would escape that and name the tun
+  if (viaSetenv && name === 'dev')
+    return true;
+  switch (name) {
+    case 'mode':
+      return args[0] !== 'p2p';
+    case 'dns':
+      return args[0] === 'updown';
+    case 'setenv':
+      // openvpn applies `setenv opt X ...` as option X
+      if (args[0] === 'opt')
+        return args.length < 2 || isUnsafe(args[1], args.slice(2), true);
+      return !SETENV_ALLOWED.has(args[0]);
+    default:
+      return false;
+  }
+}
+
+// the generator only rewrites dev and dev-type option lines, so an inline one would escape it
+function isUnsafeInline(name) {
+  return name === 'dev' || name === 'dev-type' || isUnsafe(name, []);
+}
+
+// returns {entries, removed}, removed being the names of the dropped directives
+function filterUnsafe(entries) {
+  const removed = [];
+  const walk = (list) => {
+    const kept = [];
+    for (const entry of list) {
+      if (entry.kind === 'connection')
+        kept.push(Object.assign({}, entry, {children: walk(entry.children)}));
+      else if (entry.kind === 'inline' ? isUnsafeInline(entry.name) : isUnsafe(entry.name, entry.args))
+        removed.push(entry.name);
+      else
+        kept.push(entry);
+    }
+    return kept;
+  };
+  return {entries: walk(entries), removed};
+}
+
+function withoutLines(entries) {
+  return entries.map(e => e.kind === 'connection'
+    ? {kind: e.kind, children: withoutLines(e.children)}
+    : _.omit(e, 'line'));
+}
+
+// true when parsing text, as openvpn will, gives back exactly these entries
+function roundTrips(entries, text) {
+  const reparsed = parse(text);
+  return reparsed.errors.length === 0 && _.isEqual(withoutLines(reparsed.entries), withoutLines(entries));
+}
+
 module.exports = {
   parse,
-  serialize
+  serialize,
+  filterUnsafe,
+  roundTrips
 };
