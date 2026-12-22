@@ -239,8 +239,8 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
   async applyServerList() {
     await this.writeServerListSafe()
     await this.ensureIfPending()
-    // not before runDone: ensure has not had its turn, the daemon may still be on an older list
-    if (this.runDone)
+    // not while ensure is yet to run or to succeed: the daemon may still be on an older list
+    if (this.runDone && !fs.existsSync(CHRONY_PENDING))
       await this.updateTimeSource(platform.getNtpServiceName()).catch(err => log.warn('Failed to update time source', err.message))
   }
 
