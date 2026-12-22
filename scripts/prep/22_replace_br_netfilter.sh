@@ -51,4 +51,7 @@ if swapKernelModule br_netfilter "$INSTALLED_KO"; then
   logger "$TAG:REPLACED"
 else
   logger "$TAG:FAILED"
+  # the old module is still the running one, keep the file on disk consistent with it
+  sudo mv "${INSTALLED_KO}.orig" "$INSTALLED_KO"
+  exit 1
 fi
