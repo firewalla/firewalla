@@ -793,7 +793,9 @@ module.exports = class HostManager extends Monitorable {
 
     extdata.ntp = {
       localServerStatus: fc.isFeatureOn('ntp_redirect') ?
-        Number(await rclient.getAsync(Constants.REDIS_KEY_NTP_SERVER_STATUS)) : null
+        Number(await rclient.getAsync(Constants.REDIS_KEY_NTP_SERVER_STATUS)) : null,
+      // updated by NTPRedirectPlugin whether or not ntp_redirect is on
+      timeSource: await rclient.getAsync(Constants.REDIS_KEY_NTP_TIME_SOURCE) || null
     }
 
     json.extension = extdata;
