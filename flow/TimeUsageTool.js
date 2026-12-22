@@ -26,6 +26,9 @@ const Constants = require("../net2/Constants.js");
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 
+// number of redis reads sent in one pipeline
+const READ_BATCH_SIZE = 500;
+
 class TimeUsageTool {
   constructor() {
     if (f.isMain() || f.isApi()) {
@@ -78,6 +81,25 @@ class TimeUsageTool {
     return value || {};
   }
 
+  // sends read commands in pipelines, one after another, and returns the results in the same order
+  async readInBatches(commands) {
+    const results = [];
+    for (let i = 0; i < commands.length; i += READ_BATCH_SIZE) {
+      const batch = await rclient.pipelineAndLog(commands.slice(i, i + READ_BATCH_SIZE));
+      const error = batch.find(r => r instanceof Error);
+      if (error) throw error;
+      results.push(...batch);
+    }
+    return results;
+  }
+
+  // reads is an array of {uid, app, hour}, returns a map from hour key to its minute buckets
+  async getHourBucketsBatch(reads) {
+    const keys = reads.map(({uid, app, hour}) => this.getHourKey(uid, app, hour * 3600));
+    const results = await this.readInBatches(keys.map(key => ['hgetall', key]));
+    return _.zipObject(keys, results.map(value => value || {}));
+  }
+
   async getFilledBuckets(uid, app, begin, end, granularity = "hour") {
     const result = {};
     const beginMin = Math.floor(begin / 60);
@@ -87,15 +109,16 @@ class TimeUsageTool {
     const hours = [];
     for (let hour = beginHour; hour <= endHour; hour++)
       hours.push(hour);
-    await Promise.all(hours.map(async (hour) => {
-      const buckets = await this.getHourBuckets(uid, app, hour);
+    const hourBuckets = await this.getHourBucketsBatch(hours.map(hour => ({uid, app, hour})));
+    for (const hour of hours) {
+      const buckets = hourBuckets[this.getHourKey(uid, app, hour * 3600)];
       for (let minOfHour = (hour === beginHour ? beginMin % 60 : 0); minOfHour <= (hour === endHour ? endMin % 60 : 59); minOfHour++) {
         if (!isNaN(buckets[`${minOfHour}`]) && buckets[`${minOfHour}`] > 0) {
           const key = granularity === "hour" ? `${hour * 3600}` : `${hour * 3600 + minOfHour * 60}`;
           result[key] = (result[key] || 0) + Number(buckets[minOfHour]);
         }
       }
-    }));
+    }
     return result;
   }
 
