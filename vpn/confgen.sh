@@ -91,6 +91,9 @@ sed -i "s=SERVER_IPV6_ADDR=$SERVER_IPV6_ADDR=" /etc/openvpn/$INSTANCE_NAME.conf
 
 if [ $ENCRYPT = 2048 ]; then
  sed -i 's:dh1024:dh2048:' /etc/openvpn/$INSTANCE_NAME.conf
+elif [ $ENCRYPT = 1024 ]; then
+ # OpenSSL 3.x refuses 1024-bit DH params, so use ECDHE only
+ sed -i 's:^dh .*:dh none:' /etc/openvpn/$INSTANCE_NAME.conf
 fi
 
 # platform specific confgen
