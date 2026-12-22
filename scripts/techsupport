@@ -171,6 +171,21 @@ scrubLogs() {
     's/((PrivateKey|PresharedKey)[[:space:]]*=[[:space:]]*)[^[:space:]].*/\1******/gI'
 }
 
+# drops verbose, debug and silly lines of the node logs, with the lines that continue them;
+# the console copy that forever keeps in ~/.forever colors the level
+dropDebugLogs() {
+  local prog='/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] / { l = $3; gsub(/\033\[[0-9;]*m/, "", l); skip = (l == "VERBOSE" || l == "DEBUG" || l == "SILLY") } !skip'
+  sudo find . -type f -name "*.log*" -print0 | xargs -0 -r sudo env LC_ALL=C bash -c '
+    p=$1; d=$2; shift 2
+    for f; do
+      # outside the bundle, so find does not list it; written back so the file keeps owner and mode.
+      # a failed awk keeps the file whole, a failed write back may cut it mid-line so it is left out
+      t=$(mktemp -p "$d") || continue
+      awk "$p" "$f" > "$t" && { cat "$t" > "$f" || rm -f "$f"; }
+      rm -f "$t"
+    done' _ "$prog" "$FIREWALLA_TMP"
+}
+
 dumpEssentialLogs() {
   ls -td1 /home/pi/logs/FireMon*.log |head -2 | xargs -i cp -p {} .
   ls -td1 /home/pi/logs/FireApi*.log |head -2 | xargs -i cp -p {} .
@@ -251,6 +266,7 @@ else
 fi
 # after everything is collected, so files written late in either branch are covered too
 expandArchives
+dropDebugLogs
 scrubLogs
 sudo chmod a+r *
 cd ..
