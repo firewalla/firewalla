@@ -16,8 +16,9 @@
 'use strict';
 
 const Platform = require('../Platform.js');
+const Constants = require('../../net2/Constants.js');
 const f = require('../../net2/Firewalla.js');
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 const log = require('../../net2/logger.js')(__filename);
 const rp = require('request-promise');
 
@@ -173,14 +174,14 @@ class OrangePlatform extends Platform {
   async applyProfile() {
     try {
       log.info("apply profile to optimize network performance");
-      await exec(`sudo ${f.getFirewallaHome()}/scripts/apply_profile.sh`);
+      await execFile("sudo", [`${f.getFirewallaHome()}/scripts/apply_profile.sh`]);
     } catch(err) {
       log.error("Error applying profile", err)
     }
   }
   getStatsSpecs() {
     return [{
-      granularities: '1hour',
+      granularities: Constants.TS_GRAN_1HOUR,
       hits: 72,
       stat: '3d'
     }]
@@ -443,7 +444,7 @@ class OrangePlatform extends Platform {
 
   async _isOldBoard() {
     if (!_.isNumber(this._oldBoardIndicator))
-      this._oldBoardIndicator = Number(await exec(`sudo i2cget -y 1 0x50 0x90`).then(result => result.stdout.trim()).catch((err) => 0xff)); // return 0xff on error will disable calibration
+      this._oldBoardIndicator = Number(await execFile("sudo", ["i2cget", "-y", "1", "0x50", "0x90"]).then(result => result.stdout.trim()).catch((err) => 0xff)); // return 0xff on error will disable calibration
     return this._oldBoardIndicator == 0xff;
   }
 
@@ -458,7 +459,7 @@ class OrangePlatform extends Platform {
 
   async getNicCalibrationHWParams() {
     if (!_.isNumber(this._nicCalibHWVal))
-      this._nicCalibHWVal = Number(await exec(`sudo i2cget -y 1 0x50 0xa1`).then(result => result.stdout.trim()).catch((err) => null));
+      this._nicCalibHWVal = Number(await execFile("sudo", ["i2cget", "-y", "1", "0x50", "0xa1"]).then(result => result.stdout.trim()).catch((err) => null));
     return this._nicCalibHWVal;
   }
 

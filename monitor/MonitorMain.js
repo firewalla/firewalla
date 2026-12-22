@@ -34,6 +34,7 @@ const bone = require("../lib/Bone.js");
 
 const fs = require('fs');
 const { timeout } = require('../util/asyncNative.js')
+const { gc } = require('../util/util.js');
 
 // api/main/monitor all depends on sysManager configuration
 const sysManager = require('../net2/SysManager.js');
@@ -115,15 +116,6 @@ process.on('unhandledRejection', (reason, p)=>{
   });
 });
 
-function gc() {
-  try {
-    if (global.gc) {
-      global.gc();
-    }
-  } catch (err) {
-  }
-}
-
 let status = {
   dlp: {
     running: false,
@@ -168,8 +160,6 @@ async function scheduleSingleDetectRequset(options) {
     return;
   }
 
-  cachedSingleDetect[mac] = 1;
-
   if(_status.running) {
     if(options.ttl > 0) {
       options.ttl--;
@@ -181,6 +171,7 @@ async function scheduleSingleDetectRequset(options) {
       log.forceInfo("Schedule TTL timeout for single detect request on mac:", mac);
     }
   } else {
+    cachedSingleDetect[mac] = 1;
     log.info("Got a single request to check mac address:", mac);
     setStatus(_status, {running: true, runBy: 'scheduler'});
     await flowMonitor.run(type, 60, {mac}).catch((err) => {
@@ -246,17 +237,13 @@ function scheduleRunDLP() {
       setStatus(_status, {running: false, runBy: ''});
       gc();
     }).catch(err => {
+      setStatus(_status, {running: false, runBy: ''});
       log.error('DLP failed', err, status[type])
     })
   }, tick * 1000);
 }
 
 function run() {
-  // listen on request to dump heap for this process, used for memory optmiziation
-  // let HeapSensor = require('../sensor/HeapSensor');
-  // heapSensor = new HeapSensor();
-  // heapSensor.run();
-
   log.info("================================================================================");
   log.info("Monitor Running ");
   log.info("================================================================================");
