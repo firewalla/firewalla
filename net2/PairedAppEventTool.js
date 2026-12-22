@@ -20,7 +20,6 @@ const rclient = require('../util/redis_manager.js').getRedisClient();
 const Constants = require('./Constants.js');
 const era = require('../event/EventRequestApi.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
-const { maskId } = require('../util/util.js');
 
 const KEY_PAIRED_PENDING = Constants.REDIS_KEY_EPT_PAIRED_PENDING;
 const EVENT_TYPE = "phone_paired";
@@ -45,7 +44,7 @@ class PairedAppEventTool {
   async addPending(eid, info = {}) {
     if (!eid) return;
     const record = Object.assign({}, info, { ts: info.ts || Date.now() });
-    log.verbose(`Record pending paired app ${maskId(eid)}`, record);
+    log.verbose(`Record pending paired app ${eid}`, record);
     await rclient.hsetAsync(KEY_PAIRED_PENDING, eid, JSON.stringify(record));
   }
 
@@ -72,7 +71,7 @@ class PairedAppEventTool {
     try {
       info = JSON.parse(payload) || {};
     } catch (err) {
-      log.error(`Failed to parse pending paired record of ${maskId(eid)}: ${payload}`, err.message);
+      log.error(`Failed to parse pending paired record of ${eid}: ${payload}`, err.message);
     }
     if (dName) info.dName = dName;
 
@@ -95,18 +94,18 @@ class PairedAppEventTool {
       try {
         info = JSON.parse(pending[eid]);
       } catch (err) {
-        log.error(`Failed to parse pending paired record of ${maskId(eid)}: ${pending[eid]}`, err.message);
+        log.error(`Failed to parse pending paired record of ${eid}: ${pending[eid]}`, err.message);
       }
 
       if (!info || !info.ts) {
-        log.error(`Drop invalid pending paired record of ${maskId(eid)}`, pending[eid]);
+        log.error(`Drop invalid pending paired record of ${eid}`, pending[eid]);
         await this.removePending(eid);
         continue;
       }
 
       const age = now - info.ts;
       if (age > stale) {
-        log.warn(`Drop stale pending paired record of ${maskId(eid)}, paired ${Math.floor(age / 1000)} seconds ago`);
+        log.warn(`Drop stale pending paired record of ${eid}, paired ${Math.floor(age / 1000)} seconds ago`);
         await this.removePending(eid);
         continue;
       }
@@ -124,7 +123,7 @@ class PairedAppEventTool {
     if (info.name) labels.name = info.name;
     if (info.dName) labels.dName = info.dName;
 
-    log.verbose(`Fire ${EVENT_TYPE} event of ${maskId(eid)}`, labels);
+    log.verbose(`Fire ${EVENT_TYPE} event of ${eid}`, labels);
     await era.addActionEvent(EVENT_TYPE, 1, labels, ts);
 
     // notification is sent by netbot in FireApi

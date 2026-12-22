@@ -18,7 +18,6 @@ const log = require('../../net2/logger.js')(__filename);
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 const Constants = require('../../net2/Constants.js');
 const fc = require('../../net2/config.js');
-const { maskId } = require('../../util/util.js');
 
 class EptCloudExtension {
   constructor(eptcloud, gid) {
@@ -59,7 +58,7 @@ class EptCloudExtension {
     const eidsToDelete = Array.from(allEids).filter(eid => !clientsEidList.includes(eid));
 
     for (const eid of eidsToDelete) {
-      log.info(`Deleting unpaired eid ${maskId(eid)} from group ${gid}`);
+      log.info(`Deleting unpaired eid ${eid} from group ${gid}`);
       await rclient.hdelAsync("sys:ept:memberNames", eid);
       await rclient.hdelAsync("sys:ept:member:lastvisit", eid);
       await rclient.hdelAsync(Constants.REDIS_KEY_EPT_MEMBER_EMAILS, eid);
