@@ -3,3 +3,4 @@
 /home/pi/.firewalla/run/assets/zssids /gold/zssids 755 ":" "sudo /home/pi/firewalla/scripts/zssids-updated.sh"
 /home/pi/.firewalla/run/assets/vulcan /gold/vulcan 755 "sudo systemctl stop vulcan 2>/dev/null || true" "/home/pi/firewalla/scripts/install_vulcan.sh restart"
 /home/pi/.firewalla/run/assets/dnscrypt /all/dnscrypt/dnscrypt.x86_64 755 "/home/pi/firewalla/scripts/check_service_on_assets_update.sh stop dnscrypt" "/home/pi/firewalla/scripts/install_dnscrypt.sh"
+/home/pi/.firewalla/run/chrony.tar.gz /all/chrony/chrony.x86_64.tar.gz 644 ":" "/home/pi/firewalla/scripts/chrony_nts.sh install"

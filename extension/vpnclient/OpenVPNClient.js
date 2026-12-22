@@ -69,6 +69,10 @@ class OpenVPNClient extends VPNClient {
     return Message.MSG_OVPN_CLIENT_ROUTE_UP;
   }
 
+  _isWanBindable() {
+    return true;
+  }
+
   _getProfilePath() {
     const path = f.getHiddenFolder() + "/run/ovpn_profile/" + this.profileId + ".ovpn";
     return path;
@@ -165,22 +169,23 @@ class OpenVPNClient extends VPNClient {
 
   // fails closed: any error refuses the profile, and the reason logged is an error kind, never profile text
   async _generateRuntimeProfile() {
-    let reason;
+    let result;
     try {
-      reason = await this._writeRuntimeProfile();
+      result = await this._writeRuntimeProfile();
     } catch (err) {
-      reason = `error ${err.code || err.name}`;
+      result = {reason: `error ${err.code || err.name}`};
     }
-    if (reason)
-      await this._refuseRuntimeProfile(reason);
+    if (result.reason)
+      await this._refuseRuntimeProfile(result.reason);
+    return result.markChanged;
   }
 
   // the .conf is re-serialized from parsed directives, never copied, so openvpn runs only what passed the filter;
-  // returns a refusal reason, or nothing once the .conf is written
+  // returns {reason} to refuse, or {markChanged} once the .conf is written
   async _writeRuntimeProfile() {
     const ovpnPath = this._getProfilePath();
     if (await fs.accessAsync(ovpnPath, fs.constants.R_OK).then(() => true).catch((err) => false) === false)
-      return "profile-not-found";
+      return {reason: "profile-not-found"};
     const cmd = "openvpn --version | head -n 1 | awk '{print $2}'";
     const result = await exec(cmd);
     const version = result.stdout;
@@ -191,7 +196,7 @@ class OpenVPNClient extends VPNClient {
       const shown = parsed.errors.slice(0, 5).map(e => `${e.kind} at line ${e.line}`);
       if (parsed.errors.length > shown.length)
         shown.push(`+${parsed.errors.length - shown.length} more`);
-      return shown.join(", ");
+      return {reason: shown.join(", ")};
     }
     const {entries, removed} = OvpnConfig.filterUnsafe(parsed.entries);
     if (removed.length > 0)
@@ -245,7 +250,7 @@ class OpenVPNClient extends VPNClient {
         // OpenVPN 2.3.x does not support 'compress' option
         if (e.args.length > 0) {
           if (e.args[0] !== "lzo")
-            return `unsupported compress algorithm for OpenVPN 2.3 at line ${e.line}`;
+            return {reason: `unsupported compress algorithm for OpenVPN 2.3 at line ${e.line}`};
           Object.assign(e, {name: "comp-lzo", args: e.args.slice(1)});
         } else {
           // turn off compression, set 'comp-lzo' to no
@@ -269,9 +274,17 @@ class OpenVPNClient extends VPNClient {
 
     const revisedContent = OvpnConfig.serialize(entries);
     if (!OvpnConfig.roundTrips(entries, revisedContent))
-      return "round-trip mismatch";
+      return {reason: "round-trip mismatch"};
     const runtimeOvpnPath = this._getRuntimeProfilePath();
+    // the profile on disk is what a running daemon loaded, and systemctl start keeps that daemon on its old mark
+    const lastMark = await fs.readFileAsync(runtimeOvpnPath, {encoding: 'utf8'}).then((c) => this._getLastMark(c)).catch((err) => null);
     await fs.writeFileAsync(runtimeOvpnPath, revisedContent, {encoding: 'utf8'});
+    return {markChanged: lastMark !== this._getLastMark(revisedContent)};
+  }
+
+  _getLastMark(content) {
+    const marks = content.match(/^\s*mark\s+\S+/gm);
+    return marks ? marks[marks.length - 1].trim().split(/\s+/)[1] : null;
   }
 
   async _getDNSServers() {
@@ -304,12 +317,12 @@ class OpenVPNClient extends VPNClient {
     const profileId = this.profileId;
     if (!profileId)
       throw new Error("profileId is not set");
-    await this._generateRuntimeProfile();
+    const markChanged = await this._generateRuntimeProfile();
     let cmd;
-    if (this.isFirstLaunch) {
+    if (this.isFirstLaunch || markChanged) {
       //Use `restart` to force the OpenVPN client to reconnect to the server, 
       //thus enabling it to fetch the new configuration from the server again after an upgrade.
-      log.debug("first launch using restart instead of start.");
+      log.debug("first launch or WAN binding change, using restart instead of start.");
       cmd = util.format("sudo systemctl restart \"%s@%s\"", SERVICE_NAME, this.profileId);
     } else {
       cmd = util.format("sudo systemctl start \"%s@%s\"", SERVICE_NAME, this.profileId);

@@ -69,6 +69,7 @@ module.exports = {
   REDIS_KEY_WEAK_PWD_RESULT: "sys:scan:weak_password",
   REDIS_KEY_NSE_RESULT: "sys:scan:nse",
   REDIS_KEY_NTP_SERVER_STATUS: "sys:ntp:status", // updated only when ntp_redirect is enabled
+  REDIS_KEY_NTP_TIME_SOURCE: "sys:ntp:time_source", // "nts" | "ntp", kept as is while chrony has no selected source
   REDIS_KEY_VPN_WG_PEER: 'vpn:wg:peer:', // vpn:wg:peer:{intf}:{pubkey}
   REDIS_KEY_VPN_AMNEZIAWG_PEER: 'vpn:awg:peer:', // vpn:awg:peer:{intf}:{pubkey}
   REDIS_KEY_APP_TIME_USAGE_CLOUD_CONFIG: "app_time_usage_cloud_config",
@@ -138,6 +139,7 @@ module.exports = {
   REDIS_KEY_DATA_PLAN_SETTINGS: "sys:data:plan",
   REDIS_KEY_MSP_SYNC_OPS: "msp_sync_ops",
   REDIS_KEY_EID_BLACKLIST: "sys:eid:blacklist",
+  REDIS_KEY_APP_MIN_VERSION: "sys:version:app:min:platform",
 
   REDIS_CHANNEL_FLOW_BLOCK: "flow:block",
 

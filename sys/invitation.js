@@ -19,7 +19,7 @@ const log = require('../net2/logger.js')(__filename);
 const uuid = require("uuid");
 
 
-const { delay } = require('../util/util.js');
+const { delay, addMaskedIds, maskId } = require('../util/util.js');
 const network = require('network');
 const qrcode = require('qrcode-terminal');
 
@@ -162,7 +162,7 @@ class FWInvitation {
           return null;
         }
 
-        log.info("Going to pair through local:", invite.eid);
+        log.info("Going to pair through local:", maskId(invite.eid));
         return {
           value: invite.eid,
           evalue: JSON.stringify({
@@ -192,7 +192,7 @@ class FWInvitation {
     }
 
     if(tempLicense !== targetLicense) {
-      log.forceInfo("Unmatched License:", tempLicense.substring(0,8), targetLicense.substring(0,8));
+      log.forceInfo("Unmatched License:", maskId(tempLicense), maskId(targetLicense));
       return false;
     }
 
@@ -201,7 +201,7 @@ class FWInvitation {
     }
 
     if(licenseString !== targetLicense) {
-      log.forceInfo("Unmatched License 2:", licenseString.substring(0,8), targetLicense.substring(0,8));
+      log.forceInfo("Unmatched License 2:", maskId(licenseString), maskId(targetLicense));
       return false;
     }
 
@@ -260,7 +260,7 @@ class FWInvitation {
 
       dName = await rclient.hgetAsync("sys:ept:memberNames", eid);
     } catch (err) {
-      log.error(`Failed to get member info of ${eid} from redis:`, err.message);
+      log.error(`Failed to get member info of ${maskId(eid)} from redis:`, err.message);
     }
 
     if (!name) {
@@ -270,7 +270,7 @@ class FWInvitation {
         const skey = Array.isArray(skeys) && skeys.find(k => k.eid === eid);
         name = skey && skey.displayName;
       } catch (err) {
-        log.error(`Failed to get member info of ${eid} from cloud:`, err.message);
+        log.error(`Failed to get member info of ${maskId(eid)} from cloud:`, err.message);
       }
     }
 
@@ -298,6 +298,7 @@ class FWInvitation {
       }
 
       let eid = rinfo.value;
+      addMaskedIds(eid);
       let userInfoString = rinfo.evalue;
       let userInfo = null
 
@@ -308,6 +309,7 @@ class FWInvitation {
           log.error("Failed to parse userInfo from app side");
         }
       }
+      addMaskedIds(userInfo && userInfo.license);
 
       if (userInfo && userInfo.license) {
         // validate license first
@@ -337,12 +339,12 @@ class FWInvitation {
               };
             } else {
               log.forceInfo("Got a new license");
-              log.info("Got a new license:", lic && lic.DATA && lic.DATA.UUID && lic.DATA.UUID.substring(0, 8));
+              log.info("Got a new license:", lic && lic.DATA && maskId(lic.DATA.UUID));
               await license.writeLicense(lic);
             }
           }
         } catch (err) {
-          log.error("Invalid license", String(err && err.message).split(userInfo.license).join("***"));
+          log.error("Invalid license", String(err && err.message).split(userInfo.license).join(maskId(userInfo.license)));
 
           await this.cleanupTempLicenseInfo();
 
@@ -386,7 +388,7 @@ class FWInvitation {
       const memberInfo = await this.getPairedMemberInfo(eid);
       await pairedAppEventTool.addPending(eid, Object.assign(memberInfo, {"ts": Date.now()}));
 
-      log.forceInfo(`Linked App ${eid} to this device successfully`);
+      log.forceInfo(`Linked App ${maskId(eid)} to this device successfully`);
 
       return {
         status: "success",
@@ -419,6 +421,8 @@ class FWInvitation {
     this.leftCheckCount = this.checkCount;
 
     let obj = this.cloud.eptGenerateInvite();
+    // the invite id is the pairing secret: mask it in every log line of this process, request uris included
+    addMaskedIds(obj.r);
 
     let txtfield = {
       'gid': this.gid,

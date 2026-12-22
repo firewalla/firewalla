@@ -21,7 +21,8 @@ fireapi_ping() {
                 "mtype": "cmd",
                 "id": "53D8D66E-02BC-44A7-B7C5-B7668FBCC4BA",
                 "data": {
-                    "item": "ping"
+                    "item": "ping",
+                    "ignoreRate": true
                 },
                 "type": "jsonmsg",
                 "target": "0.0.0.0"
@@ -63,7 +64,7 @@ do
 done
 
 if [[ $ping_ok -ne 1 ]]; then
-    /home/pi/firewalla/scripts/firelog -t cloud -m "FireAPI ping FAILED, restart FireAPI now $FIREAPI_GID, $LAST_CHECK_RESULT"
+    /home/pi/firewalla/scripts/firelog -t cloud -m "FireAPI ping FAILED, restart FireAPI now ${FIREAPI_GID:0:8}*****, $LAST_CHECK_RESULT"
     touch /home/pi/.firewalla/managed_reboot
     sudo systemctl restart fireapi
 fi

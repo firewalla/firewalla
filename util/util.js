@@ -22,6 +22,9 @@ const stream = require('stream');
 const moment = require('moment');
 const Constants = require('../net2/Constants.js');
 
+const { getCanonicalizedDomainname } = require('./getCanonicalizedURL.js');
+
+const DEFAULT_LOCAL_DOMAIN_SUFFIX = "lan";
 const validDomainRegex = /^[a-zA-Z0-9-_.]+$/
 const validVersionRegex = /^[0-9.]+/
 
@@ -127,8 +130,16 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
   // OpenConnect VPN client OTP seed
   "mfaSeed",
-  "authKey", "identitySecret", "hostKey"]);
+  "authKey", "identitySecret", "hostKey",
+  // MAC pseudonyms: a log line or an upload must not pair them with the MACs they hide
+  "hmid", "p.device.hmid",
+  // account and MSP operator emails, a log line has no use for them
+  "email",
+  // IPsec client PKCS#12 bundle, holds the client private key
+  "client.p12"]);
 const REDACTED = "*** redacted ***";
+// log output keeps only a prefix of these ids; an id used as an object key is not masked
+const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
 const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;
@@ -179,7 +190,13 @@ function redactWalk(obj, state) {
   let copy = null;
   for (const key of Object.keys(obj)) {
     const v = obj[key];
-    const nv = keysToRedact.has(key) ? redactAll(v, state) : redactWalk(v, state);
+    let nv;
+    if (keysToRedact.has(key))
+      nv = redactAll(v, state);
+    else if (state.maskIds && keysToMaskId.has(key) && typeof v === "string")
+      nv = maskId(v);
+    else
+      nv = redactWalk(v, state);
     if (nv !== v) {
       if (!copy)
         copy = redactCopy(obj);
@@ -192,10 +209,11 @@ function redactWalk(obj, state) {
   return result;
 }
 
-// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances
-function redactLog(obj) {
+// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances;
+// maskIds also cuts the ids in keysToMaskId to a prefix, for log text only, not for data that is stored
+function redactLog(obj, { maskIds = false } = {}) {
   try {
-    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0 });
+    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0, maskIds });
   } catch (err) {
     if (err === TOO_LARGE)
       return "*** too large to redact, not logged ***";
@@ -283,6 +301,55 @@ function omitSecrets(obj) {
   return result;
 }
 
+function maskId(id) {
+  return typeof id === "string" && id.length > 8 ? id.substring(0, 8) + "*****" : id;
+}
+
+// ids this process knows (box eid/gid, license uuid, app eids in request uris), masked by value in every
+// log line it writes. Capped and never evicted, so the box ids added first stay; ids past the cap print in full
+const MASKED_IDS_LIMIT = 64;
+const maskedIds = new Set();
+let maskedIdsRegex = null;
+
+function addMaskedIds(...ids) {
+  let added = false;
+  for (const id of ids) {
+    if (typeof id !== "string" || id.length <= 8)
+      continue;
+    // request uris carry ids encoded
+    for (const v of [id, encodeURIComponent(id)]) {
+      if (maskedIds.has(v) || maskedIds.size >= MASKED_IDS_LIMIT)
+        continue;
+      maskedIds.add(v);
+      added = true;
+    }
+  }
+  // longest first, so an id that is a prefix of another doesn't leave the rest of the longer one
+  if (added)
+    maskedIdsRegex = new RegExp(Array.from(maskedIds).sort((a, b) => b.length - a.length).map(_.escapeRegExp).join("|"), "g");
+}
+
+function maskKnownIds(str) {
+  if (typeof str !== "string" || !maskedIdsRegex)
+    return str;
+  return str.replace(maskedIdsRegex, m => maskId(m));
+}
+
+// JSON text for a log line of an object or a JSON string, secrets redacted and ids in keysToMaskId cut to a
+// prefix, for payloads built in another process, whose ids this process never registered
+function jsonForLog(v) {
+  let obj = v;
+  if (typeof v === "string") {
+    try {
+      obj = JSON.parse(v);
+    } catch (err) {
+      return maskKnownIds(v);
+    }
+  }
+  const r = redactLog(obj, { maskIds: true });
+  return typeof r === "string" ? r : JSON.stringify(r);
+}
+
 // pass in function arguments object and returns string with whitespaces
 function argumentsToString(v) {
   // convert arguments object to real array
@@ -290,13 +357,13 @@ function argumentsToString(v) {
   try {
     for (var k in args) {
       if (typeof args[k] === "object") {
-        args[k] = redactLog(args[k]);
+        args[k] = redactLog(args[k], { maskIds: true });
         if (typeof args[k] === "object")
           args[k] = require('util').inspect(args[k], false, null, true);
       }
     }
   } catch (err) {}
-  return args.join(" ");
+  return maskKnownIds(args.join(" "));
 }
 
 function isSimilarHost(h1, h2) {
@@ -345,12 +412,49 @@ function isDomainValid(domain) {
   return validDomainRegex.test(domain);
 }
 
+// what the box actually names local devices under, for every consumer of the stored suffix.
+// A suffix stored by an older build was never validated: it gets the same canonicalization the
+// hosts file entries get, so the block directive, the hosts file and the app agree on one name,
+// and only a value that is still not usable afterwards falls back to the default
+function getLocalDomainSuffix(stored) {
+  if (!stored || !_.isString(stored))
+    return DEFAULT_LOCAL_DOMAIN_SUFFIX;
+  const suffix = getCanonicalizedDomainname(stored.replace(/\s+/g, "."));
+  return isLocalDomainSuffixValid(suffix) ? suffix : DEFAULT_LOCAL_DOMAIN_SUFFIX;
+}
+
+// the local domain suffix, which is interpolated into a dnsmasq directive. On top of the
+// character set, dnsmasq's own parser rejects a label longer than 63 or a name longer than
+// 253, and a config it rejects stops the DNS service from starting at all
+function isLocalDomainSuffixValid(suffix) {
+  if (!isDomainValid(suffix) || suffix.length > 253)
+    return false;
+  return suffix.split(".").every(label => label.length >= 1 && label.length <= 63);
+}
+
 // a rule target or a TLS host, i.e. a domain name that may carry a leading "*." wildcard.
 // the same shape dnsmasq entries and iptables --tls-host arguments are built from
 function isDomainTargetValid(domain) {
   if (!domain || !_.isString(domain))
     return false;
   return isDomainValid(domain.startsWith("*.") ? domain.substring(2) : domain);
+}
+
+// a rule field that names something on the box rather than a remote address: a tag uid, a
+// network, rule group or wan uuid, an identity guid, a category or a country code. these are
+// interpolated into ipset and iptables chain names, and those names are joined into one command
+// line that a shell runs as root, so a value is held to what such a name can hold. the colon is
+// in the set because it carries the "VC:" wan prefix and the guid namespace.
+// "/" is not, even though no shell treats it specially: a rule group or wan uuid also becomes a
+// path component of a dnsmasq config file. base64 opens it for a guid alone, because a wireguard
+// peer's uid is its base64 public key, and that uid is not used as a path
+function isRuleIdValid(id, base64 = false) {
+  // a number cannot carry a shell metacharacter whichever way it is stringified
+  if (_.isNumber(id))
+    return true;
+  if (!id || !_.isString(id))
+    return false;
+  return (base64 ? /^[A-Za-z0-9_:.+/=-]{1,64}$/ : /^[A-Za-z0-9_:.-]{1,64}$/).test(id);
 }
 
 // a category or target list member. unlike a rule target these carry "*" anywhere, not
@@ -521,7 +625,13 @@ function _extractVersion(ver) {
   return v[0];
 }
 
-// check if ver1 < ver2
+// build number after the version: iOS "1.71-41", Android "1.71 (23)", MSP "2.13.0(116)"
+function extractBuild(ver) {
+  const m = ver.match(/^[0-9.]+\s*[-(]\s*(\d+)/);
+  return m ? parseInt(m[1]) : null;
+}
+
+// check if ver1 < ver2, the build number decides only when the versions are equal and both carry one
 function versionCompare(ver1, ver2) {
   const v1 = _extractVersion(ver1).split('.');
   const v2 = _extractVersion(ver2).split('.');
@@ -530,7 +640,12 @@ function versionCompare(ver1, ver2) {
     if (parseInt(v1[i]) > parseInt(v2[i])) return false;
     if (parseInt(v1[i]) < parseInt(v2[i])) return true;
   }
-  if (v1.length >= v2.length) return false;
+  if (v1.length > v2.length) return false;
+  if (v1.length == v2.length) {
+    const b1 = extractBuild(ver1);
+    const b2 = extractBuild(ver2);
+    return b1 !== null && b2 !== null && b1 < b2;
+  }
   return true;
 }
 
@@ -604,13 +719,20 @@ module.exports = {
   argumentsToString,
   redactLog,
   redactPair,
+  maskId,
+  addMaskedIds,
+  maskKnownIds,
+  jsonForLog,
   omitSecrets,
   isSimilarHost,
   isSameOrSubDomain,
   formulateHostname,
   isDomainValid,
+  isLocalDomainSuffixValid,
+  getLocalDomainSuffix,
   isDomainTargetValid,
   isCategoryDomainValid,
+  isRuleIdValid,
   hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,

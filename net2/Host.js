@@ -43,6 +43,7 @@ const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const VirtWanGroup = require('./VirtWanGroup.js');
 
 const getCanonicalizedDomainname = require('../util/getCanonicalizedURL').getCanonicalizedDomainname;
+const { getLocalDomainSuffix } = require('../util/util.js');
 
 const TagManager = require('./TagManager.js');
 const Tag = require('./Tag.js');
@@ -1071,7 +1072,7 @@ class Host extends Monitorable {
           await this._removeHostsFile(true);
         return;
       }
-      const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX) || "lan";
+      const suffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
       const localDomain = macEntry.localDomain || "";
       const userLocalDomain = macEntry.userLocalDomain || "";
       // an address outside the monitored networks has no search domains to be named under
@@ -1300,13 +1301,9 @@ class Host extends Monitorable {
 
     await this.calculateDType();
 
-    let pseudonymizer;
-    try {
-      pseudonymizer = await flowUtil.getMacPseudonymizer();
-    } catch (err) {
-      // never fall back to the reversible sha256, the caller backs off and retries
-      return null;
-    }
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
+    // never fall back to the reversible sha256, the caller backs off and retries
+    if (!pseudonymizer) return null;
 
     let obj = {
       human: this.o.dtype,
