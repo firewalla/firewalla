@@ -291,8 +291,17 @@ describe('OpenVPNClient runtime profile', function () {
 
   async function generate(text, overrides) {
     await client(text, overrides)._generateRuntimeProfile();
-    return fs.readFileSync(path.join(dir, 'p.conf'), 'utf8').split('\n').filter(l => l);
+    // the profile sha256 line at the end has a case of its own
+    return fs.readFileSync(path.join(dir, 'p.conf'), 'utf8').split('\n').filter(l => l && !l.startsWith('# fw-profile-sha256 '));
   }
+
+  it('ends with the sha256 of the saved profile, BOM included', async () => {
+    const text = '\uFEFFclient\r\ndev tun\r\n';
+    await client(text)._generateRuntimeProfile();
+    const lines = fs.readFileSync(path.join(dir, 'p.conf'), 'utf8').split('\n').filter(l => l);
+    expect(lines[0]).to.equal('dev-type tun');
+    expect(lines[lines.length - 1]).to.equal(`# fw-profile-sha256 ${require('crypto').createHash('sha256').update(text).digest('hex')}`);
+  });
 
   it('rewrites every dev line, argless ones included, and drops setenv opt dev', async () => {
     const lines = await generate('client\ndev tun\ndev\nsetenv opt dev "x;touch /tmp/ov11995/m"\ndev tun5\n');
