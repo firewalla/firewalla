@@ -1774,7 +1774,7 @@ class BroDetect {
         }
         // no need to set ttl here, OldDataCleanSensor will take care of it
 
-        await rclient.pipelineAndLog(transaction)
+        await rclient.pipelineAndLog(transaction, true)
         log.verbose(`${type}:Save:Done`, key, start, end, flows.length, '=>', Object.keys(stashed).length);
 
       } catch (err) {
