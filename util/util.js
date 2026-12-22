@@ -457,6 +457,47 @@ function isRuleIdValid(id, base64 = false) {
   return (base64 ? /^[A-Za-z0-9_:.+/=-]{1,64}$/ : /^[A-Za-z0-9_:.-]{1,64}$/).test(id);
 }
 
+// the rule fields below are not names but values iptables matches on. they reach the same
+// command line as the id fields isRuleIdValid covers, unquoted, so each is held to what its
+// own option can hold
+
+// a value an iptables match or target takes as an address, a port, or a range of either:
+// "--ctorigdst", "--ctorigdstport", and the "SNAT --to-source" target. iptables parses several
+// spellings of each - a mask, an open ended range, a source port range after the address, a
+// hostname or a service name it resolves while the rule is installed - and a rule stored by an
+// older build may hold any of them. So the check is on the characters and not on the shape:
+// everything in this set is left for iptables itself to take or refuse, and everything outside
+// it, a space included, could end the argument and start a command of its own on the line the
+// rule is joined into. the first character is held to a narrower set so that the value cannot
+// become an option either
+function isRuleMatchValueValid(value) {
+  if (_.isNumber(value))
+    return Number.isFinite(value);
+  if (!value || !_.isString(value) || value.length > 255)
+    return false;
+  return /^[A-Za-z0-9:][A-Za-z0-9.:_/+-]*$/.test(value);
+}
+
+// a protocol as "-p" takes it: a name from /etc/protocols, e.g. "tcp", "ipv6-icmp" or "ax.25",
+// or a number. the names are not pinned to a list, so a protocol the box does not use today
+// still works; the charset alone is what keeps the value off the command line it is joined
+// into. the longest name /etc/protocols holds is 15 characters
+function isRuleProtocolValid(proto) {
+  if (_.isNumber(proto))
+    return Number.isInteger(proto) && proto >= 0 && proto <= 255;
+  if (!proto || !_.isString(proto))
+    return false;
+  return /^[A-Za-z0-9][A-Za-z0-9.-]{0,15}$/.test(proto);
+}
+
+// the DSCP classes libxt_dscp knows, matched the way it reads them, without case. a numeric
+// value is not one of them: it would have to be given to "--dscp" instead
+function isDscpClassValid(dscpClass) {
+  if (!dscpClass || !_.isString(dscpClass))
+    return false;
+  return /^(?:BE|EF|CS[0-7]|AF[1-4][1-3])$/i.test(dscpClass);
+}
+
 // a category or target list member. unlike a rule target these carry "*" anywhere, not
 // only as a leading label, e.g. "*webapp*.tiktok.com" and "vod-hulu-*.media.dssott.com"
 function isCategoryDomainValid(domain) {
@@ -733,6 +774,9 @@ module.exports = {
   isDomainTargetValid,
   isCategoryDomainValid,
   isRuleIdValid,
+  isRuleMatchValueValid,
+  isRuleProtocolValid,
+  isDscpClassValid,
   hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,
