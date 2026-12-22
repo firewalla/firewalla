@@ -134,7 +134,9 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   // MAC pseudonyms: a log line or an upload must not pair them with the MACs they hide
   "hmid", "p.device.hmid",
   // account and MSP operator emails, a log line has no use for them
-  "email"]);
+  "email",
+  // IPsec client PKCS#12 bundle, holds the client private key
+  "client.p12"]);
 const REDACTED = "*** redacted ***";
 // log output keeps only a prefix of these ids; an id used as an object key is not masked
 const keysToMaskId = new Set(["eid", "gid", "fromEid", "license"]);
