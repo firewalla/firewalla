@@ -1467,3 +1467,55 @@ describe('test netbot input validation', function() {
     });
   });
 });
+
+describe('test init daemon ops', function() {
+  const fwapc = require('../net2/fwapc.js');
+  const sl = require('../sensor/APISensorLoader.js');
+  const calls = [];
+  const fakeCall = (daemon) => async (method, path) => {
+    calls.push({ daemon, method, path });
+    return { code: 200, body: { daemon, path } };
+  };
+
+  before(function() {
+    this.fwapcApiCall = fwapc.apiCall;
+    this.getSensor = sl.getSensor;
+    this.toJson2 = netbot.hostManager.toJson2;
+    fwapc.apiCall = fakeCall('fwapc');
+    sl.getSensor = (name) => name == 'DapSensor' ? { apiCall: fakeCall('dap') } : this.getSensor(name);
+    // host data is not under test and costs seconds per init
+    netbot.hostManager.toJson2 = async () => ({});
+  });
+
+  after(function() {
+    fwapc.apiCall = this.fwapcApiCall;
+    sl.getSensor = this.getSensor;
+    netbot.hostManager.toJson2 = this.toJson2;
+  });
+
+  it('should run only GET fwapc and dap ops', async () => {
+    const resp = await call({mtype: 'init', type: 'jsonmsg', data: {
+      // a distinct payload so the init cache cannot serve it
+      testNonce: Date.now(),
+      fwapcOps: [
+        { key: 'stations', path: '/config/stations' },
+        { key: 'country', method: 'get', path: '/config/country' },
+        { key: 'post', method: 'POST', path: '/config/set', body: {} },
+        { key: 'del', method: 'delete', path: '/mac_auth/allowed/x' },
+        { key: 'put', method: 'PUT', path: '/config/rules/x' },
+        { key: 'num', method: 7, path: '/config/stations' },
+      ],
+      dapOps: [
+        { key: 'dapInfo', method: 'GET', path: '/info' },
+        { key: 'dapReset', method: 'POST', path: '/reset-dap/x' },
+      ],
+    }});
+    expect(resp).to.have.property('stations');
+    expect(resp).to.have.property('country');
+    expect(resp).to.have.property('dapInfo');
+    for (const key of ['post', 'del', 'put', 'num', 'dapReset'])
+      expect(resp, key).to.not.have.property(key);
+    expect(calls.every(c => c.method == 'GET')).to.be.true;
+    expect(calls.map(c => c.path).sort()).to.eql(['/config/country', '/config/stations', '/info']);
+  });
+});
