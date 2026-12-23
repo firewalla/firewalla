@@ -288,3 +288,127 @@ describe('Test customized routing table lifecycle', function() {
     expect(rowInTables(sibling)).to.not.be.undefined;
   });
 });
+
+// --- ip(8) argument handling, asserted against the kernel --------------------
+
+describe('Test route and rule commands', function() {
+  this.timeout(30000);
+
+  const TABLE = String(25100 + (process.pid % 800));
+  const marker = `/tmp/zz_rt_inject_${process.pid}`;
+  const FWMARK = '0x7a0000/0x7f0000';
+  const PRIO = 32001;
+
+  function routes(af) {
+    return run('ip', [`-${af}`, 'route', 'show', 'table', TABLE]).stdout.trim();
+  }
+  function rules(af) {
+    return run('ip', [`-${af}`, 'rule', 'list']).stdout.split('\n').filter(l => l.includes(`lookup ${TABLE}`));
+  }
+
+  let prevLevel;
+  before(function() {
+    prevLevel = loggerManager.loggers['Routing'] && loggerManager.loggers['Routing'].effectiveLogLevel;
+    loggerManager.setLogLevel('Routing', 'none');
+  });
+  after(function() {
+    loggerManager.setLogLevel('Routing', prevLevel);
+    for (const af of ['4', '6']) {
+      run('sudo', ['ip', `-${af}`, 'route', 'flush', 'table', TABLE]);
+      for (let i = 0; i < 5; i++)
+        if (run('sudo', ['ip', `-${af}`, 'rule', 'del', 'lookup', TABLE]).status !== 0) break;
+    }
+    run('sudo', ['rm', '-f', marker]);
+  });
+
+  it('should not run shell syntax in any route field', async function() {
+    if (!boxOnly(this)) return;
+    const payload = `;touch ${marker};`;
+    const calls = [
+      () => routing.addRouteToTable(`1.1.1.1${payload}`, null, 'lo', TABLE, null, 4),
+      () => routing.addRouteToTable(`fd00::1${payload}`, null, 'lo', TABLE, null, 6),
+      () => routing.addRouteToTable('2001:db8::/32/' + payload, null, 'lo', TABLE, null, 6),
+      () => routing.addRouteToTable('10.98.0.0/16', `10.0.0.1${payload}`, 'lo', TABLE, null, 4),
+      () => routing.addRouteToTable('10.98.0.0/16', null, `lo${payload}`, TABLE, null, 4),
+      () => routing.removeRouteFromTable(`1.1.1.1${payload}`, null, 'lo', TABLE, null, 4),
+      () => routing.addMultiPathRouteToTable(`10.98.0.0/16${payload}`, TABLE, 4, 1, { dev: 'lo', weight: 1 }),
+      () => routing.flushRoutingTable(TABLE, `lo${payload}`, 'boot', 4),
+      () => routing.createPolicyRoutingRule(`all${payload}`, null, TABLE, PRIO, FWMARK, 4),
+    ];
+    for (const call of calls)
+      try { await call(); } catch (e) {}
+    expect(fs.existsSync(marker)).to.be.false;
+    expect(routes(4)).to.equal('');
+    expect(routes(6)).to.equal('');
+    expect(rules(4)).to.eql([]);
+  });
+
+  it('should add, skip a duplicate of and remove a route', async function() {
+    if (!boxOnly(this)) return;
+    await routing.addRouteToTable('10.98.0.0/16', null, 'lo', TABLE, 7, 4);
+    await routing.addRouteToTable('10.98.0.0/16', null, 'lo', TABLE, 7, 4);
+    await routing.addRouteToTable('fd98::/64', null, 'lo', TABLE, 7, 6);
+    expect(routes(4)).to.equal('10.98.0.0/16 dev lo scope link metric 7');
+    expect(routes(6)).to.match(/^fd98::\/64 dev lo metric 7/);
+
+    await routing.removeRouteFromTable('10.98.0.0/16', null, 'lo', TABLE, 7, 4);
+    await routing.removeRouteFromTable('fd98::/64', null, 'lo', TABLE, 7, 6);
+    expect(routes(4)).to.equal('');
+    expect(routes(6)).to.equal('');
+  });
+
+  it('should add and remove typed routes and flush by type and by device', async function() {
+    if (!boxOnly(this)) return;
+    await routing.addRouteToTable('default', null, null, TABLE, 65536, 4, 'unreachable');
+    await routing.addRouteToTable('10.97.0.0/16', null, null, TABLE, null, 4, 'throw');
+    await routing.addRouteToTable('10.98.0.0/16', null, 'lo', TABLE, null, 4);
+    expect(routes(4).split('\n')).to.have.lengthOf(3);
+
+    await routing.flushRoutingTable(TABLE, null, null, 4, 'throw');
+    expect(routes(4)).to.not.include('throw');
+    // routes added by ip get proto boot, which is what the default flush matches
+    await routing.flushRoutingTable(TABLE, 'lo', 'boot', 4);
+    expect(routes(4)).to.equal('unreachable default metric 65536');
+
+    await routing.removeRouteFromTable('default', null, null, TABLE, 65536, 4, 'unreachable');
+    expect(routes(4)).to.equal('');
+  });
+
+  it('should add a multipath route', async function() {
+    if (!boxOnly(this)) return;
+    // the entry without a dev is skipped, and the kernel prints a single nexthop as a plain route
+    await routing.addMultiPathRouteToTable('10.98.0.0/16', TABLE, 4, 1, { dev: 'lo', weight: 1 }, { dev: null, weight: 1 });
+    expect(routes(4)).to.equal('10.98.0.0/16 dev lo metric 1');
+    await routing.flushRoutingTable(TABLE, null, 'boot', 4);
+    expect(routes(4)).to.equal('');
+  });
+
+  it('should create a policy rule once and remove it', async function() {
+    if (!boxOnly(this)) return;
+    await routing.createPolicyRoutingRule('all', 'lo', TABLE, PRIO, '7995392/8323072', 4);
+    await routing.createPolicyRoutingRule('all', 'lo', TABLE, PRIO, '7995392/8323072', 4);
+    expect(rules(4)).to.eql([`${PRIO}:\tfrom all fwmark ${FWMARK} iif lo lookup ${TABLE}`]);
+    await routing.createPolicyRoutingRule('all', null, TABLE, PRIO, '7995392/8323072', 6);
+    expect(rules(6)).to.have.lengthOf(1);
+
+    await routing.removePolicyRoutingRule('all', 'lo', TABLE, PRIO, '7995392/8323072', 4);
+    await routing.removePolicyRoutingRule('all', null, TABLE, PRIO, '7995392/8323072', 6);
+    expect(rules(4)).to.eql([]);
+    expect(rules(6)).to.eql([]);
+  });
+
+  it('should still parse the route lookup', async function() {
+    if (!boxOnly(this)) return;
+    // a lookup needs a forwarded source, so pretend to be a LAN client on br0
+    const m = run('ip', ['-4', '-o', 'addr', 'show', 'dev', 'br0']).stdout.match(/inet (\d+\.\d+\.\d+)\.(\d+)\//);
+    if (!m) return this.skip();
+    const src = `${m[1]}.${m[2] === '254' ? 253 : 254}`;
+    const direct = run('ip', ['route', 'get', 'to', '8.8.8.8', 'from', src, 'iif', 'br0']);
+    if (direct.status !== 0) return this.skip();
+    const entry = await routing.testRoute('8.8.8.8', src, 'br0');
+    expect(entry).to.be.an('object');
+    expect(direct.stdout).to.include(`dev ${entry.dev}`);
+    expect(await routing.testRoute(`8.8.8.8;touch ${marker}`, src, 'br0')).to.be.null;
+    expect(fs.existsSync(marker)).to.be.false;
+  });
+});

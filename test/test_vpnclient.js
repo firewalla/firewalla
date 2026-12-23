@@ -1305,3 +1305,55 @@ describe('Test virtual wan group link state', function() {
     expect(group.alarms).to.eql([]);
   });
 });
+
+describe('Test vpnClient DNS server and routed subnet filters', function() {
+  this.timeout(10000);
+
+  describe('getDNSServers', () => {
+    function withServers(servers) {
+      const client = newStubClient();
+      client._getDNSServers = async() => servers;
+      return client;
+    }
+
+    it('should keep plain IPv4 and IPv6 addresses in order', async() => {
+      const client = withServers(['10.0.0.1', 'fd00::53', '1.1.1.1']);
+      expect(await client.getDNSServers()).to.eql(['10.0.0.1', 'fd00::53', '1.1.1.1']);
+    });
+
+    it('should drop entries that are not an IP address', async() => {
+      const client = withServers([
+        '1.1.1.1;id;', 'fd00::1;id', '$(id)', '1.1.1.1\nserver=/x/9.9.9.9', 'fe80::1%eth0', 'dns.example.com',
+        '1.1.1.1#53', ' 1.1.1.1', '', null, 53, {}, '8.8.8.8']);
+      expect(await client.getDNSServers()).to.eql(['8.8.8.8']);
+    });
+
+    it('should return an empty list when the client returns nothing', async() => {
+      expect(await withServers(undefined).getDNSServers()).to.eql([]);
+      expect(await withServers(null).getDNSServers()).to.eql([]);
+      expect(await withServers('1.1.1.1').getDNSServers()).to.eql([]);
+    });
+
+    it('should filter the DNS line of an imported WireGuard config', async() => {
+      const config = WGVPNClient.convertPlainTextToJson('[Interface]\nAddress = 10.1.0.2/32, fd00::2/64\nDNS = 1.1.1.1;id;, 9.9.9.9, fd00::1\n');
+      const client = withServers(config.dns);
+      expect(await client.getDNSServers()).to.eql(['9.9.9.9', 'fd00::1']);
+    });
+  });
+
+  describe('getSubnetsWithoutConflict', () => {
+    const client = newStubClient();
+
+    it('should drop subnets that are not exactly an address and a prefix length', () => {
+      expect(client.getSubnetsWithoutConflict([
+        '2001:db8::/32/;id;', '2001:db8::/32/1', '10.99.0.0/16/1', '10.99.0.0/16;id', '10.99.0.0/ 16', '10.99.0.0/16 ',
+        '2001:db8::1;id/64', '10.99.0.0/1e1', '10.99.0.0/0x10', '10.99.0.0/33', '2001:db8::/129', '10.99.0.0', null, 1,
+      ])).to.eql([]);
+    });
+
+    it('should keep well-formed IPv4 and IPv6 subnets', () => {
+      expect(client.getSubnetsWithoutConflict(['10.99.0.0/16', '2001:db8:99::/48', '0.0.0.0/0', '::/0']))
+        .to.include.members(['10.99.0.0/16', '2001:db8:99::/48']);
+    });
+  });
+});
