@@ -532,10 +532,15 @@ class Host extends Monitorable {
   }
 
   hasBeenGivenName() {
-    if (!this.o.name) {
+    return Host.isGivenName(this.o);
+  }
+
+  // takes a host object, in memory or the raw host:mac hash
+  static isGivenName(hostObj) {
+    if (!hostObj.name) {
       return false;
     }
-    if (this.o.name == this.o.ipv4Addr || this.o.name.indexOf("(?)") != -1 || this.o.name == "undefined") {
+    if (hostObj.name == hostObj.ipv4Addr || hostObj.name.indexOf("(?)") != -1 || hostObj.name == "undefined") {
       return false;
     }
     return true;
@@ -1059,6 +1064,15 @@ class Host extends Monitorable {
     return _.uniq(entries);
   }
 
+  // the names a device is published under, from its host:mac hash
+  static hostsFileAliases(macEntry) {
+    const localDomain = macEntry.localDomain || "";
+    const userLocalDomain = macEntry.userLocalDomain || "";
+    return [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(s => getCanonicalizedDomainname(s.replace(/\s+/g, "."))).filter((v, i, a) => {
+      return a.indexOf(v) === i;
+    });
+  }
+
   async updateHostsFile() {
     // serialize per device, _lastHostfileEntries is read and written across awaits below
     await lock.acquire(`HOSTSFILE_${this.o.mac}`, async () => {
@@ -1073,8 +1087,6 @@ class Host extends Monitorable {
         return;
       }
       const suffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
-      const localDomain = macEntry.localDomain || "";
-      const userLocalDomain = macEntry.userLocalDomain || "";
       // an address outside the monitored networks has no search domains to be named under
       const addrs = this._hostsFileIPv4s()
         .map((ip) => ({ ip, iface: sysManager.getInterfaceViaIP(ip) }))
@@ -1088,10 +1100,7 @@ class Host extends Monitorable {
       try {
         ipv6Addr = macEntry && macEntry.ipv6Addr && JSON.parse(macEntry.ipv6Addr);
       } catch (err) {}
-      const aliases = [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(s => getCanonicalizedDomainname(s.replace(/\s+/g, "."))).filter((v, i, a) => {
-        return a.indexOf(v) === i;
-      })
-      const entries = Host.hostsFileEntries(addrs, aliases, ipv6Addr, suffix);
+      const entries = Host.hostsFileEntries(addrs, Host.hostsFileAliases(macEntry), ipv6Addr, suffix);
       if (entries.length !== 0) {
         if (this._lastHostfileEntries !== entries.sort().join("\n")) {
           await dnsmasq.writeConfig(hostsFile, entries).catch((err) => {
