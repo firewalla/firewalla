@@ -294,7 +294,8 @@ describe('Test customized routing table lifecycle', function() {
 describe('Test route and rule commands', function() {
   this.timeout(30000);
 
-  const TABLE = String(25100 + (process.pid % 800));
+  // above every id the allocator hands out (1-511 for WAN tables, id << 10 up to 64512 for VPN tables)
+  const TABLE = String(70000 + (process.pid % 1000));
   const marker = `/tmp/zz_rt_inject_${process.pid}`;
   const FWMARK = '0x7a0000/0x7f0000';
   const PRIO = 32001;
