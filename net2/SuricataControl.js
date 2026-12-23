@@ -28,6 +28,9 @@ const BASIC_RULES_DIR = `${f.getRuntimeInfoFolder()}/suricata_basic_rules`;
 const BASIC_RULES_ASSETS_DIR = `${f.getRuntimeInfoFolder()}/assets/suricata_basic_rules`;
 const MSP_RULES_DIR = `${f.getRuntimeInfoFolder()}/suricata_msp_rules`;
 const MSP_RULES_ASSETS_DIR = `${f.getRuntimeInfoFolder()}/assets/suricata_msp_rules`;
+// the extra assets dir holds one list file per rule set, named <prefix><id><suffix>
+const RULE_SET_ASSETS_PREFIX = "sc_rule_";
+const RULE_SET_ASSETS_SUFFIX = ".lst";
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const FlowEngine = require('./FlowEngine.js');
 const fc = require('./config.js');
@@ -147,7 +150,7 @@ class SuricataControl {
     const ruleFilePath = `${BASIC_RULES_DIR}/${id}.rules`;
     const ruleFilePathAssets = `${BASIC_RULES_ASSETS_DIR}/${id}.rules`;
     const assetsConf = `${ruleFilePathAssets} /all/suricata_rules/${id}.rules 644 ":" "cp ${ruleFilePathAssets} ${ruleFilePath}"`;
-    const assetsConfPath = `${f.getExtraAssetsDir()}/sc_rule_${id}.lst`;
+    const assetsConfPath = `${f.getExtraAssetsDir()}/${RULE_SET_ASSETS_PREFIX}${id}${RULE_SET_ASSETS_SUFFIX}`;
     await fsp.writeFile(assetsConfPath, assetsConf, {encoding: "utf8"}).catch((err) => {
       log.error(`Failed to write ${assetsConfPath}`, err.message);
     });
@@ -162,15 +165,13 @@ class SuricataControl {
   // ids of the sc_rule_<id>.lst files currently in the extra assets dir. update_assets.sh evals
   // every line of every file there, on each asset update and on the daily assets_extra cron
   async getRuleSetIdsFromAssets() {
-    const prefix = "sc_rule_";
-    const suffix = ".lst";
     const filenames = await fsp.readdir(f.getExtraAssetsDir()).catch((err) => []);
-    return filenames.filter(filename => filename.startsWith(prefix) && filename.endsWith(suffix))
-      .map(filename => filename.substring(prefix.length, filename.length - suffix.length));
+    return filenames.filter(filename => filename.startsWith(RULE_SET_ASSETS_PREFIX) && filename.endsWith(RULE_SET_ASSETS_SUFFIX))
+      .map(filename => filename.substring(RULE_SET_ASSETS_PREFIX.length, filename.length - RULE_SET_ASSETS_SUFFIX.length));
   }
 
   async deleteRulesFromAssets(id) {
-    const assetsConfPath = `${f.getExtraAssetsDir()}/sc_rule_${id}.lst`;
+    const assetsConfPath = `${f.getExtraAssetsDir()}/${RULE_SET_ASSETS_PREFIX}${id}${RULE_SET_ASSETS_SUFFIX}`;
     await fsp.unlink(assetsConfPath).catch((err) => {});
     const ruleFilePath = `${BASIC_RULES_DIR}/${id}.rules`;
     await fsp.unlink(ruleFilePath).catch((err) => {});
