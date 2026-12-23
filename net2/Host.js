@@ -43,7 +43,7 @@ const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const VirtWanGroup = require('./VirtWanGroup.js');
 
 const getCanonicalizedDomainname = require('../util/getCanonicalizedURL').getCanonicalizedDomainname;
-const { getLocalDomainSuffix } = require('../util/util.js');
+const { getLocalDomainSuffix, isReservedLocalHostname } = require('../util/util.js');
 
 const TagManager = require('./TagManager.js');
 const Tag = require('./Tag.js');
@@ -540,7 +540,7 @@ class Host extends Monitorable {
     if (!hostObj.name) {
       return false;
     }
-    if (hostObj.name == hostObj.ipv4Addr || hostObj.name.indexOf("(?)") != -1 || hostObj.name == "undefined") {
+    if (hostObj.name == hostObj.ipv4Addr || hostObj.name.indexOf("(?)") != -1 || hostObj.name == "undefined" || hostObj.name == "null") {
       return false;
     }
     return true;
@@ -997,7 +997,8 @@ class Host extends Monitorable {
       this._hostsFileIPv4s().join(","),
       Host.hostsFileV6Key(this.ipv6Addr),
       this.o.localDomain,
-      this.o.userLocalDomain
+      this.o.userLocalDomain,
+      Host.isGivenName(this.o)
     ].join("|");
     if (this._hostsFileKey === key)
       return;
@@ -1064,11 +1065,15 @@ class Host extends Monitorable {
     return _.uniq(entries);
   }
 
-  // the names a device is published under, from its host:mac hash
+  // the names a device is published under, from its host:mac hash. A reserved name is only
+  // published when the user set it, never when the device claimed it for itself
   static hostsFileAliases(macEntry) {
-    const localDomain = macEntry.localDomain || "";
+    const canonicalize = (s) => getCanonicalizedDomainname(s.replace(/\s+/g, "."));
+    let localDomain = macEntry.localDomain || "";
     const userLocalDomain = macEntry.userLocalDomain || "";
-    return [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(s => getCanonicalizedDomainname(s.replace(/\s+/g, "."))).filter((v, i, a) => {
+    if (localDomain && isReservedLocalHostname(canonicalize(localDomain)) && !Host.isGivenName(macEntry))
+      localDomain = "";
+    return [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(canonicalize).filter((v, i, a) => {
       return a.indexOf(v) === i;
     });
   }
