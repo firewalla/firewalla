@@ -142,9 +142,12 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc } = require('../util/util.js');
+const { delay, difference, networkChanges, withoutNewUuids, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc, getPreferredName, alarmRef } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
+// copied from the alarm or traffic a rule was made from (AlarmManager2.buildPolicyFromAlarm, SuricataDetect) or its hits, not what the rule
+// matches: kept out of the history a rule update records
+const ALARM_DERIVED_RULE_FIELDS = ['lastHitFlow', 'target_ip', 'target_name', 'flowDescription', 'zssidsDeviceIPs'];
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
 const dnsmasq = new DNSMASQ();
 const RateLimiterRedis = require('../vendor_lib/rate-limiter-flexible/RateLimiterRedis.js');
@@ -558,8 +561,9 @@ class netBot extends ControllerBot {
     try {
       const data = {};
       if (value !== undefined && _.isObject(orig) && _.isObject(value)) {
-        // keys whose values differ between orig and value (union of both directions)
-        const diffKeys = difference(value, orig);
+        // keys whose values differ between orig and value (union of both directions), leaving out the
+        // uuids the App gives networks saved without one, so a first save is not a whole interface change
+        const diffKeys = difference(withoutNewUuids(value, orig), orig);
         // record both the original and new value for each changed key
         data.origin = _.pick(orig, diffKeys);
         data.diff = _.pick(value, diffKeys);
@@ -567,17 +571,32 @@ class netBot extends ControllerBot {
         data.origin = orig;
       }
       await extMgr._precedeRecord(msgid, data);
+      return data;
     } catch (err) {
       log.debug("Failed to record preceding network config for", msgid, err.message);
     }
   }
 
-  async _precedeRecord(msgid, orig, value) {
+  // networks added, removed or changed, from the config as saved: firerouter gives a new network its uuid.
+  // savedNcid names the saved config in history:networkConfig, the request's ncid is the one it was based on
+  async _noteNetworkChanges(msgid, preceded, orig, saved) {
+    try {
+      const networks = networkChanges(orig, saved);
+      const note = _.pickBy({ networks, savedNcid: _.get(saved, "ncid") }, v => !_.isEmpty(v));
+      if (preceded && !_.isEmpty(note)) await extMgr._precedeRecord(msgid, Object.assign({}, preceded, note));
+    } catch (err) {
+      log.debug("Failed to record network changes for", msgid, err.message);
+    }
+  }
+
+  // recordedOrigin replaces the changed fields as the recorded origin, the diff is still taken from orig
+  async _precedeRecord(msgid, orig, value, recordedOrigin) {
     try {
       const data = {};
       if (value !== undefined && _.isObject(orig) && _.isObject(value)) {
         data.origin = _.pick(orig, Object.keys(value));
         data.diff = difference(value, data.origin);
+        if (recordedOrigin) data.origin = recordedOrigin;
       } else {
         data.origin = orig;
       }
@@ -1095,6 +1114,14 @@ class netBot extends ControllerBot {
 
         const orig = await monitorable.loadPolicyAsync();
         await this._precedeRecord(msg.id, orig, value);
+        // a port forward request looks the same added or edited: the forwarder's own match tells
+        if (target === "0.0.0.0" && _.isPlainObject(value.portforward)) {
+          const pf = value.portforward;
+          const PortForward = require('../extension/portforward/portforward.js');
+          const config = await rclient.getAsync('extension.portforward.config').then(JSON.parse).catch(() => null);
+          const found = PortForward.prototype.find.call({ config: config || { maps: [] } }, pf) >= 0;
+          this.noteRequestChange(msg, pf.state === false || pf.state === 0 ? "deleted" : found ? "updated" : "created");
+        }
 
         let skipBgSave = false;
         const valueKeys = Object.keys(value);
@@ -1151,6 +1178,8 @@ class netBot extends ControllerBot {
           return { name }
         }
         log.info("Changing name", host.o.name);
+        // the name the App showed: a discovered one, or the address when there is none
+        await this._precedeRecord(msg.id, { name: host.getReadableName() }, { name });
 
         await host.update({ name }, true, true)
         sem.emitEvent({
@@ -1176,6 +1205,7 @@ class netBot extends ControllerBot {
           throw new Error("invalid tag")
         }
 
+        await this._precedeRecord(msg.id, { name: tag.o.name }, { name });
         const result = await this.tagManager.updateTag(msg.target, name, value.obj);
         log.info(`Updating tag ${msg.target}`, name, value.obj);
         if (!result) {
@@ -1329,10 +1359,13 @@ class netBot extends ControllerBot {
       case "networkConfig": {
         // record preceding config so the change can be traced
         const origConfig = await FireRouter.getConfig();
-        await this._precedeNetworkConfig(msg.id, origConfig, value.config);
-        await FireRouter.setConfig(value.config);
+        const preceded = await this._precedeNetworkConfig(msg.id, origConfig, value.config);
+        const saved = await FireRouter.setConfig(value.config);
         // successfully set config, save config to history
         const latestConfig = await FireRouter.getConfig();
+        // another save may have landed in between, the summary is only for this one
+        if (!_.get(saved, "ncid") || _.get(saved, "ncid") === latestConfig.ncid)
+          await this._noteNetworkChanges(msg.id, preceded, origConfig, latestConfig);
         await FireRouter.saveConfigHistory(latestConfig);
         this._scheduleRedisBackgroundSave();
         if (latestConfig.ncid) return {ncid: latestConfig.ncid};
@@ -2662,6 +2695,8 @@ class netBot extends ControllerBot {
               throw { code: 400, msg: `tag is affiliated to another tag and forceDetach is not specified` };
             }
           }
+          // the group or user as it was, for the history's refs
+          await this._precedeRecord(msg.id, Object.assign({ uid: tag.getUniqueId() }, this.tagManager.getTagRef(tag.getUniqueId())));
           await this.tagManager.removeTag(uid, name);
           return
         }
@@ -2716,6 +2751,12 @@ class netBot extends ControllerBot {
         return
       case "alarm:delete": {
         const alarmIDs = value.alarmIDs;
+        // the alarms as they were, for the history's refs
+        const deleting = _.compact(_.isArray(alarmIDs) ? alarmIDs : [value.alarmID]).map(String);
+        const before = deleting.length ? await am2.idsToAlarmsAsync(deleting, false, false).catch(() => []) : [];
+        const refs = _.compact(before).map(a => Object.assign({ aid: a.aid }, alarmRef(a)));
+        // one alarm as an object, a list as a list, like policy:delete
+        await this._precedeRecord(msg.id, _.isArray(alarmIDs) ? refs : refs[0]);
         if (alarmIDs && _.isArray(alarmIDs)) {
           for (const alarmID of alarmIDs) {
             alarmID && await am2.removeAlarmAsync(alarmID);
@@ -2745,6 +2786,8 @@ class netBot extends ControllerBot {
         } else if (alreadyExists == "duplicated_and_updated") {
           const p = JSON.parse(JSON.stringify(policy))
           p.updated = true // a kind hacky, but works
+          // merged into the existing rule, not a new one
+          this.noteRequestChange(msg, "updated");
           sem.emitEvent({
             type: "Policy:Updated",
             pid: policy.pid,
@@ -2752,6 +2795,7 @@ class netBot extends ControllerBot {
           });
           return p
         } else {
+          this.noteRequestChange(msg, "created");
           this._scheduleRedisBackgroundSave();
           return policy
         }
@@ -2778,7 +2822,9 @@ class netBot extends ControllerBot {
         if (_.isArray(samePolicies) && samePolicies.filter(p => p.pid != pid).length > 0) {
           throw { code: 409, msg: "policy already exists", data: samePolicies[0] }
         } else {
-          await this._precedeRecord(msg.id, oldPolicy, policy);
+          // the whole rule, so the record still names it after the rule is deleted (#11892),
+          // without the raw flow of its last hit
+          await this._precedeRecord(msg.id, oldPolicy, policy, oldPolicy && _.omit(oldPolicy, ALARM_DERIVED_RULE_FIELDS));
           policy.updatedTime = Date.now() / 1000;
           await pm2.updatePolicyAsync(policy)
           const newPolicy = await pm2.getPolicy(pid)
@@ -2830,6 +2876,10 @@ class netBot extends ControllerBot {
             */
         const actions = value.actions;
         if (actions) {
+          // the rules it updates or deletes as they were, as policy:delete records them
+          const pids = _.uniq(_.castArray(actions.update || []).map(p => _.isPlainObject(p) ? p.pid : p)
+            .concat(_.castArray(actions.delete || [])).filter(pid => !_.isNil(pid)).map(String));
+          if (pids.length) await this._precedeRecord(msg.id, _.compact(await Promise.all(pids.map(pid => pm2.getPolicy(pid).catch(() => null)))));
           const result = await pm2.batchPolicy(actions)
           this._scheduleRedisBackgroundSave();
           return result
@@ -3128,6 +3178,8 @@ class netBot extends ControllerBot {
         return result
       }
       case "exception:delete":
+        // the mute as it was, its device and group for the history's refs
+        await this._precedeRecord(msg.id, await em.getException(value.exceptionID).catch(() => null));
         await em.deleteException(value.exceptionID)
         sem.sendEventToOthers({
           type: "ExceptionChange",
@@ -3463,6 +3515,8 @@ class netBot extends ControllerBot {
         if (!_.isString(category) || category.length > 64 || !/^[A-Za-z0-9_-]+$/.test(category)) {
           throw { code: 400, msg: "Invalid category." }
         }
+        // the target list as it was, its name for the history
+        await this._precedeRecord(msg.id, await rclient.hgetallAsync(categoryUpdater._getCustomizedCategoryKey(category)).catch(() => null));
         await categoryUpdater.removeCustomizedCategory(category);
         return
       }
@@ -3474,6 +3528,7 @@ class netBot extends ControllerBot {
       }
       case "removeRuleGroup": {
         const uuid = value.uuid;
+        await this._precedeRecord(msg.id, await rclient.hgetallAsync(pm2._getRuleGroupRedisKey(uuid)).catch(() => null));
         await pm2.deleteRuleGroupRelatedPolicies(uuid);
         await pm2.removeRuleGroup(uuid);
         return
@@ -3641,6 +3696,8 @@ class netBot extends ControllerBot {
         if (settings.pingTestLossRate !== undefined && VPNClient.normalizePingLossRate(settings.pingTestLossRate) !== settings.pingTestLossRate)
           throw { code: 400, msg: "'pingTestLossRate' should be a number between 0 and 99" };
         const vpnClient = await netBotTool.getVPNClient({ type: value.type || "openvpn", profileId });
+        const existed = await vpnClient.constructor.profileExists(profileId).catch(() => null);
+        if (!_.isNil(existed)) this.noteRequestChange(msg, existed ? "updated" : "created");
         await vpnClient.checkAndSaveProfile(value);
         if (settings)
           await vpnClient.saveSettings(settings);
@@ -3657,6 +3714,9 @@ class netBot extends ControllerBot {
         if (status) {
           throw { code: 400, msg: `${type} VPN client ${profileId} is still running` }
         } else {
+          // the profile's name for the history, not its settings
+          const settings = await vpnClient.loadSettings().catch(() => null);
+          await this._precedeRecord(msg.id, _.omitBy({ type, profileId, displayName: _.get(settings, "displayName"), serverBoxName: _.get(settings, "serverBoxName") }, _.isNil));
           await pm2.deleteVpnClientRelatedPolicies(profileId);
           await vpnClient.destroy();
           this._portforward(null, {
@@ -3858,6 +3918,9 @@ class netBot extends ControllerBot {
         log.info('host:delete', hostMac);
         const macExists = await hostTool.macExists(hostMac);
         if (macExists) {
+          // the device as it was, its name for the history
+          const entry = await hostTool.getMACEntry(hostMac).catch(() => null);
+          if (entry) await this._precedeRecord(msg.id, _.omitBy({ mac: hostMac, name: getPreferredName(entry), ipv4Addr: entry.ipv4Addr, macVendor: entry.macVendor }, _.isNil));
           await deviceCleanup.resetDap([hostMac]);
 
           deviceCleanup.deleteHostsRelatedData([hostMac]).catch((err) => {
@@ -4416,6 +4479,13 @@ class netBot extends ControllerBot {
 
           if (appInfo) {
             this.processAppInfo(appInfo)
+          }
+
+          // the legacy tag:remove names the group, its uid is read before the group is gone for the history's objectId
+          const removing = _.get(msg, "data.value");
+          if (eid && msg.id && item === "tag:remove" && _.isPlainObject(removing) && !removing.uid && removing.name) {
+            const tag = this.tagManager.getTagByName(removing.name);
+            if (tag) this.noteRequestRefs(msg, { tag: { [tag.getUniqueId()]: {} } });
           }
 
           switch(rawmsg.message.obj.mtype) {
