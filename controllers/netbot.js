@@ -228,12 +228,19 @@ class netBot extends ControllerBot {
           await sysManager.updateAsync();
 
           // fwapcOps and dapOps are optional; individual .catch(() => null) already absorbs failures.
+          // init is a read path, so only GET reaches the daemons
           const runOps = (ops, getDaemon) => (Array.isArray(ops) ? ops : []).map(async (op) => {
             if (!op || typeof op !== 'object') return;
             const daemon = getDaemon();
             if (!daemon) return;
             const { key, method, path, body } = op;
-            const result = await daemon.apiCall(method || "GET", path, body).catch(() => null);
+            // a non-string method is refused without coercion, so it cannot throw
+            if (method && (typeof method !== 'string' || method.toUpperCase() !== "GET")) {
+              const str = (v) => typeof v === 'string' ? v : typeof v;
+              log.warn("init: rejected non-GET daemon op", str(key), str(method), str(path));
+              return;
+            }
+            const result = await daemon.apiCall("GET", path, body).catch(() => null);
             if (result && result.code == 200)
               json[key] = result.body;
           });
