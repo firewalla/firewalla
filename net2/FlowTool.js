@@ -17,6 +17,7 @@
 const log = require('./logger.js')(__filename);
 
 const rclient = require('../util/redis_manager.js').getRedisClient()
+const flowCodecCompat = require('./FlowCodecCompat');
 
 const util = require('util');
 const networkProfileManager = require('../net2/NetworkProfileManager.js');
@@ -38,6 +39,16 @@ const intelTool = new IntelTool();
 const LOOK_AHEAD_INTERVAL = 3600
 
 class FlowTool extends LogQuery {
+  getLogReadClient() { return require('../util/redis_manager.js').getBufferRedisClient(); }
+
+  stringToJSON(member) {
+    try {
+      return flowCodecCompat.decode(member);
+    } catch (err) {
+      log.debug('Failed to parse log', member);
+      return null;
+    }
+  }
   trimFlow(flow) {
     if(!flow)
       return;
@@ -315,7 +326,7 @@ class FlowTool extends LogQuery {
     const begin = options.begin || end - 3600 * 6; // 6 hours
     const key = this.getLogKey(target, options);
 
-    const results = await rclient.zrangebyscoreAsync([key, begin, end]);
+    const results = await this.getLogReadClient().zrangebyscoreAsync([key, begin, end]);
 
     if(results === null || results.length === 0) {
       return [];
@@ -324,7 +335,7 @@ class FlowTool extends LogQuery {
     const list = results
       .map((jsonString) => {
         try {
-          return JSON.parse(jsonString);
+          return flowCodecCompat.decode(jsonString, true);
         } catch(err) {
           log.error(`Failed to parse json string: ${jsonString}, err: ${err}`);
           return null;
@@ -369,6 +380,12 @@ class FlowTool extends LogQuery {
       return 'flow:conn:system'
   }
 
+  async readFlowRecords(mac, type, start, end) {
+    const key = this.getLogKey(mac, {direction: type});
+    const members = await this.getLogReadClient().zrangebyscoreAsync(key, start, end);
+    return members.map(member => flowCodecCompat.decodeRecord(member));
+  }
+
   addFlow(mac, type, flow) {
     let key = this.getLogKey(mac, {direction: type} );
 
@@ -379,14 +396,18 @@ class FlowTool extends LogQuery {
     return rclient.zaddAsync(key, flow.ts, JSON.stringify(flow));
   }
 
-  removeFlow(mac, type, flow) {
+  // Pass the member returned by readFlowRecords for exact packed/legacy removal.
+  // Without it, retain the legacy object-to-JSON deletion contract.
+  removeFlow(mac, type, flow, member) {
     let key = this.getLogKey(mac, {direction: type} );
 
     if(typeof flow !== 'object') {
       return Promise.reject("Invalid flow type: " + typeof flow);
     }
 
-    return rclient.zremAsync(key, JSON.stringify(flow))
+    if (member !== undefined && !Buffer.isBuffer(member))
+      return Promise.reject(new TypeError('Original flow member must be a Buffer'));
+    return rclient.zremAsync(key, member === undefined ? JSON.stringify(flow) : member);
   }
 
   getDestIP(flow) {
