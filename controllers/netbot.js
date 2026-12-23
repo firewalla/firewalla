@@ -41,6 +41,7 @@ const EptCloudExtension = require('../extension/ept/eptcloud.js');
 
 const HostManager = require('../net2/HostManager.js');
 const Host = require('../net2/Host.js')
+const Monitorable = require('../net2/Monitorable.js');
 const sysManager = require('../net2/SysManager.js');
 const networkTool = require('../net2/NetworkTool.js')();
 const moment = require('moment-timezone/moment-timezone.js');
@@ -1075,6 +1076,15 @@ class netBot extends ControllerBot {
           monitorable = await this.hostManager.getHostAsync(target)
         }
         if (!monitorable) throw new Error(`Unknow target ${target}`)
+
+        // system level policy has a different format and only takes existing profiles
+        if (target !== "0.0.0.0") {
+          const vpnProfileId = _.get(value, ["vpnClient", "profileId"]);
+          // a missing, null or empty profileId means no VPN is selected
+          const isVPNSelected = !_.isNil(vpnProfileId) && vpnProfileId !== "";
+          if (isVPNSelected && !Monitorable.isVPNClientProfileIdValid(vpnProfileId))
+            throw { code: 400, msg: "invalid profileId" };
+        }
 
         const orig = await monitorable.loadPolicyAsync();
         await this._precedeRecord(msg.id, orig, value);
