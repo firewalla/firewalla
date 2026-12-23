@@ -217,6 +217,8 @@ class IdentityManager {
             if (f.isMain() && sysManager.isIptablesReady()) {
               const identities = this.allIdentities[ns] || {};
               for (const uid of Object.keys(identities)) {
+                // an add to a set that is not created yet is dropped, and updateIPs() will not add it again
+                await this.nsClassMap[ns].ensureCreateEnforcementEnv(uid);
                 const ips = Object.keys(this.ipUidMap[ns]).filter(ip => this.ipUidMap[ns][ip] === uid);
                 identities[uid] && await identities[uid].updateIPs(ips);
               }
