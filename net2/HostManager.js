@@ -1660,6 +1660,7 @@ module.exports = class HostManager extends Monitorable {
     else
       timeUsageApps = _.intersection(timeUsageApps, supportedApps);
 
+    const appTimeTags = [];
     await asyncNative.eachLimit(Object.keys(tags), 50, async uid => {
       const tag = tags[uid];
       const type = tag.type || Constants.TAG_TYPE_GROUP;
@@ -1669,23 +1670,27 @@ module.exports = class HostManager extends Monitorable {
         if (!json[initDataKey])
           json[initDataKey] = {};
         json[initDataKey][uid] = Object.assign({}, tag);
-        if (needAppTimeInInitData) {
-          // today's app time usage on this tag
-          const begin = (timezone ? moment().tz(timezone) : moment()).startOf("day").unix();
-          const end = begin + 86400;
-          const statsPromises = [
-            TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, timeUsageApps, begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals),
-          ];
-          statsPromises.push(TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, ["internet"], begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals));
-
-          const [{appTimeUsage, appTimeUsageTotal, categoryTimeUsage}, internetStats] = await Promise.all(statsPromises);
-
-          json[initDataKey][uid].appTimeUsageToday = appTimeUsage;
-          json[initDataKey][uid].appTimeUsageTotalToday = appTimeUsageTotal;
-          json[initDataKey][uid].categoryTimeUsageToday = categoryTimeUsage;
-          json[initDataKey][uid].internetTimeUsageToday = _.get(internetStats, ["appTimeUsage", "internet"]);
-        }
+        if (needAppTimeInInitData)
+          appTimeTags.push({uid, initDataKey});
       }
+    })
+
+    // today's app time usage on these tags
+    const begin = (timezone ? moment().tz(timezone) : moment()).startOf("day").unix();
+    const end = begin + 86400;
+    // a tag may need thousands of redis reads, the limit bounds how many replies are held in memory at once
+    await asyncNative.eachLimit(appTimeTags, 5, async ({uid, initDataKey}) => {
+      const statsPromises = [
+        TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, timeUsageApps, begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals),
+      ];
+      statsPromises.push(TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, ["internet"], begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals));
+
+      const [{appTimeUsage, appTimeUsageTotal, categoryTimeUsage}, internetStats] = await Promise.all(statsPromises);
+
+      json[initDataKey][uid].appTimeUsageToday = appTimeUsage;
+      json[initDataKey][uid].appTimeUsageTotalToday = appTimeUsageTotal;
+      json[initDataKey][uid].categoryTimeUsageToday = categoryTimeUsage;
+      json[initDataKey][uid].internetTimeUsageToday = _.get(internetStats, ["appTimeUsage", "internet"]);
     })
   }
 
