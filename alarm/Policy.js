@@ -30,7 +30,8 @@ const _ = require('lodash');
 const flat = require('flat');
 const iptool = require('ip');
 const Constants = require('../net2/Constants.js');
-const { hasControlChar, isRuleIdValid } = require('../util/util.js');
+const { hasControlChar, isRuleIdValid, isRuleMatchValueValid, isRuleProtocolValid,
+  isDscpClassValid } = require('../util/util.js');
 const POLICY_MIN_EXPIRE_TIME = 60 // if policy is going to expire in 60 seconds, don't bother to enforce it.
 
 function arraysEqual(a, b) {
@@ -151,9 +152,9 @@ class Policy {
     if (hasControlChar(this))
       throw new Error(`Invalid control character in policy id: ${this.pid}`);
 
-    const invalidIdField = Policy.invalidIdField(this);
-    if (invalidIdField)
-      throw new Error(`Invalid ${invalidIdField} in policy id: ${this.pid}`);
+    const invalidField = Policy.invalidIdField(this) || Policy.invalidMatchField(this);
+    if (invalidField)
+      throw new Error(`Invalid ${invalidField} in policy id: ${this.pid}`);
 
     if (this.target && this.type) {
       switch (this.type) {
@@ -845,6 +846,22 @@ class Policy {
       && (!_.isObject(policy.disturbMethod)
         || Object.keys(policy.disturbMethod).some(k => !Policy.DISTURB_METHOD_KEYS.includes(k))))
       return "disturbMethod";
+    return null;
+  }
+
+  // Returns the name of the first rule field that holds something its iptables option cannot,
+  // or null. These are not names of things on the box, so invalidIdField leaves them alone, but
+  // manipulateFiveTupleRule and the SNAT target put them on the same command line, unquoted, and
+  // Iptables.Rule.exec runs that line through bash
+  static invalidMatchField(policy) {
+    const bad = (value, valid) => !_.isNil(value) && value !== "" && !valid(value);
+
+    if (bad(policy.protocol, isRuleProtocolValid)) return "protocol";
+    if (bad(policy.dscpClass, isDscpClassValid)) return "dscpClass";
+    // --ctorigdst, --ctorigdstport and SNAT --to-source
+    for (const field of ["origDst", "origDport", "snatIP"]) {
+      if (bad(policy[field], isRuleMatchValueValid)) return field;
+    }
     return null;
   }
 
