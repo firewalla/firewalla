@@ -30,6 +30,7 @@ const VirtWanGroup = require('../net2/VirtWanGroup.js');
 const virtWanGroupManager = require('../net2/VirtWanGroupManager.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const vpnClientEnforcer = require('../extension/vpnclient/VPNClientEnforcer.js');
+const scheduler = require('../util/scheduler.js');
 const { DEFAULT_TIMEOUT: DIG_TIMEOUT, DEFAULT_TRIES: DIG_TRIES } = require('../util/DNSUpstreamHealthCheck.js');
 const Ipset = require('../net2/Ipset.js');
 const fc = require('../net2/config.js');
@@ -1159,6 +1160,14 @@ describe('Test vpnClient internet probes', function() {
   });
 
   describe('proxy clients', () => {
+    const realDelay = scheduler.delay;
+    let events; // requests and the waits between them, in order
+    beforeEach(() => {
+      events = [];
+      scheduler.delay = async(ms) => { events.push(ms); };
+    });
+    afterEach(() => { scheduler.delay = realDelay; });
+
     it('should keep their own check instead of the ping stage', () => {
       for (const c of [GostDockerClient, HysteriaDockerClient])
         expect(c.prototype._checkInternetAvailability).to.not.equal(VPNClient.prototype._checkInternetAvailability);
@@ -1171,6 +1180,7 @@ describe('Test vpnClient internet probes', function() {
       client.calls = [];
       client._execWithClientMark = async(args, options) => {
         client.calls.push({ args, options });
+        events.push('curl');
         if (!answers(client.calls.length, args[args.length - 1].slice('https://'.length)))
           throw new Error('curl failed');
       };
@@ -1187,23 +1197,23 @@ describe('Test vpnClient internet probes', function() {
         const client = curlStub(() => true, { pingTestLossRate: 99 }, c);
         expect(await client._checkInternetAvailability()).to.equal(true);
         expect(client.calls).to.eql([{
-          args: ['curl', '-m', '3', '-s', '-o', '/dev/null', 'https://1.1.1.1'],
-          options: { timeout: 5000, killSignal: 'SIGKILL' }
+          args: ['curl', '-m', '5', '-s', '-o', '/dev/null', 'https://1.1.1.1'],
+          options: { timeout: 6000, killSignal: 'SIGKILL' }
         }]);
       }
     });
 
     it('should stop as soon as the verdict is settled', async() => {
       // [loss rate, requests of a healthy tunnel, requests of a dead one]
-      for (const [rate, healthy, dead] of [[undefined, 4, 5], [30, 6, 3], [0, 8, 1], [99, 1, 8]]) {
+      for (const [rate, healthy, dead] of [[undefined, 2, 3], [30, 3, 2], [0, 4, 1], [99, 1, 4]]) {
         expect(await run(() => true, rate), `healthy at ${rate}`).to.eql([true, healthy]);
         expect(await run(() => false, rate), `dead at ${rate}`).to.eql([false, dead]);
       }
     });
 
     it('should fail once more requests fail than the loss rate allows', async() => {
-      // [loss rate, failures out of 8 that still pass]
-      for (const [rate, allowed] of [[30, 2], [50, 4]]) {
+      // [loss rate, failures out of 4 that still pass]
+      for (const [rate, allowed] of [[30, 1], [50, 2]]) {
         expect((await run(n => n > allowed, rate))[0], `${allowed} failed at ${rate}`).to.equal(true);
         expect((await run(n => n > allowed + 1, rate))[0], `${allowed + 1} failed at ${rate}`).to.equal(false);
       }
@@ -1220,41 +1230,25 @@ describe('Test vpnClient internet probes', function() {
       }
     });
 
+    it('should wait 1s between requests, and not before the first or after the last', async() => {
+      expect(await run(() => false, 99)).to.eql([false, 4]);
+      expect(events).to.eql(['curl', 1000, 'curl', 1000, 'curl', 1000, 'curl']);
+      events = [];
+      expect(await run(() => true, 99)).to.eql([true, 1]);
+      expect(events).to.eql(['curl']);
+    });
+
     it('should stay on the target that answered, and move on when it fails', async() => {
       const client = curlStub((n, ip) => ip !== '1.1.1.1');
       expect(await client._checkInternetAvailability()).to.equal(true);
-      expect(ips(client)).to.eql(['1.1.1.1', '8.8.8.8', '8.8.8.8', '8.8.8.8', '8.8.8.8']);
+      expect(ips(client)).to.eql(['1.1.1.1', '8.8.8.8', '8.8.8.8']);
       client.calls = [];
       await client._checkInternetAvailability();
-      expect(ips(client)).to.eql(['8.8.8.8', '8.8.8.8', '8.8.8.8', '8.8.8.8']);
+      expect(ips(client)).to.eql(['8.8.8.8', '8.8.8.8']);
 
-      const dead = curlStub(() => false);
+      const dead = curlStub(() => false, { pingTestLossRate: 99 });
       await dead._checkInternetAvailability();
-      expect(ips(dead)).to.eql(['1.1.1.1', '8.8.8.8', '9.9.9.9', '1.1.1.1', '8.8.8.8']);
-    });
-
-    describe('out of round time', () => {
-      const realNow = Date.now;
-      afterEach(() => { Date.now = realNow; });
-
-      // each request takes `ms` of a stubbed clock
-      async function timed(ms, answers, pingTestLossRate) {
-        let now = 0;
-        Date.now = () => now;
-        const client = curlStub(n => { now += ms; return answers(n); }, { pingTestLossRate });
-        return [await client._checkInternetAvailability(), client.calls.map(call => call.options.timeout)];
-      }
-
-      it('should be down when nothing answered', async() => {
-        // the 7th would have 1.8s left, and the last one only gets what is left of the round
-        expect(await timed(4200, () => false, 99)).to.eql([false, [5000, 5000, 5000, 5000, 5000, 5000]]);
-        expect(await timed(3500, () => false, 99)).to.eql([false, [5000, 5000, 5000, 5000, 5000, 5000, 5000]]);
-        expect(await timed(5800, () => false, 99)).to.eql([false, [5000, 5000, 5000, 5000, 3800]]);
-      });
-
-      it('should not tell when something answered but not enough yet', async() => {
-        expect((await timed(10000, n => n === 1))[0]).to.equal(null);
-      });
+      expect(ips(dead)).to.eql(['1.1.1.1', '8.8.8.8', '9.9.9.9', '1.1.1.1']);
     });
   });
 });

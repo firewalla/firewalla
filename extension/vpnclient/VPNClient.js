@@ -53,10 +53,10 @@ const INTERNET_TEST_IPS = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 const PING_TEST_MAX_COUNT = 8;
 const START_PING_TEST_COUNT = 3; // the check after a start only has to tell a tunnel that works from one that does not
 const PING_TEST_TIMEOUT = 12000;
-const CURL_TEST_MAX_TIME = 3; // seconds
-// curl gives up after -m by itself, this only ends a wrapper that hangs
-const CURL_TEST_TIMEOUT = 5000;
-const CURL_ROUND_TIMEOUT = 27000; // all requests of a round, inside the 30s check interval with room for the link checks
+const CURL_TEST_COUNT = 4;
+const CURL_TEST_INTERVAL = 1000;
+// curl gives up after -m 5 by itself, this only ends a wrapper that hangs
+const CURL_TEST_TIMEOUT = 6000;
 // a dig that gets no reply ends by itself after DIG_TRIES x DIG_TIMEOUT seconds with exit 9, the kill only has to come after that
 const DNS_TEST_TIMEOUT = (DIG_TIMEOUT * DIG_TRIES + 4) * 1000;
 const DEFAULT_DNS_TEST_DOMAIN = "github.com";
@@ -1595,19 +1595,18 @@ class VPNClient {
 
   // the ping loss rate applied to failed requests. requests go one at a time and stop once the verdict is settled
   async _checkInternetByCurl(quick = false) {
-    const total = quick ? START_PING_TEST_COUNT : PING_TEST_MAX_COUNT;
+    // worst case 4 x 6s + 3 x 1s = 27s, inside the 30s check interval
+    const total = quick ? START_PING_TEST_COUNT : CURL_TEST_COUNT;
     const rate = VPNClient.normalizePingLossRate(this.settings.pingTestLossRate);
     const passes = successCount => VPNClient._pingVerdict([{ totalCount: total, successCount }], rate);
     const start = Date.now();
-    let succeeded = 0, failed = 0, outOfTime = false;
+    let succeeded = 0, failed = 0;
     while (!passes(succeeded) && passes(total - failed)) {
-      const left = start + CURL_ROUND_TIMEOUT - Date.now();
-      outOfTime = left < CURL_TEST_MAX_TIME * 1000;
-      if (outOfTime)
-        break;
+      if (succeeded + failed > 0)
+        await scheduler.delay(CURL_TEST_INTERVAL);
       // stays on the target that answered last, so one unreachable target costs one request and not one per round
       const target = this._curlTargetIndex || 0;
-      const ok = await this._execWithClientMark(['curl', '-m', String(CURL_TEST_MAX_TIME), '-s', '-o', '/dev/null', `https://${INTERNET_TEST_IPS[target]}`], { timeout: Math.min(CURL_TEST_TIMEOUT, left), killSignal: 'SIGKILL' }).then(() => true).catch((err) => false);
+      const ok = await this._execWithClientMark(['curl', '-m', '5', '-s', '-o', '/dev/null', `https://${INTERNET_TEST_IPS[target]}`], { timeout: CURL_TEST_TIMEOUT, killSignal: 'SIGKILL' }).then(() => true).catch((err) => false);
       if (ok) {
         succeeded++;
       } else {
@@ -1615,8 +1614,7 @@ class VPNClient {
         this._curlTargetIndex = (target + 1) % INTERNET_TEST_IPS.length;
       }
     }
-    // out of time: down if nothing answered at all, unknown if something did
-    const verdict = outOfTime && succeeded ? null : passes(succeeded);
+    const verdict = passes(succeeded);
     log.verbose(`VPN client ${this.profileId} curl tests ${succeeded}/${succeeded + failed} passed of ${total}, max loss ${rate}%, ${Date.now() - start}ms, verdict ${verdict}`);
     return verdict;
   }
