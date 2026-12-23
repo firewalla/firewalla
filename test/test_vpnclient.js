@@ -1080,6 +1080,17 @@ describe('Test vpnClient DNS server and routed subnet filters', function() {
 
   describe('getSubnetsWithoutConflict', () => {
     const client = newStubClient();
+    const sysManager = require('../net2/SysManager.js');
+    let savedGetLogicInterfaces;
+
+    // only the filter is under test here, so keep the box's own networks out of the conflict check
+    before(() => {
+      savedGetLogicInterfaces = sysManager.getLogicInterfaces;
+      sysManager.getLogicInterfaces = () => [];
+    });
+    after(() => {
+      sysManager.getLogicInterfaces = savedGetLogicInterfaces;
+    });
 
     it('should drop subnets that are not exactly an address and a prefix length', () => {
       expect(client.getSubnetsWithoutConflict([
@@ -1089,8 +1100,8 @@ describe('Test vpnClient DNS server and routed subnet filters', function() {
     });
 
     it('should keep well-formed IPv4 and IPv6 subnets', () => {
-      expect(client.getSubnetsWithoutConflict(['10.99.0.0/16', '2001:db8:99::/48', '0.0.0.0/0', '::/0']))
-        .to.include.members(['10.99.0.0/16', '2001:db8:99::/48']);
+      expect(client.getSubnetsWithoutConflict(['10.99.0.0/16', '2001:db8:99::/48']))
+        .to.eql(['10.99.0.0/16', '2001:db8:99::/48']);
     });
   });
 });
