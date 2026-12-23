@@ -23,9 +23,15 @@ const MonitorablePolicyPlugin = require('./MonitorablePolicyPlugin.js')
 const NetworkProfile = require('../net2/NetworkProfile.js')
 const { Rule } = require('../net2/Iptables.js');
 const Constant = require('../net2/Constants.js')
+const extensionManager = require('./ExtensionManager.js')
+const sem = require('./SensorEventManager.js').getInstance()
+const { isLocalDomainSuffixValid } = require('../util/util.js')
+const { UpdateJob } = require('../util/scheduler.js')
 
 const execAsync = require('child-process-promise').exec
 const fs = require('fs')
+const net = require('net')
+const _ = require('lodash')
 const fsp = fs.promises
 
 const ipset = require('../net2/Ipset.js');
@@ -58,8 +64,7 @@ const UNSYNCED_LOG_DELAY = 10 * 60 * 1000
 const HOLD_CHECK_INTERVAL = 60 * 60
 // chrony_nts.sh hold-expired: 0 expired, this when it has not (or there is no hold), anything else is a failed run
 const HOLD_NOT_EXPIRED = 3
-// chrony polls a settled source about every 17 minutes, so the selected source cannot change faster than this
-const TIME_SOURCE_INTERVAL = 30 * 60
+const MAX_CUSTOM_SERVERS = 4
 
 
 class NTPRedirectPlugin extends MonitorablePolicyPlugin {
@@ -97,13 +102,12 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
     this.localServerStatus = true
     this.runDone = false
-    this.ensuring = false
+    this.applyJob = new UpdateJob(this.applyServerList.bind(this))
     this.holdCheckedAt = null
     this.chronySince = 0
     this.unsyncedChecked = false
-    // null until chrony has had a selected source since this process started, checked on every job until then
-    this.timeSourceCheckedAt = null
-    this.timeSourceKnown = false
+    // the selected source authdata was last read for, null to read it again
+    this.checkedSource = null
   }
 
   async run() {
@@ -122,25 +126,103 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     await this.prepareConfig(service);
     await this.restartService(service);
 
-    await this.writeServerListSafe();
+    await this.applyJob.exec();
     sclient.on('message', (channel) => {
       if (channel === 'config:updated')
-        this.writeServerListSafe();
+        this.applyJob.exec();
     });
     sclient.subscribe('config:updated');
+    sem.on('NTP_SERVERS_REFRESH', () => this.applyJob.exec());
     this.runDone = true
+  }
+
+  async apiRun() {
+    extensionManager.onSet('ntpServers', async (msg, data) => {
+      const stored = await NTPRedirectPlugin.getSettings()
+      try { await extensionManager._precedeRecord(msg.id, { origin: stored }) } catch (err) { }
+      const settings = NTPRedirectPlugin.mergeSettings(stored, data, fc.getConfig())
+      await rclient.setAsync(Constant.REDIS_KEY_NTP_SERVERS, JSON.stringify(settings))
+      sem.sendEventToFireMain({ type: 'NTP_SERVERS_REFRESH' })
+    })
+  }
+
+  static async getSettings() {
+    const raw = await rclient.getAsync(Constant.REDIS_KEY_NTP_SERVERS)
+    let stored = null
+    // an unreadable value must not fail app init, which carries these
+    try { stored = JSON.parse(raw) } catch (err) { log.error('Invalid NTP server settings', err.message) }
+    return {
+      nts: Object.assign({ mode: 'default', servers: [] }, stored && stored.nts),
+      ntp: Object.assign({ mode: 'default', servers: [] }, stored && stored.ntp)
+    }
+  }
+
+  static defaultServers(config) {
+    return { nts: _.get(config, 'nts.servers') || [], ntp: _.get(config, 'ntp.servers') || [] }
+  }
+
+  // in the shape of servers.json, which chrony_nts.sh reads: servers is NTS, plain is NTP
+  static effectiveServers(settings, config) {
+    const defaults = NTPRedirectPlugin.defaultServers(config)
+    const pick = type => settings[type].mode === 'custom' ? settings[type].servers : defaults[type]
+    return { servers: pick('nts'), plain: pick('ntp') }
+  }
+
+  static async getNtpConfig() {
+    const settings = await NTPRedirectPlugin.getSettings()
+    const defaults = NTPRedirectPlugin.defaultServers(fc.getConfig())
+    for (const type of ['nts', 'ntp'])
+      settings[type].defaultServers = defaults[type]
+    return settings
+  }
+
+  // chrony_nts.sh drops what does not match this pattern; an all-digit last label is an IP, well formed or not
+  static isServerName(name) {
+    return _.isString(name) && /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(name) &&
+      isLocalDomainSuffixValid(name) && !/(^|\.)\d+$/.test(name)
+  }
+
+  // a partial change on top of the stored settings; throws 400, so nothing invalid is ever stored
+  static mergeSettings(stored, change, config) {
+    const reject = (msg) => { throw { code: 400, msg } }
+    if (!_.isPlainObject(change)) reject('value should be an object')
+    const settings = { nts: Object.assign({}, stored.nts), ntp: Object.assign({}, stored.ntp) }
+    for (const [type, list] of Object.entries(change)) {
+      if (type !== 'nts' && type !== 'ntp') reject(`unknown field ${type}`)
+      if (!_.isPlainObject(list)) reject(`${type} should be an object`)
+      for (const [key, value] of Object.entries(list)) {
+        // the app may send back what init gave it
+        if (key === 'defaultServers') continue
+        if (key === 'mode') {
+          if (value !== 'default' && value !== 'custom') reject(`${type}.mode should be default or custom`)
+        } else if (key === 'servers') {
+          if (!Array.isArray(value) || value.length > MAX_CUSTOM_SERVERS)
+            reject(`${type}.servers should be an array of at most ${MAX_CUSTOM_SERVERS} servers`)
+          const valid = s => NTPRedirectPlugin.isServerName(s) || type === 'ntp' && _.isString(s) && net.isIPv4(s)
+          if (!value.every(valid))
+            reject(`${type}.servers should only hold host names${type === 'ntp' ? ' or IPv4 addresses' : ''}`)
+        } else
+          reject(`unknown field ${type}.${key}`)
+        settings[type][key] = value
+      }
+    }
+    const effective = NTPRedirectPlugin.effectiveServers(settings, config)
+    if (!effective.servers.length && !effective.plain.length) reject('at least one NTS or NTP server is required')
+    return settings
   }
 
   // chrony_nts.sh cannot read the aggregated config, so hand it the list and let it re-render through pending
   async writeServerList() {
-    const nts = fc.getConfig().ntp && fc.getConfig().ntp.nts || {};
-    const content = JSON.stringify({ servers: nts.servers || [], plain: nts.plain || [] });
+    const settings = await NTPRedirectPlugin.getSettings();
+    const content = JSON.stringify(NTPRedirectPlugin.effectiveServers(settings, fc.getConfig()));
     if (content === this.serverListWritten) return
     const current = await fsp.readFile(CHRONY_SERVERS, 'utf8').catch(() => null);
     if (current !== content) {
       await fsp.writeFile(`${CHRONY_SERVERS}.tmp`, content);
       await fsp.rename(`${CHRONY_SERVERS}.tmp`, CHRONY_SERVERS);
       await fsp.writeFile(CHRONY_PENDING, '');
+      // nothing has synced from the new lists yet, updateTimeSource fills these in once a source is selected
+      await this.saveTimeSource('ntp', '')
       log.info('NTP server list updated', content);
     }
     this.serverListWritten = content
@@ -150,6 +232,16 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
   // change retries, as the failed content is not remembered in serverListWritten
   async writeServerListSafe() {
     await this.writeServerList().catch((err) => log.error('Failed to write NTP server list', err.message));
+  }
+
+  // the one path that writes the list and runs ensure; UpdateJob runs one at a time, so a list is never written
+  // between ensure reading it and ensure dropping pending
+  async applyServerList() {
+    await this.writeServerListSafe()
+    await this.ensureIfPending()
+    // not while ensure is yet to run or to succeed: the daemon may still be on an older list
+    if (this.runDone && !fs.existsSync(CHRONY_PENDING))
+      await this.updateTimeSource(platform.getNtpServiceName()).catch(err => log.warn('Failed to update time source', err.message))
   }
 
   // ensure drops pending while a hold exists, so nothing else would look at the hold again before the next boot or
@@ -171,16 +263,14 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
 
   // asset installs and server list changes set pending; ensure is serialised with the daemon restarts here by the lock
   async ensureIfPending() {
-    if (!this.runDone || this.ensuring || !fs.existsSync(CHRONY_PENDING)) return
-    this.ensuring = true
+    if (!this.runDone || !fs.existsSync(CHRONY_PENDING)) return
     try {
       log.info('Running chrony_nts.sh ensure');
       await execAsync(`sudo ${CHRONY_NTS_SH} ensure`, { timeout: 120000 });
     } catch (err) {
       log.warn('chrony_nts.sh ensure failed', err.message);
-    } finally {
-      this.ensuring = false
     }
+    this.checkedSource = null
   }
 
   // not synced is no reason to leave chrony, local stratum 10 keeps LAN clients served; only leave a trace once
@@ -197,29 +287,32 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
       log.info('chrony not synchronised to any upstream 10 minutes after it took over');
   }
 
-  // the app shows whether the box takes its time over NTS; no selected source (not synced yet) keeps the last value
+  // the app shows whether the box takes its time over NTS and which server it last synced from; no selected
+  // source (not synced yet, or the network is down) keeps both
   async updateTimeSource(service) {
-    // process.uptime() and not Date.now(): a clock set back must not stall the check
-    if (this.timeSourceKnown && process.uptime() - this.timeSourceCheckedAt < TIME_SOURCE_INTERVAL) return
-    this.timeSourceCheckedAt = process.uptime()
-    let value = 'ntp'
-    if (service === NTP_SVC_CHRONY) {
-      // chronyc failing (daemon down) means chrony is not what keeps the time, so plain ntp
-      const sources = await execAsync('chronyc -c sources', { timeout: 10000 }).then(r => r.stdout, () => null)
-      if (sources !== null) {
-        const selected = NTPRedirectPlugin.selectedSource(sources)
-        if (!selected) return
-        // authdata needs root on the system chrony, which runs as _chrony; a failure here must not pass as "ntp"
-        const auth = await execAsync('sudo -n chronyc -c authdata', { timeout: 10000 }).then(r => r.stdout, (err) => {
-          log.warn('chronyc authdata failed', err.message)
-          return null
-        })
-        if (auth === null) return
-        value = NTPRedirectPlugin.sourceIsNts(auth, selected) ? 'nts' : 'ntp'
-      }
-    }
-    await rclient.setAsync(Constant.REDIS_KEY_NTP_TIME_SOURCE, value)
-    this.timeSourceKnown = true
+    // chronyc failing (daemon down) means chrony is not what keeps the time, so plain ntp
+    const sources = service !== NTP_SVC_CHRONY ? null :
+      await execAsync('chronyc -c sources', { timeout: 10000 }).then(r => r.stdout, () => null)
+    if (sources === null) return this.saveTimeSource('ntp', '')
+    const selected = NTPRedirectPlugin.selectedSource(sources)
+    if (!selected || selected === this.checkedSource) return
+    // authdata needs root on the system chrony, which runs as _chrony; a failure here must not pass as "ntp"
+    const auth = await execAsync('sudo -n chronyc -c authdata', { timeout: 10000 }).then(r => r.stdout, (err) => {
+      log.warn('chronyc authdata failed', err.message)
+      return null
+    })
+    if (auth === null) return
+    // the configured name, or the address of a DHCP-learned source; a failure keeps the last one and asks again
+    const name = await execAsync(`chronyc -c sourcename ${selected}`, { timeout: 10000 }).then(r => r.stdout.trim(), () => null)
+    await this.saveTimeSource(NTPRedirectPlugin.sourceIsNts(auth, selected) ? 'nts' : 'ntp', name)
+    if (name !== null) this.checkedSource = selected
+  }
+
+  // name null leaves the stored one
+  async saveTimeSource(timeSource, name) {
+    this.checkedSource = null
+    await rclient.setAsync(Constant.REDIS_KEY_NTP_TIME_SOURCE, timeSource)
+    if (name !== null) await rclient.setAsync(Constant.REDIS_KEY_NTP_LAST_SYNCED_FROM, name)
   }
 
   // csv of chronyc sources: mode,state,address,...; state * is the source chrony is synchronised to
@@ -385,10 +478,9 @@ class NTPRedirectPlugin extends MonitorablePolicyPlugin {
     super.job()
 
     await this.expireHold();
-    await this.ensureIfPending();
+    await this.applyJob.exec();
     const service = platform.getNtpServiceName();
     await this.logIfUnsynced(service);
-    await this.updateTimeSource(service).catch(err => log.warn('Failed to update time source', err.message));
 
     if (!fc.isFeatureOn(this.config.featureName)) return
 

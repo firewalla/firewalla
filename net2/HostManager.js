@@ -801,7 +801,8 @@ module.exports = class HostManager extends Monitorable {
       localServerStatus: fc.isFeatureOn('ntp_redirect') ?
         Number(await rclient.getAsync(Constants.REDIS_KEY_NTP_SERVER_STATUS)) : null,
       // updated by NTPRedirectPlugin whether or not ntp_redirect is on
-      timeSource: await rclient.getAsync(Constants.REDIS_KEY_NTP_TIME_SOURCE) || null
+      timeSource: await rclient.getAsync(Constants.REDIS_KEY_NTP_TIME_SOURCE) || null,
+      lastSyncedFrom: await rclient.getAsync(Constants.REDIS_KEY_NTP_LAST_SYNCED_FROM) || null
     }
 
     json.extension = extdata;
@@ -813,6 +814,11 @@ module.exports = class HostManager extends Monitorable {
     const customizedServers = await dc.getCustomizedServers();
     const allServers = await dc.getAllServerNames();
     json.dohConfig = Object.assign(await dc.getSettings(), {selectedServers, allServers, customizedServers});
+  }
+
+  async ntpConfigDataForInit(json) {
+    const NTPRedirectPlugin = require('../sensor/NTPRedirectPlugin.js');
+    json.ntpConfig = await NTPRedirectPlugin.getNtpConfig();
   }
 
   async unboundConfigDataForInit(json) {
@@ -1306,6 +1312,8 @@ module.exports = class HostManager extends Monitorable {
     if (json.ssh) delete json.ssh
     if (json.remoteSupportConnID) delete json.remoteSupportConnID;
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
+    // names a server the user may have typed in
+    _.unset(json, 'extension.ntp.lastSyncedFrom');
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
     // freeradius server, client and user secrets; the mspd token saved at onboarding
@@ -1792,6 +1800,7 @@ module.exports = class HostManager extends Monitorable {
       this.last60MinStatsForInit(json, null, options.tsMetrics, options),
       this.extensionDataForInit(json),
       this.dohConfigDataForInit(json),
+      this.ntpConfigDataForInit(json),
       this.unboundConfigDataForInit(json),
       this.safeSearchConfigDataForInit(json),
       this.last30daysStatsForInit(json, null, options.tsMetrics, options),

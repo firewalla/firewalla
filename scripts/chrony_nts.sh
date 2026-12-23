@@ -95,7 +95,7 @@ hosts() {
 render() {
   local out=$1 list state h
   # servers.json is written by FireMain; at early boot it may not exist yet
-  list=$(jq -ce 'select(type == "object")' "$SERVERS" 2>/dev/null) || list=$(jq -c '.ntp.nts // {}' "$DEFAULTS")
+  list=$(jq -ce 'select(type == "object")' "$SERVERS" 2>/dev/null) || list=$(jq -c '{servers: (.nts.servers // []), plain: (.ntp.servers // [])}' "$DEFAULTS")
   # the system unit runs chronyd as _chrony with a read-only /home, so its state stays in /var/lib/chrony
   if system_chrony; then state=/var/lib/chrony; else state=$DIR; fi
   {
