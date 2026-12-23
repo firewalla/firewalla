@@ -234,8 +234,10 @@ class netBot extends ControllerBot {
             const daemon = getDaemon();
             if (!daemon) return;
             const { key, method, path, body } = op;
-            if (String(method || "GET").toUpperCase() !== "GET") {
-              log.warn("init: rejected non-GET daemon op", key, method, path);
+            // a non-string method is refused without coercion, so it cannot throw
+            if (method && (typeof method !== 'string' || method.toUpperCase() !== "GET")) {
+              const str = (v) => typeof v === 'string' ? v : typeof v;
+              log.warn("init: rejected non-GET daemon op", str(key), str(method), str(path));
               return;
             }
             const result = await daemon.apiCall("GET", path, body).catch(() => null);
