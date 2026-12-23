@@ -88,16 +88,6 @@ function get_node_bin_path {
   node_bin_or_default /home/pi/.nvm/versions/node/v12.14.0/bin/node
 }
 
-function unsignedModuleAllowed {
-  if [[ $(cat /sys/module/module/parameters/sig_enforce 2>/dev/null) == "Y" ]]; then
-    return 1
-  fi
-  if grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
-    return 1
-  fi
-  return 0
-}
-
 function qdiscPinningDevices {
   local qdisc_kind=$1
   tc qdisc show | awk -v kind="$qdisc_kind" '$2 == kind { for (i = 3; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u
@@ -106,24 +96,6 @@ function qdiscPinningDevices {
 function rootQdiscHandle {
   local dev=$1
   tc qdisc show dev "$dev" | awk '$4 == "root" { print $3; exit }'
-}
-
-function swapQdiscModule {
-  local module_name=$1
-  local dst_path=$2
-  if ! sudo rmmod "$module_name"; then
-    return 1
-  fi
-  if sudo modprobe "$module_name"; then
-    sudo "$TLS_MODULE_ID_SCRIPT" same "$module_name" "$dst_path"
-    return $?
-  fi
-  echo "Failed to load new $module_name, fall back to the original one"
-  if [[ -f ${dst_path}.orig ]]; then
-    sudo cp "${dst_path}.orig" "$dst_path"
-  fi
-  sudo modprobe "$module_name"
-  return 1
 }
 
 function reloadQdiscModule {
@@ -157,7 +129,7 @@ function reloadQdiscModule {
   for dev in "${default_root_devices[@]}"; do
     sudo tc qdisc replace dev "$dev" root pfifo_fast
   done
-  swapQdiscModule "$module_name" "$dst_path"
+  swapKernelModule "$module_name" "$dst_path"
   local result=$?
   for dev in "${default_root_devices[@]}"; do
     sudo tc qdisc del dev "$dev" root
