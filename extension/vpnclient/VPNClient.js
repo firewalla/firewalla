@@ -1593,7 +1593,8 @@ class VPNClient {
     return execFile('sudo', [`${f.getFirewallaHome()}/scripts/test_wan.sh`, this.getInterfaceName(), ...args], options);
   }
 
-  // the ping loss rate applied to failed requests. requests go one at a time and stop once the verdict is settled
+  // a first request that answers passes the round. once one fails, the ping loss rate applies to the failed
+  // requests, sent one at a time until the verdict is settled
   async _checkInternetByCurl(quick = false) {
     // worst case 4 x 6s + 3 x 1s = 27s, inside the 30s check interval
     const total = quick ? START_PING_TEST_COUNT : CURL_TEST_COUNT;
@@ -1609,12 +1610,14 @@ class VPNClient {
       const ok = await this._execWithClientMark(['curl', '-m', '5', '-s', '-o', '/dev/null', `https://${INTERNET_TEST_IPS[target]}`], { timeout: CURL_TEST_TIMEOUT, killSignal: 'SIGKILL' }).then(() => true).catch((err) => false);
       if (ok) {
         succeeded++;
+        if (!failed)
+          break;
       } else {
         failed++;
         this._curlTargetIndex = (target + 1) % INTERNET_TEST_IPS.length;
       }
     }
-    const verdict = passes(succeeded);
+    const verdict = !failed || passes(succeeded);
     log.verbose(`VPN client ${this.profileId} curl tests ${succeeded}/${succeeded + failed} passed of ${total}, max loss ${rate}%, ${Date.now() - start}ms, verdict ${verdict}`);
     return verdict;
   }

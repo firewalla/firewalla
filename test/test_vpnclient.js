@@ -1203,10 +1203,10 @@ describe('Test vpnClient internet probes', function() {
       }
     });
 
-    it('should stop as soon as the verdict is settled', async() => {
-      // [loss rate, requests of a healthy tunnel, requests of a dead one]
-      for (const [rate, healthy, dead] of [[undefined, 2, 3], [30, 3, 2], [0, 4, 1], [99, 1, 4]]) {
-        expect(await run(() => true, rate), `healthy at ${rate}`).to.eql([true, healthy]);
+    it('should pass on a first reply at any loss rate, and stop a dead tunnel once settled', async() => {
+      // [loss rate, requests of a dead tunnel]
+      for (const [rate, dead] of [[undefined, 3], [30, 2], [0, 1], [99, 4]]) {
+        expect(await run(() => true, rate), `healthy at ${rate}`).to.eql([true, 1]);
         expect(await run(() => false, rate), `dead at ${rate}`).to.eql([false, dead]);
       }
     });
@@ -1223,10 +1223,13 @@ describe('Test vpnClient internet probes', function() {
       for (const c of [GostDockerClient, HysteriaDockerClient]) {
         let client = curlStub(() => true, {}, c);
         expect(await client._checkInternetAvailability(true)).to.equal(true);
-        expect(client.calls.length).to.equal(2);
+        expect(client.calls.length).to.equal(1);
         client = curlStub(n => n > 1, {}, c);
         expect(await client._checkInternetAvailability(true)).to.equal(true);
         expect(client.calls.length).to.equal(3);
+        client = curlStub(() => false, {}, c);
+        expect(await client._checkInternetAvailability(true)).to.equal(false);
+        expect(client.calls.length).to.equal(2);
       }
     });
 
@@ -1244,7 +1247,7 @@ describe('Test vpnClient internet probes', function() {
       expect(ips(client)).to.eql(['1.1.1.1', '8.8.8.8', '8.8.8.8']);
       client.calls = [];
       await client._checkInternetAvailability();
-      expect(ips(client)).to.eql(['8.8.8.8', '8.8.8.8']);
+      expect(ips(client)).to.eql(['8.8.8.8']);
 
       const dead = curlStub(() => false, { pingTestLossRate: 99 });
       await dead._checkInternetAvailability();
