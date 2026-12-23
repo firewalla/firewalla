@@ -2655,6 +2655,10 @@ class netBot extends ControllerBot {
         return
       case "resetSSHPassword":
         return ssh.resetRandomPassword()
+      // the App marks the start and end of a long flow, the action history groups the rows in between (firecommit#3550)
+      case "activity:begin":
+      case "activity:end":
+        return {};
       case "ping": {
         let uptime = process.uptime();
         let now = new Date();
@@ -4629,7 +4633,8 @@ class netBot extends ControllerBot {
                   syncToMspDefaultVal = false;
                 // a guest login the captive portal page server reports on the box is no app operation,
                 // and carries the guest's MAC and IP: never synced, whatever the caller asks
-                const syncToMsp = msg.data.item != "captivePortal:login" && (_.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal);
+                // activity markers reach MSP through the action history, with the fields it keeps
+                const syncToMsp = msg.data.item != "captivePortal:login" && !_.startsWith(msg.data.item, "activity:") && (_.has(msg, 'syncToMsp') ? msg.syncToMsp : syncToMspDefaultVal);
                 if (syncToMsp) {
                   const gs = sl.getSensor('GuardianSensor');
                   if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {

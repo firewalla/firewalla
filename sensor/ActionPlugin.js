@@ -22,6 +22,7 @@ const Sensor = require('./Sensor.js').Sensor;
 const key = "action:history";
 const rclient = require('../util/redis_manager').getRedisClient();
 const sem = require('./SensorEventManager.js').getInstance();
+const ActionGrouper = require('../lib/ActionGrouper.js');
 
 const DEFAULT_RECENT = 24 * 3600; // seconds
 
@@ -127,7 +128,9 @@ class ActionPlugin extends Sensor {
     if (_.get(action, 'appInfo.operator.id') === 'bg_job') return; // skip bg_job action
     // every record gets its own millisecond: get actionHistory pages on ts, records sharing one fall between pages
     if (!this.lastTsLoaded) this.lastTsLoaded = rclient.zrevrangeAsync(key, 0, 0, 'WITHSCORES').then(r => Number(r && r[1]) || 0).catch(() => 0);
-    const lastTs = Math.max(await this.lastTsLoaded, this.lastTs || 0);
+    if (!this.grouperLoaded) this.grouperLoaded = this.loadGrouper();
+    const [loadedTs] = await Promise.all([this.lastTsLoaded, this.grouperLoaded]);
+    const lastTs = Math.max(loadedTs, this.lastTs || 0);
     // no await from here to the claim, concurrent saves each get their own
     let ts = Number(action.ts);
     // only a save in the same moment, a clock stepped back keeps its time or new records would sit in the future
@@ -146,9 +149,23 @@ class ActionPlugin extends Sensor {
         : difference(_.pick(newValue, keys), _.pick(action.origin, keys));
       if (diff.length) action.diff = diff;
     }
+    // rows are grouped in ts order, before the first await after the ts is claimed
+    try { this.grouper.group(action) } catch (err) { log.warn('Failed to group action', action.id, err.message) }
 
     await this.addRefs([action]).catch(err => log.warn('Failed to read objects of action', action.id, err.message));
     await rclient.zaddAsync(key, ts, JSON.stringify(this.redactRecord(action)))
+  }
+
+  // the groups still open when FireApi starts are rebuilt from the rows saved before
+  async loadGrouper() {
+    this.grouper = new ActionGrouper();
+    try {
+      const since = Date.now() / 1000 - this.grouper.lookbackSec();
+      const rows = await rclient.zrangebyscoreAsync(key, since, '+inf', 'LIMIT', 0, 5000);
+      this.grouper.load(rows.map(r => this.stringToJSON(r)).filter(Boolean));
+    } catch (err) {
+      log.warn('Failed to load recent actions for grouping', err.message);
+    }
   }
 
   // secrets masked only after the diff is taken, before and after together so a changed one still shows as changed

@@ -225,6 +225,17 @@ describe('Test ControllerBot.recordTracelog refs', function () {
   });
   after(() => { sem.emitEvent = originalEmit; });
 
+  it('keeps only the activity fields grouping needs, and drops group fields a request carried', async () => {
+    const bot = Object.create(ControllerBot.prototype);
+    const msg = { id: 'tracelog-test-activity', mtype: 'cmd', target: '0.0.0.0', appInfo,
+      data: { item: 'activity:begin', group: { anchor: 1 }, automatic: true,
+        value: { activityId: 'a1', kind: 'import', selected: ['rules'], from: { name: 'Home Gold', model: 'gold', version: '1.990', mac: 'AA:BB:CC:DD:EE:FF' } } } };
+    events = [];
+    await bot.recordTracelog(msg, { code: 200 });
+    const [action] = events.filter(e => e.type === 'RecordAction').map(e => e.action);
+    expect(action.action).to.eql({ mtype: 'cmd', item: 'activity:begin', value: { activityId: 'a1', kind: 'import', selected: ['rules'], from: { model: 'gold', version: '1.990' } } });
+  });
+
   it('records what netbot noted the request did, never a change the request sent', async () => {
     const bot = Object.create(ControllerBot.prototype);
     const msg = { id: 'tracelog-test-change', mtype: 'set', target: '0.0.0.0', appInfo, data: { item: 'policy', value: { portforward: { dport: '80', toPort: '80', protocol: 'tcp', toMac: 'aa:bb:cc:dd:ee:ff' } }, change: 'deleted' } };
