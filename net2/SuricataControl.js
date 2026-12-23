@@ -159,6 +159,16 @@ class SuricataControl {
     });
   }
 
+  // ids of the sc_rule_<id>.lst files currently in the extra assets dir. update_assets.sh evals
+  // every line of every file there, on each asset update and on the daily assets_extra cron
+  async getRuleSetIdsFromAssets() {
+    const prefix = "sc_rule_";
+    const suffix = ".lst";
+    const filenames = await fsp.readdir(f.getExtraAssetsDir()).catch((err) => []);
+    return filenames.filter(filename => filename.startsWith(prefix) && filename.endsWith(suffix))
+      .map(filename => filename.substring(prefix.length, filename.length - suffix.length));
+  }
+
   async deleteRulesFromAssets(id) {
     const assetsConfPath = `${f.getExtraAssetsDir()}/sc_rule_${id}.lst`;
     await fsp.unlink(assetsConfPath).catch((err) => {});
