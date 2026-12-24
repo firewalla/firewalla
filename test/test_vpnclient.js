@@ -30,6 +30,7 @@ const VirtWanGroup = require('../net2/VirtWanGroup.js');
 const virtWanGroupManager = require('../net2/VirtWanGroupManager.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const vpnClientEnforcer = require('../extension/vpnclient/VPNClientEnforcer.js');
+const scheduler = require('../util/scheduler.js');
 const { DEFAULT_TIMEOUT: DIG_TIMEOUT, DEFAULT_TRIES: DIG_TRIES } = require('../util/DNSUpstreamHealthCheck.js');
 const Ipset = require('../net2/Ipset.js');
 const fc = require('../net2/config.js');
@@ -1159,36 +1160,98 @@ describe('Test vpnClient internet probes', function() {
   });
 
   describe('proxy clients', () => {
+    const realDelay = scheduler.delay;
+    let events; // requests and the waits between them, in order
+    beforeEach(() => {
+      events = [];
+      scheduler.delay = async(ms) => { events.push(ms); };
+    });
+    afterEach(() => { scheduler.delay = realDelay; });
+
     it('should keep their own check instead of the ping stage', () => {
       for (const c of [GostDockerClient, HysteriaDockerClient])
         expect(c.prototype._checkInternetAvailability).to.not.equal(VPNClient.prototype._checkInternetAvailability);
     });
 
-    it('should pass the curl check when any test address answers', async() => {
+    // answers(n, ip) says whether request n, the first being 1, to ip gets a reply
+    function curlStub(answers, settings, c = HysteriaDockerClient) {
+      const client = Object.create(c.prototype);
+      client.settings = Object.assign({}, settings);
+      client.calls = [];
+      client._execWithClientMark = async(args, options) => {
+        client.calls.push({ args, options });
+        events.push('curl');
+        if (!answers(client.calls.length, args[args.length - 1].slice('https://'.length)))
+          throw new Error('curl failed');
+      };
+      return client;
+    }
+    const ips = (client) => client.calls.map(call => call.args[call.args.length - 1].slice('https://'.length));
+    async function run(answers, pingTestLossRate, quick) {
+      const client = curlStub(answers, { pingTestLossRate });
+      return [await client._checkInternetAvailability(quick), client.calls.length];
+    }
+
+    it('should run curl under the mark with a time limit', async() => {
       for (const c of [GostDockerClient, HysteriaDockerClient]) {
-        const client = Object.create(c.prototype);
-        const calls = [];
-        const timeouts = [];
-        client._execWithClientMark = async(args, options) => {
-          calls.push(args.join(' '));
-          timeouts.push(options.timeout);
-          if (calls.length < 3)
-            throw new Error('curl failed');
-        };
+        const client = curlStub(() => true, { pingTestLossRate: 99 }, c);
         expect(await client._checkInternetAvailability()).to.equal(true);
-        expect(calls).to.eql([
-          'curl -m 5 -s -o /dev/null https://1.1.1.1',
-          'curl -m 5 -s -o /dev/null https://8.8.8.8',
-          'curl -m 5 -s -o /dev/null https://9.9.9.9'
-        ]);
-        expect(timeouts).to.eql([10000, 10000, 10000]);
+        expect(client.calls).to.eql([{
+          args: ['curl', '-m', '5', '-s', '-o', '/dev/null', 'https://1.1.1.1'],
+          options: { timeout: 6000, killSignal: 'SIGKILL' }
+        }]);
       }
     });
 
-    it('should fail the curl check when no test address answers', async() => {
-      const client = Object.create(GostDockerClient.prototype);
-      client._execWithClientMark = async() => { throw new Error('curl failed'); };
-      expect(await client._checkInternetAvailability()).to.equal(false);
+    it('should pass on a first reply at any loss rate, and stop a dead tunnel once settled', async() => {
+      // [loss rate, requests of a dead tunnel]
+      for (const [rate, dead] of [[undefined, 3], [30, 2], [0, 1], [99, 4]]) {
+        expect(await run(() => true, rate), `healthy at ${rate}`).to.eql([true, 1]);
+        expect(await run(() => false, rate), `dead at ${rate}`).to.eql([false, dead]);
+      }
+    });
+
+    it('should fail once more requests fail than the loss rate allows', async() => {
+      // [loss rate, failures out of 4 that still pass]
+      for (const [rate, allowed] of [[30, 1], [50, 2]]) {
+        expect((await run(n => n > allowed, rate))[0], `${allowed} failed at ${rate}`).to.equal(true);
+        expect((await run(n => n > allowed + 1, rate))[0], `${allowed + 1} failed at ${rate}`).to.equal(false);
+      }
+    });
+
+    it('should send at most 3 requests in the check after a start', async() => {
+      for (const c of [GostDockerClient, HysteriaDockerClient]) {
+        let client = curlStub(() => true, {}, c);
+        expect(await client._checkInternetAvailability(true)).to.equal(true);
+        expect(client.calls.length).to.equal(1);
+        client = curlStub(n => n > 1, {}, c);
+        expect(await client._checkInternetAvailability(true)).to.equal(true);
+        expect(client.calls.length).to.equal(3);
+        client = curlStub(() => false, {}, c);
+        expect(await client._checkInternetAvailability(true)).to.equal(false);
+        expect(client.calls.length).to.equal(2);
+      }
+    });
+
+    it('should wait 1s between requests, and not before the first or after the last', async() => {
+      expect(await run(() => false, 99)).to.eql([false, 4]);
+      expect(events).to.eql(['curl', 1000, 'curl', 1000, 'curl', 1000, 'curl']);
+      events = [];
+      expect(await run(() => true, 99)).to.eql([true, 1]);
+      expect(events).to.eql(['curl']);
+    });
+
+    it('should stay on the target that answered, and move on when it fails', async() => {
+      const client = curlStub((n, ip) => ip !== '1.1.1.1');
+      expect(await client._checkInternetAvailability()).to.equal(true);
+      expect(ips(client)).to.eql(['1.1.1.1', '8.8.8.8', '8.8.8.8']);
+      client.calls = [];
+      await client._checkInternetAvailability();
+      expect(ips(client)).to.eql(['8.8.8.8']);
+
+      const dead = curlStub(() => false, { pingTestLossRate: 99 });
+      await dead._checkInternetAvailability();
+      expect(ips(dead)).to.eql(['1.1.1.1', '8.8.8.8', '9.9.9.9', '1.1.1.1']);
     });
   });
 });

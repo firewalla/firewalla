@@ -53,8 +53,10 @@ const INTERNET_TEST_IPS = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 const PING_TEST_MAX_COUNT = 8;
 const START_PING_TEST_COUNT = 3; // the check after a start only has to tell a tunnel that works from one that does not
 const PING_TEST_TIMEOUT = 12000;
-// curl gives up after -m 5 itself, this only ends a wrapper that hangs
-const CURL_TEST_TIMEOUT = 10000;
+const CURL_TEST_COUNT = 4;
+const CURL_TEST_INTERVAL = 1000;
+// curl gives up after -m 5 by itself, this only ends a wrapper that hangs
+const CURL_TEST_TIMEOUT = 6000;
 // a dig that gets no reply ends by itself after DIG_TRIES x DIG_TIMEOUT seconds with exit 9, the kill only has to come after that
 const DNS_TEST_TIMEOUT = (DIG_TIMEOUT * DIG_TRIES + 4) * 1000;
 const DEFAULT_DNS_TEST_DOMAIN = "github.com";
@@ -1591,13 +1593,33 @@ class VPNClient {
     return execFile('sudo', [`${f.getFirewallaHome()}/scripts/test_wan.sh`, this.getInterfaceName(), ...args], options);
   }
 
-  async _checkInternetByCurl() {
-    for (const ip of INTERNET_TEST_IPS) {
-      const result = await this._execWithClientMark(['curl', '-m', '5', '-s', '-o', '/dev/null', `https://${ip}`], { timeout: CURL_TEST_TIMEOUT, killSignal: 'SIGKILL' }).then(() => true).catch((err) => false);
-      if (result)
-        return true;
+  // a first request that answers passes the round. once one fails, the ping loss rate applies to the failed
+  // requests, sent one at a time until the verdict is settled
+  async _checkInternetByCurl(quick = false) {
+    // worst case 4 x 6s + 3 x 1s = 27s, inside the 30s check interval
+    const total = quick ? START_PING_TEST_COUNT : CURL_TEST_COUNT;
+    const rate = VPNClient.normalizePingLossRate(this.settings.pingTestLossRate);
+    const passes = successCount => VPNClient._pingVerdict([{ totalCount: total, successCount }], rate);
+    const start = Date.now();
+    let succeeded = 0, failed = 0;
+    while (!passes(succeeded) && passes(total - failed)) {
+      if (succeeded + failed > 0)
+        await scheduler.delay(CURL_TEST_INTERVAL);
+      // stays on the target that answered last, so one unreachable target costs one request and not one per round
+      const target = this._curlTargetIndex || 0;
+      const ok = await this._execWithClientMark(['curl', '-m', '5', '-s', '-o', '/dev/null', `https://${INTERNET_TEST_IPS[target]}`], { timeout: CURL_TEST_TIMEOUT, killSignal: 'SIGKILL' }).then(() => true).catch((err) => false);
+      if (ok) {
+        succeeded++;
+        if (!failed)
+          break;
+      } else {
+        failed++;
+        this._curlTargetIndex = (target + 1) % INTERNET_TEST_IPS.length;
+      }
     }
-    return false;
+    const verdict = !failed || passes(succeeded);
+    log.verbose(`VPN client ${this.profileId} curl tests ${succeeded}/${succeeded + failed} passed of ${total}, max loss ${rate}%, ${Date.now() - start}ms, verdict ${verdict}`);
+    return verdict;
   }
 
   // true or false for whether the tunnel reaches the internet, null when that could not be told
