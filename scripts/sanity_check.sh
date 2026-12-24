@@ -51,6 +51,15 @@ else
   JQ_HAS_LOCALTIME='no'
 fi
 
+# jq filter formatting epoch seconds; UTC when asked ($1 == utc) or when jq < 1.6
+jq_time_filter() {
+  if [[ "$1" == 'utc' || "$JQ_HAS_LOCALTIME" != 'yes' ]]; then
+    echo 'gmtime | strftime'
+  else
+    echo 'strflocaltime'
+  fi
+}
+
 # reads redis hash with key $2 into associative array $1
 read_hash() {
   # make an alias of $1, https://unix.stackexchange.com/a/462089
@@ -1539,15 +1548,17 @@ check_portmapping() {
 
 check_dhcp() {
     echo "---------------------- DHCP ------------------"
+    local TIME_FUNC=$(jq_time_filter) TS_HEADER='ts'
+    [[ "$TIME_FUNC" != 'strflocaltime' ]] && TS_HEADER='ts(UTC)'
+    # host_name comes from LAN clients, keep it out of any shell; @tsv escapes newlines and tabs
     (
-    printf "ts,server_addr,mac,host_name,requested_addr,assigned_addr,lease_time,msg_types\n"
+    printf "$TS_HEADER\tserver_addr\tmac\thost_name\trequested_addr\tassigned_addr\tlease_time\tmsg_types\n"
     find /log/blog/ -mmin -120 -name "dhcp*log.gz" |
       sort | xargs zcat -f |
-      jq -r '.msg_types=(.msg_types|join("|"))|[."ts", ."server_addr", ."mac", ."host_name", ."requested_addr", ."assigned_addr", ."lease_time", ."msg_types"]|@csv' |
-      sed 's="==g' | grep -v "INFORM|ACK" |
-      awk -F, 'BEGIN { OFS = "," } { cmd="date -d @"$1; cmd | getline d;$1=d;print;close(cmd)}'
+      jq -r ".msg_types=(.msg_types|join(\"|\")) | .ts |= (floor | $TIME_FUNC(\"%Y-%m-%d %H:%M:%S\")) | [.ts, .server_addr, .mac, .host_name, .requested_addr, .assigned_addr, .lease_time, .msg_types] | @tsv" |
+      grep -v "INFORM|ACK"
     ) |
-      $COLUMN_OPT -s "," -t
+      $COLUMN_OPT -s $'\t' -t
     echo ""
     echo ""
 }
@@ -1641,14 +1652,10 @@ check_eth_count() {
 }
 
 check_events() {
-  local TIME_FUNC='strflocaltime'
-  # fall back to UTC if asked for explicitly or if jq is too old for strflocaltime()
-  if [[ "$1" == 'utc' || "$JQ_HAS_LOCALTIME" != 'yes' ]]; then
-    TIME_FUNC='strftime'
-  fi
+  local TIME_FUNC=$(jq_time_filter "$1")
   redis-cli zrange event:log 0 -1 | jq -c ".ts |= (. / 1000 | $TIME_FUNC(\"%Y-%m-%d %H:%M\")) | (if .last_ts then .last_ts |= (. / 1000 | $TIME_FUNC(\"%Y-%m-%d %H:%M\")) else . end) | del(.event_type, .ts0, .labels.wan_intf_uuid) | del(.labels|..|select(type==\"object\")|.wan_intf_uuid)"
   # hint on stderr so won't impact stuff being piped
-  if [[ "$TIME_FUNC" == 'strftime' ]]; then
+  if [[ "$TIME_FUNC" != 'strflocaltime' ]]; then
     >&2 echo -e "\e[43m\e[30m  >> Keep in mind the timestamps above are all UTC, local timezone is: $(date +'%:::z %Z') <<\e[0m"
   fi
 }

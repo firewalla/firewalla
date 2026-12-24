@@ -55,6 +55,7 @@ class SuricataRuleSetSensor extends Sensor {
     await SuricataControl.prepareAssets();
     await SuricataControl.cleanupRules(SOURCE_BASIC).catch((err) => {});
     await SuricataControl.cleanupRules(SOURCE_MSP).catch((err) => {});
+    await this.cleanupInvalidRuleSetsFromAssets();
     this.hookFeature(basicPolicyKeyName);
     this.hookFeature(mspPolicyKeyName);
 
@@ -184,6 +185,21 @@ class SuricataRuleSetSensor extends Sensor {
         delete effectiveRuleSets[ruleSetId];
       }
     });
+  }
+
+  // a build from before the id validation could have written sc_rule_<id>.lst for an injected id.
+  // the file outlives the upgrade and nothing else removes it: the loop above only walks the rule
+  // sets this process applied, so an id that is not in the current policy is never deleted. the
+  // content of such a file is derived from the id alone, so an id the validation now rejects marks
+  // a file this code would never write
+  async cleanupInvalidRuleSetsFromAssets() {
+    const ids = await SuricataControl.getRuleSetIdsFromAssets();
+    for (const id of ids.filter(id => !isValidName(id))) {
+      log.warn(`Removing stale rule set assets with invalid id`, id);
+      await SuricataControl.deleteRulesFromAssets(id).catch((err) => {
+        log.error(`Failed to remove stale rule set assets of ${id}`, err.message);
+      });
+    }
   }
 
   async refreshRuleSet(ruleSetObj) {
