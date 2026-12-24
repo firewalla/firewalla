@@ -36,7 +36,8 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
-const { omitSecrets } = require('../util/util.js');
+const { omitSecrets, getLocalDomainSuffix } = require('../util/util.js');
+const flowUtil = require('./FlowUtil.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -147,6 +148,12 @@ const scheduler = require('../util/scheduler.js');
 // one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
+
+// Firewalla gear sends its MAC as the chassis ID, with type mac or local
+function isFirewallaLldpNeighbor(entry) {
+  return _.isPlainObject(entry) && ['mac', 'local'].includes(String(entry.chassis_type).toLowerCase())
+    && /^20:6d:31(:[0-9a-f]{2}){3}$/i.test(String(entry.chassis_id).trim());
+}
 
 module.exports = class HostManager extends Monitorable {
   constructor() {
@@ -456,9 +463,13 @@ module.exports = class HostManager extends Monitorable {
   }
 
   async hostsToJson(hosts, options = {}) {
+    // no key, no hmid
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
     let _hosts = [];
     for (const host of hosts) {
-      _hosts.push(host.toJson());
+      const json = host.toJson();
+      if (pseudonymizer && json.mac) json.hmid = pseudonymizer.pseudonymize(json.mac);
+      _hosts.push(json);
     }
     if (platform.isFireRouterManaged()) {
       await this.enrichSTAInfo(_hosts);
@@ -788,7 +799,10 @@ module.exports = class HostManager extends Monitorable {
 
     extdata.ntp = {
       localServerStatus: fc.isFeatureOn('ntp_redirect') ?
-        Number(await rclient.getAsync(Constants.REDIS_KEY_NTP_SERVER_STATUS)) : null
+        Number(await rclient.getAsync(Constants.REDIS_KEY_NTP_SERVER_STATUS)) : null,
+      // updated by NTPRedirectPlugin whether or not ntp_redirect is on
+      timeSource: await rclient.getAsync(Constants.REDIS_KEY_NTP_TIME_SOURCE) || null,
+      lastSyncedFrom: await rclient.getAsync(Constants.REDIS_KEY_NTP_LAST_SYNCED_FROM) || null
     }
 
     json.extension = extdata;
@@ -800,6 +814,11 @@ module.exports = class HostManager extends Monitorable {
     const customizedServers = await dc.getCustomizedServers();
     const allServers = await dc.getAllServerNames();
     json.dohConfig = Object.assign(await dc.getSettings(), {selectedServers, allServers, customizedServers});
+  }
+
+  async ntpConfigDataForInit(json) {
+    const NTPRedirectPlugin = require('../sensor/NTPRedirectPlugin.js');
+    json.ntpConfig = await NTPRedirectPlugin.getNtpConfig();
   }
 
   async unboundConfigDataForInit(json) {
@@ -1293,12 +1312,24 @@ module.exports = class HostManager extends Monitorable {
     if (json.ssh) delete json.ssh
     if (json.remoteSupportConnID) delete json.remoteSupportConnID;
     if (json.remoteSupportPassword) delete json.remoteSupportPassword;
+    // names a server the user may have typed in
+    _.unset(json, 'extension.ntp.lastSyncedFrom');
     if (json.policy && json.policy.wireguard && json.policy.wireguard.privateKey) delete json.policy.wireguard.privateKey;
 
     // freeradius server, client and user secrets; the mspd token saved at onboarding
     for (const section of ['freeradius_server', 'mspd'])
       if (json.policy && json.policy[section])
         json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
+    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them.
+    // LLDP neighbors other than Firewalla gear (box, AP, switch) can be user devices
+    if (_.isPlainObject(json.assets))
+      json.assets = _.mapValues(json.assets, a => {
+        if (!_.isPlainObject(a)) return a;
+        const asset = _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']);
+        if (_.isPlainObject(asset.lldp) && Array.isArray(asset.lldp.entries))
+          asset.lldp = Object.assign({}, asset.lldp, { entries: asset.lldp.entries.filter(isFirewallaLldpNeighbor) });
+        return asset;
+      });
     return json;
   }
 
@@ -1629,6 +1660,7 @@ module.exports = class HostManager extends Monitorable {
     else
       timeUsageApps = _.intersection(timeUsageApps, supportedApps);
 
+    const appTimeTags = [];
     await asyncNative.eachLimit(Object.keys(tags), 50, async uid => {
       const tag = tags[uid];
       const type = tag.type || Constants.TAG_TYPE_GROUP;
@@ -1638,23 +1670,27 @@ module.exports = class HostManager extends Monitorable {
         if (!json[initDataKey])
           json[initDataKey] = {};
         json[initDataKey][uid] = Object.assign({}, tag);
-        if (needAppTimeInInitData) {
-          // today's app time usage on this tag
-          const begin = (timezone ? moment().tz(timezone) : moment()).startOf("day").unix();
-          const end = begin + 86400;
-          const statsPromises = [
-            TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, timeUsageApps, begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals),
-          ];
-          statsPromises.push(TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, ["internet"], begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals));
-
-          const [{appTimeUsage, appTimeUsageTotal, categoryTimeUsage}, internetStats] = await Promise.all(statsPromises);
-
-          json[initDataKey][uid].appTimeUsageToday = appTimeUsage;
-          json[initDataKey][uid].appTimeUsageTotalToday = appTimeUsageTotal;
-          json[initDataKey][uid].categoryTimeUsageToday = categoryTimeUsage;
-          json[initDataKey][uid].internetTimeUsageToday = _.get(internetStats, ["appTimeUsage", "internet"]);
-        }
+        if (needAppTimeInInitData)
+          appTimeTags.push({uid, initDataKey});
       }
+    })
+
+    // today's app time usage on these tags
+    const begin = (timezone ? moment().tz(timezone) : moment()).startOf("day").unix();
+    const end = begin + 86400;
+    // a tag may need thousands of redis reads, the limit bounds how many replies are held in memory at once
+    await asyncNative.eachLimit(appTimeTags, 5, async ({uid, initDataKey}) => {
+      const statsPromises = [
+        TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, timeUsageApps, begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals),
+      ];
+      statsPromises.push(TimeUsageTool.getAppTimeUsageStats(`tag:${uid}`, null, ["internet"], begin, end, "hour", false, includeAppTimeSlots, includeAppTimeIntervals));
+
+      const [{appTimeUsage, appTimeUsageTotal, categoryTimeUsage}, internetStats] = await Promise.all(statsPromises);
+
+      json[initDataKey][uid].appTimeUsageToday = appTimeUsage;
+      json[initDataKey][uid].appTimeUsageTotalToday = appTimeUsageTotal;
+      json[initDataKey][uid].categoryTimeUsageToday = categoryTimeUsage;
+      json[initDataKey][uid].internetTimeUsageToday = _.get(internetStats, ["appTimeUsage", "internet"]);
     })
   }
 
@@ -1769,6 +1805,7 @@ module.exports = class HostManager extends Monitorable {
       this.last60MinStatsForInit(json, null, options.tsMetrics, options),
       this.extensionDataForInit(json),
       this.dohConfigDataForInit(json),
+      this.ntpConfigDataForInit(json),
       this.unboundConfigDataForInit(json),
       this.safeSearchConfigDataForInit(json),
       this.last30daysStatsForInit(json, null, options.tsMetrics, options),
@@ -2153,8 +2190,7 @@ module.exports = class HostManager extends Monitorable {
 
     json.bootingComplete = await f.isBootingComplete()
 
-    const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-    json.localDomainSuffix = suffix ? suffix : 'lan';
+    json.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
     const noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
     json.localDomainNoForward = noForward && JSON.parse(noForward) || false;
     json.cpuProfile = await this.getCpuProfile();

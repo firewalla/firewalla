@@ -33,7 +33,7 @@ const sem = require('../sensor/SensorEventManager.js').getInstance();
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const sclient = require('../util/redis_manager.js').getSubscriptionClient()
 const pclient = require('../util/redis_manager.js').getPublishClient()
-const { delay } = require('../util/util.js')
+const { delay, getLocalDomainSuffix } = require('../util/util.js')
 const LRU = require('lru-cache');
 
 const platformLoader = require('../platform/PlatformLoader.js');
@@ -196,8 +196,7 @@ class SysManager {
       sem.on("LocalDomainUpdate", async (event) => {
         const macArr = event.macArr || [];
         if (macArr.includes('0.0.0.0')) {
-          const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-          this.localDomainSuffix = suffix && suffix.toLowerCase() || "lan";
+          this.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
         }
       })
 
@@ -541,8 +540,7 @@ class SysManager {
       this.publicIp = this.sysinfo["publicIp"];
       this.publicIps = this.sysinfo["publicIps"];
       this.publicIp6s = this.sysinfo["publicIp6s"];
-      const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-      this.localDomainSuffix = suffix && suffix.toLowerCase() || "lan";
+      this.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
       // log.info("System Manager Initialized with Config", this.sysinfo);
     } catch (err) {
       log.error('Error getting sys:network:info', err)

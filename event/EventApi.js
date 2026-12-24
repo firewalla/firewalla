@@ -15,6 +15,7 @@
 'use strict';
 
 const log = require('../net2/logger.js')(__filename);
+const { jsonForLog } = require('../util/util.js');
 
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const eventClassifier = require('./EventClassifier.js');
@@ -256,16 +257,16 @@ class EventApi {
         const redis_obj = ("ts" in event_obj) ? Object.assign({},event_obj) : Object.assign({},event_obj,{"ts":ts});
         // failing to classify must only cost this event its last_ts, never its place in event:log
         await this.stampLastTs(redis_obj).catch( (err) => {
-          log.error(`failed to stamp last_ts on event ${JSON.stringify(redis_obj)}:`, err.message);
+          log.error(`failed to stamp last_ts on event ${jsonForLog(redis_obj)}:`, err.message);
         });
         redis_json = JSON.stringify(redis_obj);
-        log.debug(`adding event ${redis_json} at ${ts}`);
+        log.debug("adding event", redis_obj, `at ${ts}`);
         log.debug(`KEY_EVENT_LOG=${KEY_EVENT_LOG}`);
         log.debug(`ts=${ts}`);
-        log.debug(`redis_json=${redis_json}`);
+        log.debug("redis_json=", redis_obj);
         await rclient.zaddAsync([KEY_EVENT_LOG,ts,redis_json]);
       } catch (err) {
-        log.error(`failed to add event ${redis_json} at ${ts}: ${err}`);
+        log.error(`failed to add event ${jsonForLog(redis_json)} at ${ts}: ${err}`);
       }
     }
 

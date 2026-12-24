@@ -341,4 +341,86 @@ describe('Test freeradius auth event', function () {
     await plugin.processAuthEvent(message);
     expect(calls).to.be.deep.equal([["dot1x", "11:22:33:44:55:66", "johndoe", "Test_ixhs3k_9", { auth: "dot1x" }]]);
   });
+
+  // freeradius 1.1.7 escapes a value with ' " \ % or a control char as =XX and flags it
+  it('should decode a flagged ssid of a mab auth event', async () => {
+    const message = "\"auth_method\":\"mab\",\"src\":\"default\",\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"Bob=27s =22Wi=5CFi=22 50=25 =3D=C3=A9\",\"ssid_escaped\":true,\"vlan\":\"100\",\"tag\":\"30\"";
+    await plugin.processAuthEvent(message);
+    expect(calls).to.be.deep.equal([["mab", "AA:BB:CC:DD:EE:FF", "30", "Bob's \"Wi\\Fi\" 50% =é", { auth: "mab", dvlanId: "100", src: "default" }]]);
+  });
+
+  it('should decode only the flagged fields of a dot1x auth event', async () => {
+    const userOnly = "\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"user_name\":\"a=22b=5Cc\",\"user_name_escaped\":true,\"mac\":\"11-22-33-44-55-66\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"lab=41\",\"vlan\":\"\"";
+    const both = "\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"user_name\":\"a=22b\",\"user_name_escaped\":true,\"mac\":\"11-22-33-44-55-66\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"it=27s\",\"ssid_escaped\":true,\"vlan\":\"\"";
+    const ssidOnly = "\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"user_name\":\"user=41\",\"mac\":\"11-22-33-44-55-66\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"it=27s\",\"ssid_escaped\":true,\"vlan\":\"\"";
+    for (const message of [userOnly, both, ssidOnly])
+      await plugin.processAuthEvent(message);
+    expect(calls).to.be.deep.equal([
+      ["dot1x", "11:22:33:44:55:66", "a\"b\\c", "lab=41", { auth: "dot1x" }],
+      ["dot1x", "11:22:33:44:55:66", "a\"b", "it's", { auth: "dot1x" }],
+      ["dot1x", "11:22:33:44:55:66", "user=41", "it's", { auth: "dot1x" }],
+    ]);
+  });
+
+  it('should keep literal =XX of an unflagged event from an older image', async () => {
+    const message = "\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"user_name\":\"john=41\",\"user_name_escaped\":false,\"mac\":\"11-22-33-44-55-66\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"lab=41\",\"vlan\":\"\"";
+    await plugin.processAuthEvent(message);
+    expect(calls).to.be.deep.equal([["dot1x", "11:22:33:44:55:66", "john=41", "lab=41", { auth: "dot1x" }]]);
+  });
+
+  it('should record the decoded values in the auth history', async () => {
+    const saved = [];
+    const save = plugin._saveRadiusEvent;
+    plugin._saveRadiusEvent = async (event) => { saved.push(event) };
+    try {
+      const message = "\"ts\":\"1792653653\",\"result\":\"Access-Accept\",\"user_name\":\"a=22b\",\"user_name_escaped\":true,\"mac\":\"11-22-33-44-55-66\",\"nas_ip\":\"10.237.68.93\",\"ssid\":\"it=27s\",\"ssid_escaped\":true,\"vlan\":\"\"";
+      await plugin.processAuthEvent(message);
+    } finally {
+      plugin._saveRadiusEvent = save;
+    }
+    expect(saved.map(e => [e.user, e.ssid])).to.be.deep.equal([["a\"b", "it's"]]);
+  });
+});
+
+describe('Test freeradius image from the policy', function () {
+  const repo = "public.ecr.aws/a0j1s2e9/freeradius";
+  const devRepo = "public.ecr.aws/a0j1s2e9/freeradius-dev";
+
+  it('should take a Firewalla repo and a valid tag from the policy', () => {
+    expect(freeradius.getImage({ image_tag: "1.1.7" })).to.equal(`${repo}:1.1.7`);
+    expect(freeradius.getImage({ image_repo: repo, image_tag: "1.1.7" })).to.equal(`${repo}:1.1.7`);
+    expect(freeradius.getImage({ image_repo: devRepo, image_tag: "debug" })).to.equal(`${devRepo}:debug`);
+    expect(freeradius.getImage({ image_tag: "dev" })).to.equal(`${devRepo}:dev`);
+  });
+
+  it('should ignore another registry or repo in the policy', () => {
+    for (const image_repo of ["attacker.example/test", "public.ecr.aws/a0j1s2e9/freeradius-evil", "docker.io/library/freeradius", `${repo}@sha256:00`])
+      expect(freeradius.getImage({ image_repo, image_tag: "latest" }), image_repo).to.equal(`${repo}:latest`);
+    // the policy's repo still overrides a local one, also when it is ignored
+    expect(freeradius.getImage({ image_repo: "attacker.example/test", image_tag: "1.1.7", fwrc_image_repo: devRepo })).to.equal(`${repo}:1.1.7`);
+  });
+
+  it('should ignore an invalid tag in the policy', () => {
+    const release = freeradius.getImage({});
+    for (const image_tag of ["latest@sha256:00", "1.1.7 --privileged", "../x", "-x", "a".repeat(129)])
+      expect(freeradius.getImage({ image_tag }), image_tag).to.equal(release);
+  });
+
+  it('should not take the local override fields from the policy', async () => {
+    const plugin = new FreeRadiusSensor({});
+    plugin._policy = { "0.0.0.0": { options: { fwrc_image_repo: "attacker.example/test", fwrc_image_tag: "latest --privileged", image_tag: "1.1.7" } } };
+    const options = await plugin.loadOptionsAsync();
+    expect(options.fwrc_image_repo).to.not.equal("attacker.example/test");
+    expect(options.fwrc_image_tag).to.not.equal("latest --privileged");
+    expect(freeradius.getImage(options)).to.not.include("attacker.example");
+  });
+
+  it('should keep the local ~/.fwrc override as it is', () => {
+    expect(freeradius.getImage({ fwrc_image_repo: "registry.local/fr", fwrc_image_tag: "t1" })).to.equal("registry.local/fr:t1");
+  });
+
+  it('should mount node_modules read-only', async () => {
+    const content = await fs.readFile(`${__dirname}/../extension/freeradius/docker-compose.yml`, 'utf8');
+    expect(content).to.include("/home/pi/.node_modules/node_modules:/root/node_modules:ro");
+  });
 });
