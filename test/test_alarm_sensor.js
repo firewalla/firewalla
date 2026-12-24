@@ -61,11 +61,49 @@ describe('AlarmSensor alarm:create', function () {
     expect(published).to.eql([]);
   });
 
+  it('drops an aid sent in the message', async () => {
+    syncOn = true;
+    expect(await sensor.createAlarm({ type: 'weak_password', aid: '1;touch /tmp/x', 'p.device.mac': 'AA:BB:CC:DD:EE:FF' })).to.eql({ ok: true });
+    expect(published).to.eql([['alarm:create', { type: 'weak_password', 'p.device.mac': 'AA:BB:CC:DD:EE:FF' }]]);
+  });
+
   it('passes any typed alarm on to be created with MSP alarm sync on', async () => {
     syncOn = true;
     expect(await sensor.createAlarm({ type: 'weak_password' })).to.eql({ ok: true });
     expect(await sensor.createAlarm({ ...mspAlarm })).to.eql({ ok: true });
     expect(await sensor.createAlarm({})).to.eql({ err: 'must specify alarm type' });
     expect(published.map(p => p[1].type)).to.eql(['weak_password', 'customized_msp']);
+  });
+});
+
+describe('Alarm onGenerated', function () {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const f = require('../net2/Firewalla.js');
+  const Alarm = require('../alarm/Alarm.js');
+  let dir, getUserConfigFolder;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alarm-hook-'));
+    fs.mkdirSync(path.join(dir, 'post_alarm_generated.d'));
+    const hook = path.join(dir, 'post_alarm_generated.d', 'record');
+    fs.writeFileSync(hook, `#!/bin/sh\nprintf '%s' "$ALARM_ID" > ${dir}/seen\n`);
+    fs.chmodSync(hook, 0o755);
+    getUserConfigFolder = f.getUserConfigFolder;
+    f.getUserConfigFolder = () => dir;
+  });
+
+  afterEach(() => {
+    f.getUserConfigFolder = getUserConfigFolder;
+    fs.rmSync ? fs.rmSync(dir, { recursive: true, force: true }) : require('child_process').execFileSync('rm', ['-rf', dir]);
+  });
+
+  it('passes the aid to the hooks as ALARM_ID and runs nothing in it', async () => {
+    const alarm = new Alarm.Alarm('ALARM_WEAK_PASSWORD', Date.now() / 1000, 'device', {});
+    alarm.aid = `1; touch ${dir}/pwned`;
+    await alarm.onGenerated();
+    expect(fs.readFileSync(path.join(dir, 'seen'), 'utf8')).to.equal(alarm.aid);
+    expect(fs.existsSync(path.join(dir, 'pwned'))).to.equal(false);
   });
 });
