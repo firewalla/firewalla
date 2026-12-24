@@ -3125,7 +3125,7 @@ class PolicyManager2 {
       const p = matchedPolicies[0]
       // still match allow policy with ip/domain, in other words
       // allow policy on a very specific target is considered as an exception for alarm
-      if (p.action == 'allow' && !['ip', 'remoteIpPort', 'domain', 'dns'].includes(p.type)) {
+      if (p.action == 'allow' && !Policy.ALARM_MUTING_ALLOW_TYPES.includes(p.type)) {
         log.info('ignore matched allow policy:', p.pid, p.action, p.type, p.target)
         return false
       } else {

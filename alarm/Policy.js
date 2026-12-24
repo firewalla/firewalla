@@ -886,6 +886,10 @@ class Policy {
 // port as the device, after the constructor has filtered scope
 Policy.ID_TARGET_TYPES = ["tag", "network", "category", "country", "devicePort"];
 
+// an allow on one of these specific targets still mutes a matching alarm: the user allowed exactly
+// that destination
+Policy.ALARM_MUTING_ALLOW_TYPES = ["ip", "remoteIpPort", "domain", "dns"];
+
 // what a rule may override in the disturbance parameters, i.e. what PolicyDisturbManager's own
 // defaults hold. anything else would be overriding a rule field instead
 Policy.DISTURB_METHOD_KEYS = ["rateLimit", "dropPacketRate", "increaseLatency"];
