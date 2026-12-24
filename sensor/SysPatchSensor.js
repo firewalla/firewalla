@@ -40,6 +40,15 @@ function isValidPatch(p) {
     && typeof p.remotePath == 'string' && validRemotePath.test(p.remotePath)
 }
 
+const debPrefix = '/data/patch/deb/'
+
+// a line this sensor writes, see writeAssetsFile() below
+function isValidLine(line) {
+  const params = line.split(' ')
+  if (params.length != 3 || !params[0].startsWith(debPrefix) || params[2] != '644') return false
+  return isValidPatch({name: params[0].substring(debPrefix.length), remotePath: params[1]})
+}
+
 /* How things work here
  * 1. gets hotfix list from cloudConfig
  * 2. convert the list to hotfix.lst under ~/.firewalla/config/assets.d
@@ -49,9 +58,25 @@ function isValidPatch(p) {
 
 class SysPatchSensor extends Sensor {
   async run() {
-    this.hookFeature(featureName)
     // save binded version for removeListener()
     this.eventListener = this.configListener.bind(this)
+    await this.removeInvalidAssetsFile()
+    this.hookFeature(featureName)
+  }
+
+  // a build from before the name/remotePath validation could have written an injected line here.
+  // the file outlives the upgrade and the daily cron keeps evaluating it, while writeAssetsFile()
+  // only rewrites it when the hotfix list is non-empty, so it survives an empty list and a disabled
+  // feature. drop any file holding a line this sensor would never write
+  async removeInvalidAssetsFile() {
+    const content = await fsp.readFile(assetFilePath, {encoding: 'utf8'}).catch(err => null)
+    if (content == null) return
+    if (content.split('\n').filter(line => line.length).every(isValidLine)) return
+
+    log.warn('Removing hotfix assets file with invalid entries')
+    await fsp.unlink(assetFilePath).catch(err => {
+      log.error('Error removing patch file', err)
+    })
   }
 
   configListener(channel, _) {
