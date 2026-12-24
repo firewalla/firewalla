@@ -33,8 +33,8 @@ const LRU = require('lru-cache');
 const RDNS_TTL_REFRESH_PERIOD = 1800 * 1000;
 
 // number of rdns keys read per pipeline when expanding a domain pattern via subdomains2:<suffix>, and number of
-// names read and written per batch when migrating legacy sets. pipelineAndLog() wraps a batch in MULTI/EXEC,
-// 5000 reads were measured to block redis for 60~85ms on gold
+// names read and written per batch when migrating legacy sets. 5000 reads in one MULTI/EXEC were measured to
+// block redis for 60~85ms on gold
 const SUBDOMAIN_BATCH_SIZE = 1000;
 
 // subdomains2:<suffix> is a zset of subdomain names seen under a suffix, score is the last seen timestamp.

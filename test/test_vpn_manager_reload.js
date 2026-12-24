@@ -24,8 +24,8 @@ const childProcess = require('child_process');
 
 const logger = () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, verbose: () => {} });
 
-// VpnManager with every box-facing module stubbed. The confgen command runs in a real shell, with
-// the flock/confgen.sh part replaced by `true` or `false`, so its exit status is what a box would see.
+// VpnManager with every box-facing module stubbed. confgen.sh is never run: its flock argv is
+// recorded and confgen.ok decides whether it resolves or rejects, like its exit status on a box.
 // systemctl is only recorded. With realStart, start() runs as on a box instead of being stubbed
 function loadVpnManager(home, confgen, realStart = false) {
   const upnp = {
@@ -46,14 +46,25 @@ function loadVpnManager(home, confgen, realStart = false) {
     myResolver6: () => null,
     myDefaultDns: () => ['192.168.1.1'],
     myDefaultDns6: () => [],
+    inMySubnets4: () => false,
+    inMySubnet6: () => false,
   };
   const commands = [];
   const exec = (cmd, callback) => {
     commands.push(cmd);
     if (cmd.includes('systemctl'))
       return callback(null, '', '');
-    // sync can stall for minutes on a busy dev machine; its own status is 0 like `true`
-    childProcess.exec(cmd.replace(/flock -n \S+ -c '[^']*'/, confgen.ok ? 'true' : 'false').replace(/ sync$/, ' true'), callback);
+    childProcess.exec(cmd, callback);
+  };
+  // argv and options are kept apart: a joined string would hide the argument boundaries,
+  // which is what running confgen.sh without a shell is about
+  const execFileCalls = [];
+  const execFile = async (file, args, options) => {
+    execFileCalls.push({ file, args: args || [], options });
+    commands.push([file, ...(args || [])].join(' '));
+    if (file === 'flock' && !confgen.ok)
+      throw new Error('confgen.sh failed');
+    return { stdout: '' };
   };
   const VpnManager = proxyquire('../vpn/VpnManager.js', {
     '../net2/logger.js': logger,
@@ -62,12 +73,12 @@ function loadVpnManager(home, confgen, realStart = false) {
     'child_process': { exec },
     '../net2/SysManager.js': sysManager,
     '../net2/Firewalla.js': { isMain: () => false, getFirewallaHome: () => home },
-    '../platform/PlatformLoader.js': { getPlatform: () => ({ getDHKeySize: () => 1024, applyProfile: () => {} }) },
+    '../platform/PlatformLoader.js': { getPlatform: () => ({ getDHKeySize: () => 1024, applyProfile: () => {}, getVPNServerDefaultProtocol: () => 'udp' }) },
     '../util/IPUtil.js': { isPrivate: () => true },
     '../net2/Mode.js': { isRouterModeOn: async () => false, getSetupMode: async () => 'router' },
     '../net2/FireRouter.js': { getWanIntfNames: () => ['eth0'] },
     '../sensor/SensorEventManager.js': { getInstance: () => ({ on: () => {}, sendEventToFireMain: () => {} }) },
-    'child-process-promise': { execFile: async () => ({ stdout: '' }) },
+    'child-process-promise': { execFile },
     '../extension/common/key.js': {},
     '../util/redis_manager.js': { getPublishClient: () => ({ publishAsync: async () => {} }) },
     '../extension/upnp/upnp.js': class { constructor() { return upnp; } },
@@ -92,7 +103,7 @@ function loadVpnManager(home, confgen, realStart = false) {
   vpn.setIptables = async () => {};
   vpn.updateOverlayNetworkDNAT = async () => {};
   vpn.updateMultiWanDNAT = async () => {};
-  return { vpn, upnp, commands };
+  return { vpn, upnp, commands, execFileCalls };
 }
 
 describe('VpnManager network reload gate', function () {
@@ -142,7 +153,8 @@ describe('VpnManager network reload gate', function () {
     confgen.ok = false;
     expect(await reload(vpn)).to.equal(false);
     expect(vpn.confgenFailed).to.equal(true);
-    expect(commands[0]).to.match(/' && sync$/);
+    expect(commands[0]).to.match(/^flock -n \S+ sudo ENCRYPT=1024 \.\/confgen\.sh server /);
+    expect(commands).to.not.include('sync');
     confgen.ok = true;
     expect(await reload(vpn)).to.equal(true);
     expect(vpn.confgenFailed).to.equal(false);
@@ -173,6 +185,51 @@ describe('VpnManager network reload gate', function () {
     confgen.ok = true;
     expect(await reload(vpn)).to.equal(true);
     expect(commands).to.include('sudo systemctl restart openvpn@server');
+  });
+
+  const confgenArgv = (execFileCalls) => {
+    const call = execFileCalls.find(c => c.file === 'flock');
+    expect(call.options).to.have.property('cwd', `${home}/vpn`);
+    return call.args;
+  };
+
+  it('drops vpn config values that are not an address, a port or a protocol', async () => {
+    const { vpn, execFileCalls } = loadVpnManager(home, confgen);
+    await vpn.configure({
+      serverNetwork: "10.115.0.0';sudo touch /tmp/a6;#",
+      netmask: "255.255.255.0';sudo touch /tmp/a6;#",
+      localPort: "1194';sudo touch /tmp/a6;#",
+      externalPort: "1194';sudo touch /tmp/a6;#",
+      protocol: "udp';sudo touch /tmp/a6;#",
+      // ip-address takes everything after % as a zone id, with no character restriction
+      serverNetwork6: "fd00:1234:5678::/64%;sudo touch /tmp/a6;#",
+    });
+    for (const arg of confgenArgv(execFileCalls))
+      expect(arg).to.not.match(/[;'`$%]|\s/);
+    expect(vpn.localPort).to.equal('1194');
+    expect(vpn.externalPort).to.equal('1194');
+    expect(vpn.protocol).to.equal('udp');
+    expect(vpn.netmask).to.equal('255.255.255.0');
+    expect(vpn.serverNetwork).to.match(/^\d+\.\d+\.\d+\.\d+$/);
+    expect(vpn.serverNetwork6).to.match(/^fd[0-9a-f]{2}:[0-9a-f:]+\/64$/);
+  });
+
+  it('passes valid vpn config values to confgen unchanged, one per argument', async () => {
+    const { vpn, execFileCalls } = loadVpnManager(home, confgen);
+    await vpn.configure({
+      serverNetwork: '10.77.88.0',
+      netmask: '255.255.255.0',
+      localPort: 1195,
+      externalPort: '11940',
+      protocol: 'tcp',
+      serverNetwork6: 'fd11:2233:4455:6677::/64',
+    });
+    expect(confgenArgv(execFileCalls)).to.deep.equal(['-n', '/dev/shm/vpn_confgen_lock_file',
+      'sudo', 'ENCRYPT=1024', './confgen.sh', 'server', '192.168.1.1', '10.77.88.0', '255.255.255.0',
+      '1195', 'tcp', '2001:4860:4860::8888', 'fd11:2233:4455:6677::/64']);
+    expect(vpn.localPort).to.equal(1195);
+    expect(vpn.externalPort).to.equal('11940');
+    expect(execFileCalls.map(call => call.file)).to.include('sync');
   });
 
   it('reinstalls the port mapping refresh when the server is started again after a stop', async () => {

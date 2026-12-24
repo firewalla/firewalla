@@ -1100,7 +1100,7 @@ class ACLAuditLogPlugin extends Sensor {
         // catch this to proceed onto the next iteration
         try {
           log.silly(transaction)
-          await rclient.pipelineAndLog(transaction)
+          await rclient.pipelineAndLog(transaction, true)
           log.debug("Audit:Save:Aggregated", key, start, end, records.length, '=>', Object.keys(stash).length);
         } catch (err) {
           log.error("Audit:Save:Error", err);

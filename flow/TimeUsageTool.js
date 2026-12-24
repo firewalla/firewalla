@@ -26,6 +26,9 @@ const Constants = require("../net2/Constants.js");
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 
+// number of redis reads sent in one pipeline
+const READ_BATCH_SIZE = 500;
+
 class TimeUsageTool {
   constructor() {
     if (f.isMain() || f.isApi()) {
@@ -78,24 +81,41 @@ class TimeUsageTool {
     return value || {};
   }
 
-  async getFilledBuckets(uid, app, begin, end, granularity = "hour") {
+  // sends read commands in pipelines, one after another, and returns the results in the same order
+  async readInBatches(commands) {
+    const results = [];
+    for (let i = 0; i < commands.length; i += READ_BATCH_SIZE) {
+      const batch = await rclient.pipelineAndLog(commands.slice(i, i + READ_BATCH_SIZE));
+      const error = batch.find(r => r instanceof Error);
+      if (error) throw error;
+      results.push(...batch);
+    }
+    return results;
+  }
+
+  // reads is an array of {uid, app, hour}, returns a map from hour key to its minute buckets
+  async getHourBucketsBatch(reads) {
+    const keys = reads.map(({uid, app, hour}) => this.getHourKey(uid, app, hour * 3600));
+    const results = await this.readInBatches(keys.map(key => ['hgetall', key]));
+    return _.zipObject(keys, results.map(value => value || {}));
+  }
+
+  // hourBuckets comes from getHourBucketsBatch, an hour that is not in it has no usage
+  getFilledBuckets(hourBuckets, uid, app, begin, end, granularity = "hour") {
     const result = {};
     const beginMin = Math.floor(begin / 60);
     const endMin = Math.floor((end - 1) / 60); // end excluded
     const beginHour = Math.floor(beginMin / 60);
     const endHour = Math.floor(endMin / 60);
-    const hours = [];
-    for (let hour = beginHour; hour <= endHour; hour++)
-      hours.push(hour);
-    await Promise.all(hours.map(async (hour) => {
-      const buckets = await this.getHourBuckets(uid, app, hour);
+    for (let hour = beginHour; hour <= endHour; hour++) {
+      const buckets = hourBuckets[this.getHourKey(uid, app, hour * 3600)] || {};
       for (let minOfHour = (hour === beginHour ? beginMin % 60 : 0); minOfHour <= (hour === endHour ? endMin % 60 : 59); minOfHour++) {
         if (!isNaN(buckets[`${minOfHour}`]) && buckets[`${minOfHour}`] > 0) {
           const key = granularity === "hour" ? `${hour * 3600}` : `${hour * 3600 + minOfHour * 60}`;
           result[key] = (result[key] || 0) + Number(buckets[minOfHour]);
         }
       }
-    }));
+    }
     return result;
   }
 
@@ -126,23 +146,41 @@ class TimeUsageTool {
     this.changedKeys.add(key);
   }
 
-  // begin included, end excluded
+  // begin included, end excluded, returns a map from each hour to its associated uids
   async getUIDAssociation(containerKey, begin, end) {
     const beginHour = Math.floor(begin / 3600);
     const endHour = Math.floor((end - 1) / 3600);
-    const elems = {};
-    for (let hour = beginHour; hour <= endHour; hour++) {
-      const key = `assoc:${containerKey}:${hour * 3600}`;
-      const uids = await rclient.smembersAsync(key) || [];
-      for (const uid of uids)
-        elems[uid] = 1;
-    }
-    return Object.keys(elems);
+    const hours = [];
+    for (let hour = beginHour; hour <= endHour; hour++)
+      hours.push(hour);
+    const uids = await this.readInBatches(hours.map(hour => ['smembers', `assoc:${containerKey}:${hour * 3600}`]));
+    return _.zipObject(hours, uids);
   }
 
   // begin included, end excluded
   async getAppTimeUsageStats(uid, containerUid, apps = [], begin, end, granularity, uidIsDevice = false, includeSlots = true, includeIntervals = true) {
-    const macs = uidIsDevice ? [uid] : await this.getUIDAssociation(uid, begin, end);
+    const hourMacs = uidIsDevice ? {} : await this.getUIDAssociation(uid, begin, end);
+    const macs = uidIsDevice ? [uid] : _.union(...Object.values(hourMacs));
+    const uidKey = containerUid ? `${uid}@${containerUid}` : uid;
+    // use device-tag or device-intf associated key to query
+    const getDeviceKey = mac => (uidIsDevice || uid === "global") ? (containerUid ? `${mac}@${containerUid}` : mac) : `${mac}@${uid}`;
+
+    // usage of a container is always recorded together with the association of its device in the same hour,
+    // so an hour without associated devices has no usage. this also holds for minutes recorded ahead of time
+    const reads = [];
+    for (let hour = Math.floor(begin / 3600); hour <= Math.floor((end - 1) / 3600); hour++) {
+      if (uidIsDevice || !_.isEmpty(hourMacs[hour]))
+        reads.push(...apps.map(app => ({uid: uidKey, app, hour})));
+    }
+    const hourBuckets = await this.getHourBucketsBatch(reads);
+    // the key of a device is already read above if uid is a device
+    if (!uidIsDevice && includeIntervals) {
+      const usedReads = reads.filter(({uid, app, hour}) => !_.isEmpty(hourBuckets[this.getHourKey(uid, app, hour * 3600)]));
+      Object.assign(hourBuckets, await this.getHourBucketsBatch(
+        _.flatMap(usedReads, ({app, hour}) => hourMacs[hour].map(mac => ({uid: getDeviceKey(mac), app, hour})))
+      ));
+    }
+
     const timezone = sysManager.getTimezone();
     const appTimeUsage = {};
     const appTimeUsageTotal = {slots: {}};
@@ -174,7 +212,7 @@ class TimeUsageTool {
     }
 
     await Promise.all(apps.map(async (app) => {
-      const buckets = await this.getFilledBuckets(containerUid ? `${uid}@${containerUid}` : uid, app, begin, end, "minute");
+      const buckets = this.getFilledBuckets(hourBuckets, uidKey, app, begin, end, "minute");
       const appResult = {};
       const category = await this.getAppCategory(app) || "none"; // categorize an app into a placeholder category, UI may it as "Other" in category-level drill down
       appResult.category = category;
@@ -228,7 +266,7 @@ class TimeUsageTool {
       appResult.devices = {};
       if (_.isArray(macs)) {
         await Promise.all(macs.map(async (mac) => {
-          const buckets = await this.getFilledBuckets((uidIsDevice || uid === "global") ? (containerUid ? `${mac}@${containerUid}` : mac) : `${mac}@${uid}`, app, begin, end, "minute"); // use device-tag or device-intf associated key to query
+          const buckets = this.getFilledBuckets(hourBuckets, getDeviceKey(mac), app, begin, end, "minute");
           const bucketKeys = Object.keys(buckets);
           const totalMins = bucketKeys.reduce((v, k) => v + buckets[k], 0);
           const uniqueMins = bucketKeys.length;
