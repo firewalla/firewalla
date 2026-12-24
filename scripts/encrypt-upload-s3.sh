@@ -5,6 +5,9 @@
 # $3: url
 # $4: fullcontrol
 
+PASSWORD=${SENDLOG_PASSWORD:-$2}
+URL=${SENDLOG_URL:-$3}
+
 STAGE=/home/pi/tmp/sendlog
 
 cleanup() {
@@ -31,11 +34,11 @@ gzip -t "$STAGE/support.tar.gz" 2>/dev/null || fail "techsupport bundle is incom
 
 if ! command -v gpg >/dev/null; then
   # newer platform images ship without gnupg; this writes the same OpenPGP format
-  PASSPHRASE="$2" /home/pi/firewalla/bin/node /home/pi/firewalla/scripts/pgp_encrypt.js "$STAGE/support.tar.gz" "$STAGE/support.tar.gz.gpg"
+  PASSPHRASE="$PASSWORD" /home/pi/firewalla/bin/node /home/pi/firewalla/scripts/pgp_encrypt.js "$STAGE/support.tar.gz" "$STAGE/support.tar.gz.gpg"
 elif [[ $(gpg --version | head -n 1 | awk '{print $3}' | awk -F. '{print $1}') == "1" ]]; then
-  gpg --passphrase "$2" --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
+  gpg --passphrase "$PASSWORD" --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
 else
-  echo "$2" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
+  echo "$PASSWORD" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 "$STAGE/support.tar.gz"
 fi
 gpg_rc=$?
 [[ $gpg_rc -eq 0 && -s "$STAGE/support.tar.gz.gpg" ]] || fail "gpg failed with code $gpg_rc"
@@ -45,9 +48,9 @@ mv "$STAGE/support.tar.gz.gpg" "$STAGE/$1" || fail "cannot move encrypted bundle
 
 if [ -z "$4" ]
    then 
-       curl -sS --fail --upload-file "$STAGE/$1" "$3"
+       curl -sS --fail --upload-file "$STAGE/$1" "$URL"
    else 
-       curl -sS --fail --upload-file "$STAGE/$1" -H 'x-amz-acl: bucket-owner-full-control' "$3"
+       curl -sS --fail --upload-file "$STAGE/$1" -H 'x-amz-acl: bucket-owner-full-control' "$URL"
 fi
 rc=$?
 exit $rc

@@ -77,8 +77,8 @@ class GostDockerClient extends DockerBaseVPNClient {
     return ["1.0.0.1", "8.8.8.8", "9.9.9.9"];
   }
 
-  async _checkInternetAvailability() {
-    return this._checkInternetByCurl();
+  async _checkInternetAvailability(quick) {
+    return this._checkInternetByCurl(quick);
   }
 
   async getStatistics() {

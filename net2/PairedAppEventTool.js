@@ -43,7 +43,7 @@ class PairedAppEventTool {
   async addPending(eid, info = {}) {
     if (!eid) return;
     const record = Object.assign({}, info, { ts: info.ts || Date.now() });
-    log.forceInfo(`Record pending paired app ${eid}`, record);
+    log.verbose(`Record pending paired app ${eid}`, record);
     await rclient.hsetAsync(KEY_PAIRED_PENDING, eid, JSON.stringify(record));
   }
 
@@ -122,7 +122,7 @@ class PairedAppEventTool {
     if (info.name) labels.name = info.name;
     if (info.dName) labels.dName = info.dName;
 
-    log.forceInfo(`Fire ${EVENT_TYPE} event of ${eid}`, labels);
+    log.verbose(`Fire ${EVENT_TYPE} event of ${eid}`, labels);
     await era.addNotifiedActionEvent(EVENT_TYPE, 1, labels, ts);
   }
 }
