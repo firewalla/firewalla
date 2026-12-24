@@ -18,5 +18,21 @@
       [ 2, 800000, 2000000, "ondemand" ],
       [ 3, 800000, 2000000, "ondemand" ]
     ]
-  }
+  },
+  "nic_feature": [
+    [ "eth0", "rx-udp-gro-forwarding", "on" ],
+    [ "eth1", "rx-udp-gro-forwarding", "on" ],
+    [ "eth2", "rx-udp-gro-forwarding", "on" ],
+    [ "eth3", "rx-udp-gro-forwarding", "on" ]
+  ],
+  "rx_flow_hash": [
+    [ "eth0", "udp4", "sdfn" ],
+    [ "eth0", "udp6", "sdfn" ],
+    [ "eth1", "udp4", "sdfn" ],
+    [ "eth1", "udp6", "sdfn" ],
+    [ "eth2", "udp4", "sdfn" ],
+    [ "eth2", "udp6", "sdfn" ],
+    [ "eth3", "udp4", "sdfn" ],
+    [ "eth3", "udp6", "sdfn" ]
+  ]
 }
