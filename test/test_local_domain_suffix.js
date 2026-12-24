@@ -18,7 +18,7 @@ const chai = require('chai');
 const expect = chai.expect;
 const proxyquire = require('proxyquire');
 
-const { isLocalDomainSuffixValid, getLocalDomainSuffix } = require('../util/util.js');
+const { isLocalDomainSuffixValid, getLocalDomainSuffix, isReservedLocalHostname } = require('../util/util.js');
 
 // a suffix that turns the one-line dnsmasq directive into three
 const INJECTION = 'lan\naddress=/inject.test/1.2.3.4\n#';
@@ -60,6 +60,19 @@ describe('isLocalDomainSuffixValid', () => {
       expect(isLocalDomainSuffixValid(suffix), JSON.stringify(suffix)).to.be.false;
     for (const suffix of [undefined, null, 42, {}, ['lan'], true])
       expect(isLocalDomainSuffixValid(suffix), String(suffix)).to.be.false;
+  });
+});
+
+describe('isReservedLocalHostname', () => {
+
+  it('should match localhost as the first label and the box own name', () => {
+    for (const alias of ['localhost', 'localhost.foo', 'fire.walla', 'overlay.fire.walla'])
+      expect(isReservedLocalHostname(alias), alias).to.be.true;
+  });
+
+  it('should not match other names', () => {
+    for (const alias of ['fire', 'firewalla', 'fire.walla2', 'myfire.walla', 'foo.localhost', 'mylocalhost', 'wpad', 'isatap'])
+      expect(isReservedLocalHostname(alias), alias).to.be.false;
   });
 });
 
