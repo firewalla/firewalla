@@ -440,6 +440,34 @@ class Policy {
     return !strict || this.direction !== "outbound" || outbound;
   }
 
+  // an allow that enforcement applies to the alarm's flow wherever it lands: no condition the alarm
+  // can't confirm, and no specific target (those mute the alarm anyway)
+  coversAlarmFlow(alarm) {
+    return this.action === 'allow' && !Policy.ALARM_MUTING_ALLOW_TYPES.includes(this.type) &&
+      // an alarm without a direction defaults to outbound, which is not evidence enough here
+      this.matchesDirection(alarm, true) && (this.direction !== 'outbound' || alarm['p.local_is_client'] === '1') &&
+      // an internet rule leaves out the local networks, which the alarm can't show reliably
+      !['mac', 'internet'].includes(this.type) &&
+      (!this.localPort || alarm['p.device.port']) && (!this.remotePort || alarm['p.dest.port']) && (!this.protocol || alarm['p.protocol']) &&
+      !this.upnp && !Number.isInteger(this.ipttl) && !this.dnsmasq_only && !this.wanUUID && !this.owanUUID &&
+      !this.origDst && !this.origDport && !this.dscpClass
+  }
+
+  // enforcement places this rule on the alarm's own device (DEV), or somewhere this can't tell.
+  // matched: the rule matched the alarm, so any scope or guids it has is the alarm's device
+  isBeforeTagsOf(alarm, matched = false) {
+    const mac = String(alarm['p.device.mac']).toUpperCase()
+    const guid = alarm['p.device.guid']
+    const target = String(this.target).toUpperCase()
+    return _.isArray(this.scope) && (matched ? !_.isEmpty(this.scope) : this.scope.some(m => String(m).toUpperCase() === mac)) ||
+      _.isArray(this.guids) && (matched ? !_.isEmpty(this.guids) : Boolean(guid) && this.guids.includes(guid)) ||
+      // rules whose target names the device, which _enforce turns into its scope
+      ['mac', 'internet'].includes(this.type) && hostTool.isMacAddress(this.target) && target === mac ||
+      this.type === 'devicePort' && (matched || target.startsWith(mac + ':')) ||
+      this.type === 'device' && (_.isEmpty(this.scope) || target === mac) ||
+      Boolean(this.parentRgId)
+  }
+
   // the entries of this.tag that cover the alarm's device: its network, or a tag the alarm carries
   matchedTags(alarm) {
     return this.tag.filter(t =>
@@ -541,7 +569,7 @@ class Policy {
       return false
     }
 
-    // for each policy type
+    // for each policy type; keep Policy.ALARM_MATCH_TYPES in step with these cases
     switch (this.type) {
       case "ip":
         if (alarm['p.dest.ip']) {
@@ -889,6 +917,9 @@ Policy.ID_TARGET_TYPES = ["tag", "network", "category", "country", "devicePort"]
 // an allow on one of these specific targets still mutes a matching alarm: the user allowed exactly
 // that destination
 Policy.ALARM_MUTING_ALLOW_TYPES = ["ip", "remoteIpPort", "domain", "dns"];
+
+// the rule types match() compares with an alarm; a rule of any other type never matches one
+Policy.ALARM_MATCH_TYPES = ["ip", "net", "dns", "domain", "mac", "category", "devicePort", "remotePort", "country"];
 
 // what a rule may override in the disturbance parameters, i.e. what PolicyDisturbManager's own
 // defaults hold. anything else would be overriding a rule field instead
