@@ -167,6 +167,17 @@ class SSDPSensor extends Sensor {
     }
   }
 
+  hasIPv4Interface(ifaces) {
+    let addresses;
+    try {
+      addresses = os.networkInterfaces();
+    } catch (err) {
+      log.warn(`Failed to read network interfaces`, err.message);
+      return true;
+    }
+    return ifaces.some(name => Array.isArray(addresses[name]) && addresses[name].some(a => a.internal == false && a.family == "IPv4"));
+  }
+
   // a forced reload is kept on the gate until the timer below runs, a later call in the same window cannot drop it
   scheduleReload(force = false) {
     if (force)
@@ -199,6 +210,14 @@ class SSDPSensor extends Sensor {
       this.ssdpClient.stop();
     this.ssdpClient = null;
     const ifaces = this.listenIntfNames();
+    if (!this.hasIPv4Interface(ifaces)) {
+      if (!this.noIPv4InterfaceLogged) {
+        log.info(`No IPv4 address on monitored interfaces [${ifaces.join(",")}], skip SSDP search until one is available`);
+        this.noIPv4InterfaceLogged = true;
+      }
+      return;
+    }
+    this.noIPv4InterfaceLogged = false;
     this.ssdpClient = new SSDPClient({interfaces: ifaces, explicitSocketBind: true});
     this.ssdpClient.on('response', (header, statusCode, rinfo) => {
       this.onResponse(header, statusCode, rinfo)

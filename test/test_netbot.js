@@ -819,6 +819,120 @@ describe('test netbot', function(){
 
 });
 
+describe('test minimum app version', function() {
+  const versionKey = Constants.REDIS_KEY_APP_MIN_VERSION;
+  const legacyKey = 'sys:version:app:min';
+  const whitelistKey = 'sys:eid:whitelist:item';
+  // an item no handler knows: a request that passes the check fails later, but never with 403
+  const item = 'minAppVersionTestItem';
+  let savedVersions, savedLegacy;
+
+  function send(mtype, item, appInfo, value, from) {
+    return netbot.msgHandler(gid, {
+      mtype: 'msg',
+      message: {
+        type: 'jsondata', from, suppressLog: true,
+        appInfo: Object.assign({ eid: 'test-eid-minver' }, appInfo),
+        obj: { mtype, type: 'jsonmsg', data: { item, value } },
+      },
+    });
+  }
+
+  before(async () => {
+    savedVersions = await rclient.hgetallAsync(versionKey);
+    savedLegacy = await rclient.getAsync(legacyKey);
+  });
+
+  beforeEach(async () => {
+    await rclient.unlinkAsync(versionKey, legacyKey);
+  });
+
+  after(async () => {
+    await rclient.unlinkAsync(versionKey, legacyKey);
+    if (savedVersions) await rclient.hmsetAsync(versionKey, savedVersions);
+    if (savedLegacy) await rclient.setAsync(legacyKey, savedLegacy);
+  });
+
+  it('should deny set and cmd from an ios app below the minimum', async () => {
+    await rclient.hsetAsync(versionKey, 'ios', '1.71-41');
+    for (const mtype of ['set', 'cmd']) {
+      const resp = await send(mtype, item, { platform: 'ios', version: '1.71-18' });
+      expect(resp.code).to.equal(403);
+      expect(resp.message).to.include('ios 1.71-41');
+    }
+    expect((await send('set', item, { platform: 'ios', version: '1.71-41' })).code).to.not.equal(403);
+    expect((await send('set', item, { platform: 'ios', version: '1.72-1' })).code).to.not.equal(403);
+  });
+
+  it('should compare android and msp build numbers', async () => {
+    await rclient.hmsetAsync(versionKey, { android: '1.71 (23)', msp: '2.13.0(121)' });
+    expect((await send('set', item, { platform: 'android', version: '1.71 (22)' })).code).to.equal(403);
+    expect((await send('set', item, { platform: 'android', version: '1.71 (23)' })).code).to.not.equal(403);
+    expect((await send('set', item, { platform: 'msp', version: '2.13.0(119)' })).code).to.equal(403);
+    expect((await send('set', item, { platform: 'msp', version: '2.13.0(121)' })).code).to.not.equal(403);
+  });
+
+  it('should deny a checked platform that sends no version', async () => {
+    await rclient.hsetAsync(versionKey, 'ios', '1.71-41');
+    expect((await send('set', item, { platform: 'ios' })).code).to.equal(403);
+  });
+
+  it('should not check get, other platforms, iRocoX or whitelisted items', async () => {
+    await rclient.hmsetAsync(versionKey, { ios: '1.71-41', msp: '2.13.0(121)' });
+    const old = { platform: 'ios', version: '1.71-18' };
+    expect((await send('get', 'minAppVersion', old)).code).to.equal(200);
+    expect((await send('set', item, { platform: 'web' })).code).to.not.equal(403);
+    expect((await send('set', item, { platform: 'android', version: '1.0 (1)' })).code).to.not.equal(403);
+    expect((await send('set', item, old, undefined, 'iRocoX')).code).to.not.equal(403);
+    const added = await rclient.saddAsync(whitelistKey, item);
+    try {
+      expect((await send('set', item, old)).code).to.not.equal(403);
+    } finally {
+      if (added) await rclient.sremAsync(whitelistKey, item);
+    }
+  });
+
+  it('should fall back to the legacy minimum for ios and android only', async () => {
+    await rclient.setAsync(legacyKey, '1.71-41');
+    expect((await send('set', item, { platform: 'ios', version: '1.71-18' })).code).to.equal(403);
+    expect((await send('set', item, { platform: 'android', version: '1.71-18' })).code).to.equal(403);
+    expect((await send('set', item, { platform: 'msp', version: '1.0.0(1)' })).code).to.not.equal(403);
+    await rclient.hsetAsync(versionKey, 'ios', '1.70-1');
+    expect((await send('set', item, { platform: 'ios', version: '1.71-18' })).code).to.not.equal(403);
+    expect((await send('get', 'minAppVersion', {})).data).to.eql({ ios: '1.70-1', android: '1.71-41' });
+  });
+
+  it('should set and get the minimum versions', async () => {
+    const versions = { ios: '1.71-41', android: '1.71 (23)', msp: '2.13.0(121)' };
+    let resp = await send('set', 'minAppVersion', {}, versions);
+    expect(resp.code).to.equal(200);
+    expect(resp.data).to.eql(versions);
+    expect(await rclient.hgetallAsync(versionKey)).to.eql(versions);
+    expect(await rclient.getAsync(legacyKey)).to.be.null;
+
+    // a client below the minimum can still change it, so a minimum set too high can be lowered
+    resp = await send('set', 'minAppVersion', { platform: 'ios', version: '1.71-18' }, { ios: '1.71-1', msp: '' });
+    expect(resp.code).to.equal(200);
+    expect(resp.data).to.eql({ ios: '1.71-1' });
+
+    resp = await send('get', 'minAppVersion', {});
+    expect(resp.data).to.eql({ ios: '1.71-1' });
+
+    resp = await send('set', 'minAppVersion', {}, {});
+    expect(resp.code).to.equal(200);
+    expect(await rclient.existsAsync(versionKey)).to.equal(0);
+  });
+
+  it('should reject unknown platforms, malformed versions and a value that is not an object', async () => {
+    await rclient.hsetAsync(versionKey, 'ios', '1.71-41');
+    for (const value of [{ web: '1.0' }, { ios: '1.71 build 41' }, { android: 1.71 }, { msp: '2.13.0-(1)' }, true, 71, '1.71-41', ['1.71-41'], null, undefined]) {
+      const resp = await send('set', 'minAppVersion', {}, value);
+      expect(resp.code).to.equal(400, JSON.stringify(value));
+    }
+    expect(await rclient.hgetallAsync(versionKey)).to.eql({ ios: '1.71-41' });
+  });
+});
+
 describe('test familyDnsTest', function() {
   this.timeout(30000);
 
@@ -1208,6 +1322,44 @@ describe('test netbot input validation', function() {
     });
   });
 
+  describe('connectivityTest', function() {
+
+    const badSwitch = ['true', 1, 0, null, {}, [true], 'yes'];
+
+    for (const connectivityTest of badSwitch) {
+      for (const item of ['saveVpnProfile', 'saveOvpnProfile']) {
+        it(`${item} rejects ${JSON.stringify(connectivityTest)}`, async () => {
+          await shouldReject(() => cmd(item, {type: 'openvpn', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^'connectivityTest' should be a boolean$/);
+        });
+      }
+    }
+
+    for (const connectivityTest of [true, false]) {
+      it(`saveOvpnProfile accepts ${connectivityTest}`, async () => {
+        await shouldReject(() => cmd('saveOvpnProfile', {type: 'no_such_type', profileId: 'vpn_1', settings: {connectivityTest}}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
+  describe('pingTestLossRate', function() {
+
+    const badRate = [100, -1, 120, '30', null, true, {}, [50]];
+
+    for (const pingTestLossRate of badRate) {
+      for (const item of ['saveVpnProfile', 'saveOvpnProfile']) {
+        it(`${item} rejects ${JSON.stringify(pingTestLossRate)}`, async () => {
+          await shouldReject(() => cmd(item, {type: 'openvpn', profileId: 'vpn_1', settings: {pingTestLossRate}}), 400, /^'pingTestLossRate' should be a number between 0 and 99$/);
+        });
+      }
+    }
+
+    for (const pingTestLossRate of [0, 50, 99, 33.5]) {
+      it(`saveOvpnProfile accepts ${pingTestLossRate}`, async () => {
+        await shouldReject(() => cmd('saveOvpnProfile', {type: 'no_such_type', profileId: 'vpn_1', settings: {pingTestLossRate}}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
   describe('category domain', function() {
 
     // the old regex was neither anchored nor greedy, so it only ever looked at the first character
@@ -1313,5 +1465,57 @@ describe('test netbot input validation', function() {
     it('createOrUpdateCustomizedCategory accepts a uuid', async () => {
       await shouldPass(() => cmd('createOrUpdateCustomizedCategory', {category: '3d0a201e-0b2f-4b0e-8e2f-0b2f4b0e8e2f', obj: {}}), /name is not specified/);
     });
+  });
+});
+
+describe('test init daemon ops', function() {
+  const fwapc = require('../net2/fwapc.js');
+  const sl = require('../sensor/APISensorLoader.js');
+  const calls = [];
+  const fakeCall = (daemon) => async (method, path) => {
+    calls.push({ daemon, method, path });
+    return { code: 200, body: { daemon, path } };
+  };
+
+  before(function() {
+    this.fwapcApiCall = fwapc.apiCall;
+    this.getSensor = sl.getSensor;
+    this.toJson2 = netbot.hostManager.toJson2;
+    fwapc.apiCall = fakeCall('fwapc');
+    sl.getSensor = (name) => name == 'DapSensor' ? { apiCall: fakeCall('dap') } : this.getSensor(name);
+    // host data is not under test and costs seconds per init
+    netbot.hostManager.toJson2 = async () => ({});
+  });
+
+  after(function() {
+    fwapc.apiCall = this.fwapcApiCall;
+    sl.getSensor = this.getSensor;
+    netbot.hostManager.toJson2 = this.toJson2;
+  });
+
+  it('should run only GET fwapc and dap ops', async () => {
+    const resp = await call({mtype: 'init', type: 'jsonmsg', data: {
+      // a distinct payload so the init cache cannot serve it
+      testNonce: Date.now(),
+      fwapcOps: [
+        { key: 'stations', path: '/config/stations' },
+        { key: 'country', method: 'get', path: '/config/country' },
+        { key: 'post', method: 'POST', path: '/config/set', body: {} },
+        { key: 'del', method: 'delete', path: '/mac_auth/allowed/x' },
+        { key: 'put', method: 'PUT', path: '/config/rules/x' },
+        { key: 'num', method: 7, path: '/config/stations' },
+      ],
+      dapOps: [
+        { key: 'dapInfo', method: 'GET', path: '/info' },
+        { key: 'dapReset', method: 'POST', path: '/reset-dap/x' },
+      ],
+    }});
+    expect(resp).to.have.property('stations');
+    expect(resp).to.have.property('country');
+    expect(resp).to.have.property('dapInfo');
+    for (const key of ['post', 'del', 'put', 'num', 'dapReset'])
+      expect(resp, key).to.not.have.property(key);
+    expect(calls.every(c => c.method == 'GET')).to.be.true;
+    expect(calls.map(c => c.path).sort()).to.eql(['/config/country', '/config/stations', '/info']);
   });
 });

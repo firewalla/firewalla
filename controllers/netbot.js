@@ -141,7 +141,7 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, gc } = require('../util/util.js');
+const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
@@ -227,20 +227,26 @@ class netBot extends ControllerBot {
           const json = {};
           await sysManager.updateAsync();
 
-          // fwapcOps, dapOps and vulcanOps are optional; individual .catch(() => null) already absorbs failures.
+          // fwapcOps and dapOps are optional; individual .catch(() => null) already absorbs failures.
+          // init is a read path, so only GET reaches the daemons
           const runOps = (ops, getDaemon) => (Array.isArray(ops) ? ops : []).map(async (op) => {
             if (!op || typeof op !== 'object') return;
             const daemon = getDaemon();
             if (!daemon) return;
             const { key, method, path, body } = op;
-            const result = await daemon.apiCall(method || "GET", path, body).catch(() => null);
+            // a non-string method is refused without coercion, so it cannot throw
+            if (method && (typeof method !== 'string' || method.toUpperCase() !== "GET")) {
+              const str = (v) => typeof v === 'string' ? v : typeof v;
+              log.warn("init: rejected non-GET daemon op", str(key), str(method), str(path));
+              return;
+            }
+            const result = await daemon.apiCall("GET", path, body).catch(() => null);
             if (result && result.code == 200)
               json[key] = result.body;
           });
           const optionalTasks = [
             ...runOps(data.fwapcOps, () => fwapc),
             ...runOps(data.dapOps, () => sl.getSensor('DapSensor')),
-            ...runOps(data.vulcanOps, () => sl.getSensor('OtaSensor')),
           ];
           await Promise.all(optionalTasks).catch((err) => {
             log.error("Failed to run optional tasks in init", err.message);
@@ -519,8 +525,9 @@ class netBot extends ControllerBot {
     const filename = this.primarygid + ".tar.gz.gpg";
     const script = `${f.getFirewallaHome()}/scripts/encrypt-upload-s3.sh`;
     // reply before the upload: building the bundle outlasts the API request timeout.
-    // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 40s
-    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename, password, url.url])
+    // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 110s
+    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename],
+      { env: Object.assign({}, process.env, { SENDLOG_PASSWORD: password, SENDLOG_URL: url.url }) })
     job
       .then(() => {
         log.info("sendLog: uploaded", path)
@@ -665,7 +672,7 @@ class netBot extends ControllerBot {
 
       if (!notifMsg) return;
 
-      log.info("Sending notification: " + JSON.stringify(alarm));
+      log.info("Sending notification:", alarm);
       if (this.hostManager.policy && this.hostManager.policy["notify"]) {
         if (this.hostManager.policy['notify']['state'] == false) {
           log.info("ALARM_NOTIFY_GLOBALL_BLOCKED", alarm);
@@ -1173,6 +1180,9 @@ class netBot extends ControllerBot {
 
         if (macAddress == '0.0.0.0') {
           if (suffix) {
+            // the suffix ends up in a dnsmasq directive, so it is a domain name and nothing else
+            if (!isLocalDomainSuffixValid(suffix))
+              throw new Error("Invalid local domain suffix");
             await rclient.setAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX, suffix);
           }
           if (_.isBoolean(noForward)) {
@@ -1276,6 +1286,25 @@ class netBot extends ControllerBot {
         const partialConfig = value || {};
         await fc.updateUserConfig(partialConfig);
         return
+      }
+      case "minAppVersion": {
+        // value is the whole setting, e.g. {ios: "1.71-41", android: "1.71 (23)", msp: "2.13.0(116)"}; a platform left out has no minimum
+        // only an explicit {} clears it, so a malformed value cannot remove the protection
+        if (!_.isPlainObject(value))
+          throw { code: 400, msg: "Invalid minAppVersion setting" };
+        const versions = _.pickBy(value, v => v);
+        for (const platform of Object.keys(versions)) {
+          if (!["ios", "android", "msp"].includes(platform))
+            throw { code: 400, msg: `Unsupported platform ${platform}` };
+          if (!_.isString(versions[platform]) || !/^\d+(\.\d+)*(-\d+| ?\(\d+\))?$/.test(versions[platform]))
+            throw { code: 400, msg: `Invalid version ${versions[platform]} for ${platform}` };
+        }
+        const multi = rclient.multi();
+        multi.unlink(Constants.REDIS_KEY_APP_MIN_VERSION);
+        if (!_.isEmpty(versions))
+          multi.hmset(Constants.REDIS_KEY_APP_MIN_VERSION, versions);
+        await multi.execAsync();
+        return this.getMinAppVersions();
       }
       case "dataPlan": {
         const { total, date, wanConfs } = value;
@@ -2078,6 +2107,8 @@ class netBot extends ControllerBot {
         return fc.getMspConfig();
       case "userConfig":
         return fc.getUserConfig();
+      case "minAppVersion":
+        return this.getMinAppVersions();
       case "dhcpLease": {
         const intf = value.intf;
         if (!intf)
@@ -2484,9 +2515,14 @@ class netBot extends ControllerBot {
       case "shutdown:cancel":
         await sysTool.cancelShutdown()
         return
-      case "reboot":
+      case "reboot": {
+        const otaSensor = sl.getSensor('OtaSensor');
+        const refusal = otaSensor && await otaSensor.rebootRefusal()
+        if (refusal)
+          throw new Error(refusal)
         sysTool.rebootSystem()
         return
+      }
       case "resetpolicy":
         sysTool.resetPolicy()
         return
@@ -3590,6 +3626,10 @@ class netBot extends ControllerBot {
         // the domain is queried by the client's DNS test, which runs it in a root shell line
         if (settings.dnsTestDomain && !(_.isString(settings.dnsTestDomain) && validator.isFQDN(settings.dnsTestDomain)))
           throw { code: 400, msg: "'dnsTestDomain' should be a domain name" };
+        if (settings.connectivityTest !== undefined && !_.isBoolean(settings.connectivityTest))
+          throw { code: 400, msg: "'connectivityTest' should be a boolean" };
+        if (settings.pingTestLossRate !== undefined && VPNClient.normalizePingLossRate(settings.pingTestLossRate) !== settings.pingTestLossRate)
+          throw { code: 400, msg: "'pingTestLossRate' should be a number between 0 and 99" };
         const vpnClient = await netBotTool.getVPNClient({ type: value.type || "openvpn", profileId });
         await vpnClient.checkAndSaveProfile(value);
         if (settings)
@@ -4253,6 +4293,17 @@ class netBot extends ControllerBot {
     return datamodel;
   }
 
+  // minimum app version per platform; the legacy sys:version:app:min still applies to ios and android
+  async getMinAppVersions() {
+    const result = await rclient.hgetallAsync(Constants.REDIS_KEY_APP_MIN_VERSION) || {};
+    const legacy = await rclient.getAsync("sys:version:app:min");
+    if (legacy) {
+      for (const platform of ["ios", "android"])
+        if (!result[platform]) result[platform] = legacy;
+    }
+    return result;
+  }
+
   async msgHandlerAsync(gid, rawmsg, from = 'app') {
     // msgHandlerAsync is direct callback mode
     // will return value directly, not send to cloud
@@ -4336,13 +4387,12 @@ class netBot extends ControllerBot {
           let wltargets = await rclient.smembersAsync("sys:eid:whitelist:item") || [];
 
           // check app version, block requests if too old
-          let minAppVer = await rclient.getAsync("sys:version:app:min");
-          if (minAppVer && rawmsg.message.from != "iRocoX" && msg.data.item != "ping" &&
-            (aplt == "ios" || aplt == "android" )
-          ) {
-            if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && versionCompare(version, minAppVer)) {
+          // minAppVersion stays settable, so a minimum set too high can be lowered again
+          let minAppVer = aplt && (await this.getMinAppVersions())[aplt];
+          if (minAppVer && rawmsg.message.from != "iRocoX" && msg.data.item != "ping" && msg.data.item != "minAppVersion") {
+            if (["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && (!version || versionCompare(version, minAppVer))) {
               log.warn('deny access from eid', eid, "with", version, rawmsg.message.obj.mtype, msg.data.item);
-              return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Please update the App to the latest version." }, cloudOptions);
+              return this.simpleTxData(msg, null, { code: 403, msg: `Access Denied. ${aplt} ${minAppVer} or later is required to change this box. Please update the App.` }, cloudOptions);
             }
           }
 

@@ -8,6 +8,8 @@ cert /etc/openvpn/easy-rsa/keys/SERVER_INSTANCE.crt
 key /etc/openvpn/easy-rsa/keys/SERVER_INSTANCE.key
 dh /etc/openvpn/easy-rsa/keys/dh1024.pem
 client-to-client
+# OpenVPN 2.7 defaults to subnet, the route scripts rely on net30
+topology net30
 server  SERVER_NETWORK NETMASK
 server-ipv6 SERVER_IPV6_ADDR
 # server and remote endpoints

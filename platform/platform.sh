@@ -269,6 +269,35 @@ function tls_module_matches_ko {
   "$TLS_MODULE_ID_SCRIPT" same "$1" "$2"
 }
 
+function unsignedModuleAllowed {
+  if [[ $(cat /sys/module/module/parameters/sig_enforce 2>/dev/null) == "Y" ]]; then
+    return 1
+  fi
+  if grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
+# load the module installed at dst_path in place of the running one, go back to ${dst_path}.orig if it does not load
+function swapKernelModule {
+  local module_name=$1
+  local dst_path=$2
+  if ! sudo rmmod "$module_name"; then
+    return 1
+  fi
+  if sudo modprobe "$module_name"; then
+    sudo "$TLS_MODULE_ID_SCRIPT" same "$module_name" "$dst_path"
+    return $?
+  fi
+  echo "Failed to load new $module_name, fall back to the original one"
+  if [[ -f ${dst_path}.orig ]]; then
+    sudo cp "${dst_path}.orig" "$dst_path"
+  fi
+  sudo modprobe "$module_name"
+  return 1
+}
+
 function installSchCakeModule {
   ko_path=${FW_PLATFORM_CUR_DIR}/files/kernel_modules/$(uname -r)/sch_cake.ko
   if [[ -f $ko_path ]]; then
@@ -404,6 +433,13 @@ case "$UNAME" in
   *)
     ;;
 esac
+
+# ntpd platforms switch to chrony once scripts/chrony_nts.sh installs its unit, and back when it
+# removes it; Platform.getNtpServiceName() resolves the same way. -f, not -e: a masked unit is a
+# symlink to /dev/null
+if [[ $NTP_SVC == ntp && -f /etc/systemd/system/chrony.service ]]; then
+  NTP_SVC=chrony
+fi
 
 branch=$(cd "${FIREWALLA_HOME:-/home/pi/firewalla}" 2>/dev/null && git rev-parse --abbrev-ref HEAD 2>/dev/null)
 if [ "$branch" = "master" ]; then
