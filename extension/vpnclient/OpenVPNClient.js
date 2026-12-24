@@ -23,6 +23,7 @@ const _ = require('lodash');
 
 const Message = require('../../net2/Message.js');
 const VPNClient = require('./VPNClient.js');
+const OvpnConfig = require('./OvpnConfig.js');
 const Promise = require('bluebird');
 Promise.promisifyAll(fs);
 const { exec, execFile } = require('child-process-promise');
@@ -68,6 +69,10 @@ class OpenVPNClient extends VPNClient {
     return Message.MSG_OVPN_CLIENT_ROUTE_UP;
   }
 
+  _isWanBindable() {
+    return true;
+  }
+
   _getProfilePath() {
     const path = f.getHiddenFolder() + "/run/ovpn_profile/" + this.profileId + ".ovpn";
     return path;
@@ -81,6 +86,24 @@ class OpenVPNClient extends VPNClient {
   _getPasswordPath() {
     const path = f.getHiddenFolder() + "/run/ovpn_profile/" + this.profileId + ".password";
     return path;
+  }
+
+  // written by service_start.sh when this profile has to run on the distro openvpn
+  _getUseSystemPath() {
+    return `${f.getHiddenFolder()}/run/ovpn_profile/${this.profileId}.use_system`;
+  }
+
+  // the pin written by service_start.sh or support: "<profile sha256> <reason> [detail]", valid
+  // only for the profile with that sha256, the same rule service_start.sh applies
+  async _getOpenvpnStartState(ovpnSha256) {
+    const pin = await fs.readFileAsync(this._getUseSystemPath(), "utf8").catch(() => "");
+    const [sha256, reason, ...detail] = pin.trim().split(/\s+/);
+    if (!ovpnSha256 || sha256 !== ovpnSha256)
+      return null;
+    // service_start.sh only checks the sha256, so a pin without a reason is in effect too
+    if (!reason)
+      return { reason: "manual" };
+    return detail.length ? { reason, detail: detail.join(" ") } : { reason };
   }
 
   _getUserPassPath() {
@@ -130,114 +153,128 @@ class OpenVPNClient extends VPNClient {
     await exec(`sudo rm /var/log/openvpn_client-${this.profileId}.log*`).catch((err) => {});
   }
 
-  async _parseProfile(ovpnPath) {
-    if (await fs.accessAsync(ovpnPath, fs.constants.R_OK).then(() => {return true;}).catch(() => {return false;})) {
-      const content = await fs.readFileAsync(ovpnPath, {encoding: 'utf8'});
-      const lines = content.split("\n");
-      this._intfType = "tun";
-      for (let line of lines) {
-        const options = line.split(/\s+/);
-        const option = options[0];
-        switch (option) {
-          case "dev":
-          case "dev-type":
-            const value = options[1];
-            if (value.startsWith("tun"))
-              this._intfType = "tun";
-            if (value.startsWith("tap"))
-              this._intfType = "tap";
-            break;
-          default:
-        }
+  _parseProfile(entries) {
+    this._intfType = "tun";
+    for (const entry of entries) {
+      if (entry.kind !== "option")
+        continue;
+      switch (entry.name) {
+        case "dev":
+        case "dev-type":
+          const value = entry.args.length > 0 ? entry.args[0] : "";
+          if (value.startsWith("tun"))
+            this._intfType = "tun";
+          if (value.startsWith("tap"))
+            this._intfType = "tap";
+          break;
+        default:
       }
-    } else {
-      throw new Error(util.format("ovpn file %s is not found", ovpnPath));
     }
   }
 
+  // stops the unit as well, so Restart=always cannot keep relaunching a .conf written earlier
+  async _refuseRuntimeProfile(reason) {
+    log.warn(`Refused openvpn profile ${this.profileId}: ${reason}`);
+    await exec(util.format("sudo systemctl stop \"%s@%s\"", SERVICE_NAME, this.profileId)).catch((err) => {
+      log.error(`Failed to stop openvpn client ${this.profileId}`, err.message);
+    });
+    await fs.unlinkAsync(this._getRuntimeProfilePath()).catch((err) => {
+      if (err.code !== "ENOENT")
+        throw err;
+    });
+    throw new Error(`openvpn profile ${this.profileId} is refused: ${reason}`);
+  }
+
+  // fails closed: any error refuses the profile, and the reason logged is an error kind, never profile text
   async _generateRuntimeProfile() {
-    const ovpnPath = this._getProfilePath();
-    if (await fs.accessAsync(ovpnPath, fs.constants.R_OK).then(() => true).catch((err) => false) === false) {
-      throw new Error(`ovpn file ${ovpnPath} is not found`);
+    let result;
+    try {
+      result = await this._writeRuntimeProfile();
+    } catch (err) {
+      result = {reason: `error ${err.code || err.name}`};
     }
+    if (result.reason)
+      await this._refuseRuntimeProfile(result.reason);
+    return result.markChanged;
+  }
+
+  // the .conf is re-serialized from parsed directives, never copied, so openvpn runs only what passed the filter;
+  // returns {reason} to refuse, or {markChanged} once the .conf is written
+  async _writeRuntimeProfile() {
+    const ovpnPath = this._getProfilePath();
+    if (await fs.accessAsync(ovpnPath, fs.constants.R_OK).then(() => true).catch((err) => false) === false)
+      return {reason: "profile-not-found"};
     const cmd = "openvpn --version | head -n 1 | awk '{print $2}'";
     const result = await exec(cmd);
     const version = result.stdout;
-    let content = await fs.readFileAsync(ovpnPath, {encoding: 'utf8'});
-    let revisedContent = content;
+    const content = await fs.readFileAsync(ovpnPath, {encoding: 'utf8'});
+    const parsed = OvpnConfig.parse(content);
+    if (parsed.errors.length > 0) {
+      // a few errors are enough to locate the problem and keep the log line short
+      const shown = parsed.errors.slice(0, 5).map(e => `${e.kind} at line ${e.line}`);
+      if (parsed.errors.length > shown.length)
+        shown.push(`+${parsed.errors.length - shown.length} more`);
+      return {reason: shown.join(", ")};
+    }
+    const {entries, removed} = OvpnConfig.filterUnsafe(parsed.entries);
+    if (removed.length > 0)
+      log.warn(`Removed unsafe directives from openvpn profile ${this.profileId}: ${_.uniq(removed).join(", ")}`);
+
+    const options = (name) => entries.filter(e => e.kind === "option" && e.name === name);
     const intf = this.getInterfaceName();
-    await this._parseProfile(ovpnPath);
-    // used customized interface name
-    if (!revisedContent.includes(`dev ${intf}`)) {
-      revisedContent = revisedContent.replace(/^dev\s+.*$/gm, `dev ${intf}`);
-    }
+    this._parseProfile(entries);
+    // used customized interface name; every dev line is rewritten since openvpn takes the last one
+    options("dev").forEach(e => { e.args = [intf]; });
     // specify interface type with 'dev-type'
-    if (this._intfType === "tun") {
-      if (!revisedContent.match(/^dev-type\s+tun\s*/gm)) {
-        revisedContent = "dev-type tun\n" + revisedContent;
-      }
-    } else {
-      if (!revisedContent.match(/^dev-type\s+tap\s*/gm)) {
-        revisedContent = "dev-type tap\n" + revisedContent;
-      }
+    if (!options("dev-type").some(e => e.args.length > 0 && e.args[0].startsWith(this._intfType)))
+      entries.unshift({kind: "option", name: "dev-type", args: [this._intfType]});
+    for (const e of options("verb")) {
+      const level = e.args.length > 0 && e.args[0].match(/^\d+/);
+      if (level && Number(level[0]) > 6)
+        e.args[0] = `6${e.args[0].slice(level[0].length)}`;
     }
-    // add private key password file to profile if present
-    if (await fs.accessAsync(this._getPasswordPath(), fs.constants.R_OK).then(() => {return true;}).catch(() => {return false;})) {
-      if (!revisedContent.includes(`askpass ${this._getPasswordPath()}`)) {
-        if (!revisedContent.match(/^askpass.*$/gm)) {
-          revisedContent = `askpass ${this._getPasswordPath()}\n${revisedContent}`;
-        } else {
-          revisedContent = revisedContent.replace(/^askpass.*$/gm, `askpass ${this._getPasswordPath()}`);
-        }
-      }
-    }
-    // add user/pass file to profile if present
-    if (await fs.accessAsync(this._getUserPassPath(), fs.constants.R_OK).then(() => {return true;}).catch(() => {return false;})) {
-      if (!revisedContent.includes(`auth-user-pass ${this._getUserPassPath()}`)) {
-        if (!revisedContent.match(/^auth-user-pass.*$/gm)) {
-          revisedContent = `auth-user-pass ${this._getUserPassPath()}\n${revisedContent}`;
-        } else {
-          revisedContent = revisedContent.replace(/^auth-user-pass.*$/gm, `auth-user-pass ${this._getUserPassPath()}`);
+    // add private key password file, then user/pass file, to profile if present
+    for (const [name, path] of [["askpass", this._getPasswordPath()], ["auth-user-pass", this._getUserPassPath()]]) {
+      if (await fs.accessAsync(path, fs.constants.R_OK).then(() => true).catch(() => false)) {
+        if (!options(name).some(e => e.args[0] === path)) {
+          if (options(name).length === 0)
+            entries.unshift({kind: "option", name, args: [path]});
+          else
+            options(name).forEach(e => { e.args = [path]; });
         }
       }
     }
     // resolve remote domain to IP if it ends with firewalla.org to prevent ddns propagation delay
-    const remoteReg = /^\s*remote\s+(\S+)\s+([0-9]+)\s*$/m;
-    const remoteRegMatch = revisedContent.match(remoteReg);
-    if (remoteRegMatch) {
-      let [host, port] = [remoteRegMatch[1], remoteRegMatch[2]];
-      if (host && port) {
-        if (host.includes("firewalla.org") || host.includes("firewalla.com")) {
-          host = await this.resolveFirewallaDDNS(host);
-          if (host)
-            revisedContent = revisedContent.replace(/^\s*remote\s+[\S]+\s+[0-9]+\s*$/gm, `remote ${host} ${port}`);
-        }
+    const remotes = [];
+    const collectRemotes = (list) => list.forEach(e => {
+      if (e.kind === "connection")
+        collectRemotes(e.children);
+      else if (e.kind === "option" && e.name === "remote" && e.args.length === 2 && /^[0-9]+$/.test(e.args[1]))
+        remotes.push(e);
+    });
+    collectRemotes(entries);
+    if (remotes.length > 0) {
+      const [host, port] = remotes[0].args;
+      if (host.includes("firewalla.org") || host.includes("firewalla.com")) {
+        const ip = await this.resolveFirewallaDDNS(host);
+        // backup remotes on other hosts keep their own address
+        if (ip)
+          remotes.filter(e => e.args[0] === host).forEach(e => { e.args = [ip, port]; });
       }
     }
 
     if (version.startsWith("2.3.")) {
-      const lines = content.split("\n");
-      lines.forEach((line) => {
-        const options = line.split(/\s+/);
-        const option = options[0];
-        switch (option) {
-          case "compress":
-            // OpenVPN 2.3.x does not support 'compress' option
-            if (options.length > 1) {
-              const algorithm = options[1];
-              if (algorithm !== "lzo") {
-                throw new Error(util.format("Unsupported compress algorithm for OpenVPN 2.3: %s", algorithm));
-              } else {
-                revisedContent = revisedContent.replace(/compress\s+lzo/g, "comp-lzo");
-              }
-            } else {
-              // turn off compression, set 'comp-lzo' to no
-              revisedContent = revisedContent.replace(/compress/g, "comp-lzo no");
-            }
-            break;
-          default:
+      for (const e of options("compress")) {
+        // OpenVPN 2.3.x does not support 'compress' option
+        if (e.args.length > 0) {
+          if (e.args[0] !== "lzo")
+            return {reason: `unsupported compress algorithm for OpenVPN 2.3 at line ${e.line}`};
+          Object.assign(e, {name: "comp-lzo", args: e.args.slice(1)});
+        } else {
+          // turn off compression, set 'comp-lzo' to no
+          Object.assign(e, {name: "comp-lzo", args: ["no"]});
         }
-      })
+      }
     }
     /* comp-lzo is still compatible in 2.4.x. Need to check the value of comp-lzo for proper convertion, e.g. comp-lzo (yes)-> compress lzo, comp-lzo no -> compress ...
     if (version.startsWith("2.4.")) {
@@ -245,22 +282,29 @@ class OpenVPNClient extends VPNClient {
       revisedContent = revisedContent.replace(/comp\-lzo/g, "compress lzo");
     }
     */
-    // add management socket
-    if (!revisedContent.includes(`management /dev/${this.getInterfaceName()} unix`)) {
-      if (!revisedContent.match(/^management\s+.*/gm)) {
-        revisedContent = `${revisedContent}\nmanagement /dev/${this.getInterfaceName()} unix`
-      } else {
-        revisedContent = revisedContent.replace(/^management\s+.*/gm, `management /dev/${this.getInterfaceName()} unix`);
-      }
-    }
+    // add management socket, any management directive from the profile was filtered out
+    entries.push({kind: "option", name: "management", args: [`/dev/${intf}`, "unix"]});
 
     const fwMark = this.getFwMark();
     if (fwMark) {
-      revisedContent = revisedContent + `\nmark ${fwMark}`;
+      entries.push({kind: "option", name: "mark", args: [String(fwMark)]});
     }
-    
+
+    const revisedContent = OvpnConfig.serialize(entries);
+    if (!OvpnConfig.roundTrips(entries, revisedContent))
+      return {reason: "round-trip mismatch"};
+    // lets service_start.sh tie its use_system pin to the profile this config comes from
+    const runtimeContent = `${revisedContent}# fw-profile-sha256 ${crypto.createHash('sha256').update(content).digest('hex')}\n`;
     const runtimeOvpnPath = this._getRuntimeProfilePath();
-    await fs.writeFileAsync(runtimeOvpnPath, revisedContent, {encoding: 'utf8'});
+    // the profile on disk is what a running daemon loaded, and systemctl start keeps that daemon on its old mark
+    const lastMark = await fs.readFileAsync(runtimeOvpnPath, {encoding: 'utf8'}).then((c) => this._getLastMark(c)).catch((err) => null);
+    await fs.writeFileAsync(runtimeOvpnPath, runtimeContent, {encoding: 'utf8'});
+    return {markChanged: lastMark !== this._getLastMark(revisedContent)};
+  }
+
+  _getLastMark(content) {
+    const marks = content.match(/^\s*mark\s+\S+/gm);
+    return marks ? marks[marks.length - 1].trim().split(/\s+/)[1] : null;
   }
 
   async _getDNSServers() {
@@ -289,16 +333,31 @@ class OpenVPNClient extends VPNClient {
     return dnsServers;
   }
 
+  async start() {
+    // started by FireMain or the app rather than a reconnect, which keeps _started
+    this._retryNewOpenvpn = !this._started;
+    return super.start();
+  }
+
   async _start() {
     const profileId = this.profileId;
     if (!profileId)
       throw new Error("profileId is not set");
-    await this._generateRuntimeProfile();
+    const markChanged = await this._generateRuntimeProfile();
     let cmd;
-    if (this.isFirstLaunch) {
+    let retried = false;
+    if (this._retryNewOpenvpn) {
+      // a fallback may come from a one-off failure: try the static openvpn again when FireMain or the
+      // app starts the client, not on a reconnect; a manual pin stays
+      const pin = await fs.readFileAsync(this._getUseSystemPath(), "utf8").catch(() => "");
+      if (pin.trim().split(/\s+/)[1] === "new_openvpn_start_failed")
+        retried = await fs.unlinkAsync(this._getUseSystemPath()).then(() => true).catch(() => false);
+    }
+    // a running daemon is still on the distro openvpn
+    if (this.isFirstLaunch || markChanged || retried) {
       //Use `restart` to force the OpenVPN client to reconnect to the server, 
       //thus enabling it to fetch the new configuration from the server again after an upgrade.
-      log.debug("first launch using restart instead of start.");
+      log.debug("first launch or WAN binding change, using restart instead of start.");
       cmd = util.format("sudo systemctl restart \"%s@%s\"", SERVICE_NAME, this.profileId);
     } else {
       cmd = util.format("sudo systemctl start \"%s@%s\"", SERVICE_NAME, this.profileId);
@@ -334,6 +393,8 @@ class OpenVPNClient extends VPNClient {
     }
     const profilePath = this._getProfilePath();
     await fs.writeFileAsync(profilePath, content, 'utf8');
+    // a save, even of the same content, asks for the binary to be chosen again
+    await fs.unlinkAsync(this._getUseSystemPath()).catch(() => {});
     if (password) {
       const passwordPath = this._getPasswordPath();
       await fs.writeFileAsync(passwordPath, password, 'utf8');
@@ -482,7 +543,7 @@ class OpenVPNClient extends VPNClient {
       this._getProfilePath(), this._getRuntimeProfilePath(), this._getUserPassPath(), this._getPasswordPath(), 
       this._getGatewayFilePath(), this._getPushOptionsPath(), this._getSubnetFilePath(), this._getIP4FilePath(),
       this._getGatewayFilePath(6), this._getSubnetFilePath(6), this._getIP6FilePath(),
-      this._getBypassSubnetFilePath(), this._getBypassSubnetFilePath(6)
+      this._getBypassSubnetFilePath(), this._getBypassSubnetFilePath(6), this._getUseSystemPath()
     ];
     for (const file of filesToDelete)
       await fs.unlinkAsync(file).catch((err) => {});
@@ -531,6 +592,10 @@ class OpenVPNClient extends VPNClient {
     attributes.pass = pass;
     attributes.password = password;
     attributes.type = "openvpn";
+    // lets the app tell the user this profile runs on the old openvpn and should be updated
+    const openvpnStartState = await this._getOpenvpnStartState(attributes.ovpnSha256);
+    if (openvpnStartState)
+      attributes.openvpnStartState = openvpnStartState;
     return attributes;
   }
 

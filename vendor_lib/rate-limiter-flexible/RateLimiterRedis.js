@@ -1,7 +1,12 @@
 const RateLimiterStoreAbstract = require('./RateLimiterStoreAbstract');
 const RateLimiterRes = require('./RateLimiterRes');
 
+// A deadline more than one window away was set while the clock ran ahead (an RTC reset at boot,
+// firecommit#11919): Redis keeps it as an absolute time, so start the window again
 const incrTtlLuaScript = `redis.call('set', KEYS[1], 0, 'EX', ARGV[2], 'NX') \
+if redis.call('pttl', KEYS[1]) > 1000 * tonumber(ARGV[2]) then \
+  redis.call('set', KEYS[1], 0, 'EX', ARGV[2]) \
+end \
 local consumed = redis.call('incrby', KEYS[1], ARGV[1]) \
 local ttl = redis.call('pttl', KEYS[1]) \
 if ttl == -1 then \

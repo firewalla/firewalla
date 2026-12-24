@@ -1573,7 +1573,7 @@ let legoEptCloud = class {
         msg: beepmsg
       };
       if (beepdata) beep.data = beepdata
-      log.info("APN notification payload: ", beep);
+      log.verbose("APN notification payload: ", beep);
     }
     this.sendMsgToGroup(gid, msg, beep, "msg", null, null, (e, r) => {
       log.debug("sending logs ", e, r);
@@ -1610,7 +1610,7 @@ let legoEptCloud = class {
   reKeyForEpt(skey, eid, ept, gid) {
     const publicKey = ept.publicKey;
 
-    log.debug("rekeying with symmetriKey", ept, " and ept ", eid);
+    log.debug("rekeying with symmetriKey for ept", eid);
     const symmetricKey = this.privateDecrypt(this.myPrivateKey, skey.key);
     log.info("Creating peer publicKey: ", publicKey);
     const peerPublicKey = this.nodeRSASupport
@@ -1655,7 +1655,7 @@ let legoEptCloud = class {
       log.info("Rkey for eid is created:", eid);
     }
 
-    log.info("new key created for ept ", eid, " : ", keyforept);
+    log.info("new key created for ept", eid);
     return keyforept;
   }
 
@@ -1741,7 +1741,7 @@ let legoEptCloud = class {
   async eptInviteGroup(gid, eid) {
     log.info("eptinviteGroup:  Inviting ", eid, " to ", gid);
     const ept = await this.eptFind(eid)
-    log.debug("found ept: ", ept);
+    log.debug("found ept for", eid);
 
     if (ept.publicKey == null) return
 
@@ -1749,7 +1749,7 @@ let legoEptCloud = class {
     if (result == null) {
       throw new Error("Failed to invite: group not found");
     }
-    log.debug("finding group my eid", this.eid, " inviting ", eid, "grp", result.group);
+    log.debug("finding group my eid", this.eid, " inviting ", eid, "grp", result.group._id);
 
     const peerKey = this.reKeyForEpt(result.symmetricKey, eid, ept, gid);
     if (peerKey == null) return
@@ -1772,7 +1772,7 @@ let legoEptCloud = class {
   async eptinviteGroupByRid(gid, rid) {
     // log.info("inviting ", rid, " to ", gid);
     const rinfo = await this.rendezvousMap(rid)
-    log.info("found rinfo", rinfo);
+    log.info("found rinfo for", rinfo && rinfo.value, "license:", Boolean(rinfo && rinfo.evalue));
     return rinfo
   }
 

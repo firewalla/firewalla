@@ -224,6 +224,9 @@ async function run() {
 
   sysManager.syncVersionUpdate();
 
+  // create the MAC pseudonym key up front, so the local API can serve it before the first identify
+  require('../util/MacPseudonym.js').getPseudonymizer().catch(() => {}); // a failure is logged by MacPseudonym
+
   const HostManager = require('./HostManager.js');
   const hostManager = new HostManager();
   const Monitorable = require('./Monitorable.js');

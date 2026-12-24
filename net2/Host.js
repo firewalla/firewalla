@@ -43,6 +43,7 @@ const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const VirtWanGroup = require('./VirtWanGroup.js');
 
 const getCanonicalizedDomainname = require('../util/getCanonicalizedURL').getCanonicalizedDomainname;
+const { getLocalDomainSuffix } = require('../util/util.js');
 
 const TagManager = require('./TagManager.js');
 const Tag = require('./Tag.js');
@@ -1071,7 +1072,7 @@ class Host extends Monitorable {
           await this._removeHostsFile(true);
         return;
       }
-      const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX) || "lan";
+      const suffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
       const localDomain = macEntry.localDomain || "";
       const userLocalDomain = macEntry.userLocalDomain || "";
       // an address outside the monitored networks has no search domains to be named under
@@ -1230,7 +1231,7 @@ class Host extends Monitorable {
     };
   }
 
-  hashNeighbors(neighbors, local = false) {
+  hashNeighbors(neighbors, pseudonymize) {
     let _neighbors = JSON.parse(JSON.stringify(neighbors));
     let debug =  sysManager.isSystemDebugOn() || !f.isProduction();
     for (let i in _neighbors) {
@@ -1243,7 +1244,7 @@ class Host extends Monitorable {
           neighbor._nameFull = hashes[1]
       }
       if (neighbor.dmac)
-        neighbor._dmac = flowUtil.hashMac(neighbor.dmac);
+        neighbor._dmac = pseudonymize(neighbor.dmac);
       if (debug == false) {
         delete neighbor.neighbor;
         delete neighbor.name;
@@ -1300,11 +1301,15 @@ class Host extends Monitorable {
 
     await this.calculateDType();
 
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
+    // never fall back to the reversible sha256, the caller backs off and retries
+    if (!pseudonymizer) return null;
+
     let obj = {
       human: this.o.dtype,
       vendor: this.o.macVendor,
       ou: this.o.mac.slice(0,13),
-      uuid: flowUtil.hashMac(this.o.mac),
+      uuid: pseudonymizer.pseudonymize(this.o.mac),
       _ipv4: flowUtil.hashIp(this.o.ipv4),
       firstFoundTimestamp: this.o.firstFoundTimestamp,
       lastActiveTimestamp: this.o.lastActiveTimestamp,
@@ -1330,11 +1335,11 @@ class Host extends Monitorable {
 
       let neighbors = await this.packageTopNeighbors(60)
       if (neighbors) {
-        obj.neighbors = this.hashNeighbors(neighbors);
+        obj.neighbors = this.hashNeighbors(neighbors, pseudonymizer.pseudonymize);
       }
       let neighborsLocal = await this.packageTopNeighbors(60, true);
       if (neighborsLocal) {
-        obj.neighborsLocal = this.hashNeighbors(neighborsLocal, true);
+        obj.neighborsLocal = this.hashNeighbors(neighborsLocal, pseudonymizer.pseudonymize);
       }
       // old data clean sensor should have cleaned most of obsolated entries
       const results = await rclient.zrangeAsync(`host:user_agent2:${this.o.mac}`, 0, -1)
