@@ -316,3 +316,79 @@ describe('processNoticeData port scan device', function () {
     expect(captured['p.dest.ip']).to.equal(UNKNOWN);
   });
 });
+
+describe('processDnsData answer limit', function () {
+  this.timeout(35000);
+
+  const stubbed = [];
+  let dnsWrites, reverseWrites, connWrites, savedAnswers, queryId = 0;
+
+  function stub(object, name, replacement) {
+    stubbed.push([object, name, object[name], Object.prototype.hasOwnProperty.call(object, name)]);
+    object[name] = replacement;
+  }
+
+  before(async () => {
+    await fireRouter.waitTillReady();
+    await sysManager.updateAsync();
+    const conntrack = require('../net2/Conntrack.js');
+    stub(DNSTool.prototype, 'addDns', async (ip, domain) => { dnsWrites.push(`${ip} ${domain}`) });
+    stub(DNSTool.prototype, 'addReverseDns', async (domain, ips) => { reverseWrites.push([domain, ips.length]) });
+    stub(conntrack, 'setConnEntries', async () => { connWrites++ });
+    stub(broDetect, 'saveDNSFlow', async (obj) => { savedAnswers = obj.answers });
+  });
+  after(() => {
+    for (const [object, name, original, isOwn] of stubbed) {
+      if (isOwn) object[name] = original;
+      else delete object[name];
+    }
+  });
+  beforeEach(() => {
+    dnsWrites = [];
+    reverseWrites = [];
+    connWrites = 0;
+  });
+
+  const names = (count) => Array.from({ length: count }, (_, i) => `c${i}.zz-test.example.com`);
+  const ips = (count) => Array.from({ length: count }, (_, i) => `198.51.${Math.floor(i / 250)}.${i % 250 + 1}`);
+  const process = (answers, extra = {}) => broDetect.processDnsData(JSON.stringify(Object.assign({
+    'id.orig_h': '192.0.2.10', 'id.resp_h': '192.0.2.53', 'id.resp_p': 53, orig_l2_addr: '02:00:00:00:00:01',
+    query: `q${queryId++}.zz-test.example.com`, qtype: 1, qtype_name: 'A', answers
+  }, extra)));
+
+  it('saves every pair of a normal response, in order', async () => {
+    const answers = names(2).concat(ips(3));
+    await process(answers);
+    expect(savedAnswers).to.deep.equal(answers);
+    expect(dnsWrites).to.have.length(9); // 3 addresses, each under the query and 2 cnames
+    expect(reverseWrites.map(w => w[1])).to.deep.equal([3, 3, 3]);
+    expect(connWrites).to.equal(3);
+  });
+
+  it('keeps a response that is exactly at the limit', async () => {
+    const answers = names(16).concat(ips(64));
+    await process(answers);
+    expect(savedAnswers).to.deep.equal(answers);
+  });
+
+  it('caps the addresses and names of an oversized response', async () => {
+    await process(names(300).concat(ips(300)));
+    expect(savedAnswers).to.deep.equal(names(16).concat(ips(64)));
+    expect(dnsWrites).to.have.length(64 * 17);
+    expect(reverseWrites).to.have.length(17);
+    expect(connWrites).to.equal(64);
+  });
+
+  it('keeps the addresses when too many names come first, and the names when addresses do', async () => {
+    await process(names(500).concat(ips(2)));
+    expect(savedAnswers).to.have.length(18);
+    await process(ips(500).concat(names(2)));
+    expect(savedAnswers).to.have.length(66);
+  });
+
+  it('caps the names of a reverse lookup', async () => {
+    await process(names(300), { query: '7.100.51.198.in-addr.arpa', qtype: 12, qtype_name: 'PTR' });
+    expect(dnsWrites).to.have.length(16);
+    expect(reverseWrites).to.have.length(16);
+  });
+});
