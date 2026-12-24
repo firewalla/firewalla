@@ -825,6 +825,10 @@ module.exports = class DNSMASQ {
       if (!name) {
         name = `policy_${options.pid}`;
       }
+      // $!tag^pid,... lifts the tag only where these policies set it; dnsmasq rejects a bad pid,
+      // and with it the whole config, so only positive integers go in
+      const liftPids = (options.affectedPids || []).map(String).filter(p => /^[1-9]\d*$/.test(p));
+      const liftSuffix = liftPids.length ? `^${liftPids.join(",")}` : "";
       if (options.action === "route") {
         if (!options.wanUUID)
           return;
@@ -859,7 +863,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`mac-address-tag=%${mac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`mac-address-tag=%${mac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                   break;
                 }
                 case "allow": {
@@ -889,7 +893,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`mac-address-tag=%00:00:00:00:00:00$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`mac-address-tag=%00:00:00:00:00:00$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                   break;
                 }
                 case "allow": {
@@ -918,7 +922,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`group-tag=@${tag}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`group-tag=@${tag}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
 
                   break;
                 }
@@ -952,7 +956,7 @@ module.exports = class DNSMASQ {
                     break;
                   }
                   case "bypass": {
-                    entries.push(`group-tag=@${identityClass.getEnforcementDnsmasqGroupId(uid)}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                    entries.push(`group-tag=@${identityClass.getEnforcementDnsmasqGroupId(uid)}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                     break;
                   }
                   case "allow": {
@@ -990,7 +994,7 @@ module.exports = class DNSMASQ {
               break;
             }
             case "bypass": {
-              entries.push(`mac-address-tag=%${systemLevelMac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+              entries.push(`mac-address-tag=%${systemLevelMac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
               break;
             }
             case "allow": {

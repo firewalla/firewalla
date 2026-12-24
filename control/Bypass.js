@@ -72,7 +72,7 @@ async function bypassDNSRules(options) {
   const pm2 = new PolicyManager2();
   let shouldAppend = false;
   let restartDNS = false;
-  const categoryMap = new Map(); // key: category${seqHigh}, value: {category, seq}
+  const categoryMap = new Map(); // key: category${seqHigh}, value: {category, seq, pids}
   const derivedAppTargetsCache = new Map();
 
   const getDerivedAppTargets = async (category) => {
@@ -114,8 +114,11 @@ async function bypassDNSRules(options) {
       for (const category of categories) {
         const key = `${category}${policy.seq == Constants.RULE_SEQ_HI ? 'Hi' : 'Normal'}`;
         if (!categoryMap.has(key)) {
-          categoryMap.set(key, {category, seq: policy.seq});
+          categoryMap.set(key, {category, seq: policy.seq, pids: new Set()});
         }
+        // every category block rule shares the <category>_block tag in dnsmasq, so the bypass
+        // names the policies it lifts, otherwise it also lifts other rules on the same category
+        categoryMap.get(key).pids.add(String(aPid));
       }
     } else {
       // if type is not category, need add bypass entries for each affected policy
@@ -137,11 +140,12 @@ async function bypassDNSRules(options) {
   // bypass dnsmasq rules
   if (action == "enforce") {
     if (type === "category") { // other type already handled in the loop above
-      for (const {category, seq} of categoryMap.values()) {
+      for (const {category, seq, pids} of categoryMap.values()) {
         await dnsmasq.addPolicyCategoryFilterEntry({
           pid: pid,
           categories: [category],
           action: "bypass",
+          affectedPids: Array.from(pids),
           tags: tags,
           scope: scope,
           guids: guids,
