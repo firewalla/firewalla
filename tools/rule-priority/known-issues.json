@@ -1,0 +1,23 @@
+[
+  {
+    "id": "alarm/security-block-without-seq",
+    "count": 6030,
+    "cases": "2ac34e412b45",
+    "note": "PolicyManager2.match ranks by Policy.priorityCompare, which uses seq, not getSeq(): a security block without seq is enforced in the HI band but sorted as regular",
+    "tracked": "firecommit#12378"
+  },
+  {
+    "id": "alarm/user-tag-box-wide",
+    "count": 2376,
+    "cases": "1defb8895af7",
+    "note": "Policy.priorityCompare ranks only tag: rules as groups: userTag:, deviceTag: and ssidTag: rules sort as box-wide, after network rules",
+    "tracked": "firecommit#12378"
+  },
+  {
+    "id": "alarm/tag-via-network",
+    "count": 2148,
+    "cases": "6d8af855c9d8",
+    "note": "Policy.priorityCompare can't tell a device that carries a tag from one whose network carries it: the second gets the rule in NET_G, after network rules",
+    "tracked": "firecommit#12378"
+  }
+]
