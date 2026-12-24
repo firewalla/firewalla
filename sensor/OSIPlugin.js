@@ -26,6 +26,7 @@ const Constants = require('../net2/Constants.js');
 const HostManager = require('../net2/HostManager.js');
 const hostManager = new HostManager();
 const HostTool = require('../net2/HostTool.js');
+const Monitorable = require('../net2/Monitorable.js');
 const hostTool = new HostTool();
 
 const tagManager = require('../net2/TagManager');
@@ -393,7 +394,7 @@ class OSIPlugin extends Sensor {
     return x.policy &&
       x.policy.vpnClient &&
       x.policy.vpnClient.state &&
-      x.policy.vpnClient.profileId;
+      Monitorable.isVPNClientProfileIdValid(x.policy.vpnClient.profileId);
   }
 
   async stop() {
