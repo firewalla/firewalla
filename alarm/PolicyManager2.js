@@ -3150,6 +3150,8 @@ class PolicyManager2 {
     const allows = matched.filter(p => _.isArray(p.tag) && p.coversAlarmFlow(alarm) && _.isEmpty(p.scope) && _.isEmpty(p.guids) &&
       !p.parentRgId && p.matchedTags(alarm).some(t => prefixes.some(prefix => t.startsWith(prefix))))
     if (!allows.length) return null
+    // an allow on the alarm's exact destination mutes it, whichever allow the box applies first
+    if (matched.some(p => p.action === 'allow' && Policy.ALARM_MUTING_ALLOW_TYPES.includes(p.type))) return null
     const device = await alarm.getDevice()
     if (!device) return null
     const ownTags = new Set()
