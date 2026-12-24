@@ -197,6 +197,25 @@ describe('ActionGrouper', () => {
     expect(add.action.group).to.eql({ anchor: 100, rule: 'create-group-with-devices' });
   });
 
+  it('marks a scheduled sampleOnce automatic and groups manual latency target checks', () => {
+    const g = new ActionGrouper();
+    const auto = row(100, 'sampleOnce', {});
+    const checks = [row(110, 'sampleOnce', { save_result: false, target: '1.1.1.1' }), row(111, 'sampleOnce', { save_result: false, target: '8.8.8.8' })];
+    checks.forEach(c => { c.id = 'tap-1' });
+    [auto, ...checks].forEach(r => g.group(r));
+    expect(auto.action.automatic).to.equal(true);
+    expect(checks[0].action).to.not.have.property('automatic');
+    expect(checks[1].action.group).to.include({ anchor: 110, rule: 'network-monitor-target-check' });
+  });
+
+  it('anchors a box policy set on what its diff changed', () => {
+    const g = new ActionGrouper();
+    const set = row(100, 'policy', { tags: ['9'] }, { target: 'AA:BB:CC:DD:EE:02', action: { mtype: 'set' }, diff: [] });
+    expect(g.config().rules.find(r => r.id === 'device-group-membership-batch')).to.exist;
+    g.group(set);
+    expect(set.action).to.not.have.property('group');
+  });
+
   it('reads [] and * in paths', () => {
     const v = ActionGrouper.values({ a: { n: { x: [{ id: 1 }, { id: 2 }], y: [{ id: 3 }] } } }, 'a.n.*[].id');
     expect(v).to.eql([1, 2, 3]);
