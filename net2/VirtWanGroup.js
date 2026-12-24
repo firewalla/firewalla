@@ -46,7 +46,7 @@ class VirtWanGroup {
     const uuid = o.uuid;
     if (!uuid)
       return null;
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
+    if (!VirtWanGroup.isUUIDValid(uuid)) {
       log.error(`VirtWanGroup: invalid uuid format: ${uuid}`);
       return null;
     }
@@ -99,6 +99,10 @@ class VirtWanGroup {
       delete this.failback;
     this.applyConfig();
     return refreshNeeded;
+  }
+
+  static isUUIDValid(uuid) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid);
   }
 
   static hasMember(profileId) {
