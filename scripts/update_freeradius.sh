@@ -115,6 +115,11 @@ function get_image_tag() {
     echo "Ignoring invalid RADIUS_TAG in ~/.fwrc" >&2
   fi
   image_tag=$(redis-cli hget policy:system freeradius_server | jq -r '.options.image_tag // empty')
+  # the policy is set from the app or MSP: the tag goes into docker and sed commands below
+  if [[ -n "$image_tag" && ! "$image_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+    echo "Ignoring invalid image_tag in the policy" >&2
+    image_tag=""
+  fi
   if [ -z "$image_tag" ]; then
       image_tag=$(get_release_type|tail -n 1)
       if [[ "$image_tag" == "dev" || "$image_tag" == "unknown" ]]; then

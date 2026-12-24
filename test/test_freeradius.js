@@ -415,6 +415,21 @@ describe('Test freeradius image from the policy', function () {
     expect(freeradius.getImage(options)).to.not.include("attacker.example");
   });
 
+  it('should not take the local override fields from the saved .env', async () => {
+    // a policy option key with a line break puts a line of its own into .env
+    const fsCb = require('fs');
+    const { accessAsync, readFileAsync } = fsCb;
+    const files = { '.env': "timeout=30\nfwrc_image_tag=x;id\nfwrc_image_repo=attacker.example/test\n" };
+    fsCb.accessAsync = async (p) => { if (!files[p.split('/').pop()]) throw new Error('ENOENT') };
+    fsCb.readFileAsync = async (p) => files[p.split('/').pop()];
+    try {
+      const options = await freeradius.loadOptionsAsync();
+      expect(options).to.deep.equal({ timeout: "30" });
+    } finally {
+      Object.assign(fsCb, { accessAsync, readFileAsync });
+    }
+  });
+
   it('should keep the local ~/.fwrc override as it is', () => {
     expect(freeradius.getImage({ fwrc_image_repo: "registry.local/fr", fwrc_image_tag: "t1" })).to.equal("registry.local/fr:t1");
   });
