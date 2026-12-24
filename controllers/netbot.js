@@ -227,20 +227,26 @@ class netBot extends ControllerBot {
           const json = {};
           await sysManager.updateAsync();
 
-          // fwapcOps, dapOps and vulcanOps are optional; individual .catch(() => null) already absorbs failures.
+          // fwapcOps and dapOps are optional; individual .catch(() => null) already absorbs failures.
+          // init is a read path, so only GET reaches the daemons
           const runOps = (ops, getDaemon) => (Array.isArray(ops) ? ops : []).map(async (op) => {
             if (!op || typeof op !== 'object') return;
             const daemon = getDaemon();
             if (!daemon) return;
             const { key, method, path, body } = op;
-            const result = await daemon.apiCall(method || "GET", path, body).catch(() => null);
+            // a non-string method is refused without coercion, so it cannot throw
+            if (method && (typeof method !== 'string' || method.toUpperCase() !== "GET")) {
+              const str = (v) => typeof v === 'string' ? v : typeof v;
+              log.warn("init: rejected non-GET daemon op", str(key), str(method), str(path));
+              return;
+            }
+            const result = await daemon.apiCall("GET", path, body).catch(() => null);
             if (result && result.code == 200)
               json[key] = result.body;
           });
           const optionalTasks = [
             ...runOps(data.fwapcOps, () => fwapc),
             ...runOps(data.dapOps, () => sl.getSensor('DapSensor')),
-            ...runOps(data.vulcanOps, () => sl.getSensor('OtaSensor')),
           ];
           await Promise.all(optionalTasks).catch((err) => {
             log.error("Failed to run optional tasks in init", err.message);
@@ -2468,9 +2474,14 @@ class netBot extends ControllerBot {
       case "shutdown:cancel":
         await sysTool.cancelShutdown()
         return
-      case "reboot":
+      case "reboot": {
+        const otaSensor = sl.getSensor('OtaSensor');
+        const refusal = otaSensor && await otaSensor.rebootRefusal()
+        if (refusal)
+          throw new Error(refusal)
         sysTool.rebootSystem()
         return
+      }
       case "resetpolicy":
         sysTool.resetPolicy()
         return
