@@ -57,7 +57,7 @@ const Message = require('../net2/Message.js');
 const sl = require('../sensor/SensorLoader.js');
 const mode = require('../net2/Mode.js')
 
-const linux = require('../util/linux.js');
+const ndpTrigger = require('../util/NDPTrigger.js');
 
 const l2 = require('../util/Layer2.js');
 
@@ -690,28 +690,21 @@ class BroDetect {
     }
   }
 
-  // We now seen a new flow coming ... which might have a new ip getting discovered, lets take care of this
+  // a new local IPv6 address in a flow triggers neighbor discovery, so ICMP6Sensor learns it from the advertisement;
+  // a datagram rather than a ping process per address, as a client may use many addresses
   indicateNewFlowSpec(flowspec) {
-    let ip = flowspec.lh;
+    const ip = flowspec.lh;
+    if (!net.isIPv6(ip)) return;
     if (!this.pingedIp) {
       this.pingedIp = new LRU({max: 10000, maxAge: 1000 * 60 * 60 * 24, updateAgeOnGet: false})
     }
-    if (!this.pingedIp.has(ip)) {
-      // probably issue ping here for ARP cache and later used in IPv6DiscoverySensor
-      if (net.isIPv6(ip)) {
-        // ip -6 neighbor may expire the ping pretty quickly, need to ping a few times to have sensors
-        // pick up the new data
-        log.debug("Conn:Learned:Ip", "ping ", ip, flowspec.uid);
-        linux.ping6(ip)
-        setTimeout(() => {
-          linux.ping6(ip)
-        }, 1000 * 60 * 4);
-        setTimeout(() => {
-          linux.ping6(ip)
-        }, 1000 * 60 * 8);
-        this.pingedIp.set(ip, true)
-      }
-    }
+    if (this.pingedIp.has(ip)) return;
+    this.pingedIp.set(ip, true)
+    log.debug("Conn:Learned:Ip", "trigger NDP", ip, flowspec.uid);
+    ndpTrigger.triggerNDP(ip).catch(() => {});
+    // the neighbor entry may be stale by then, so a send makes the kernel probe the device again
+    setTimeout(() => ndpTrigger.triggerNDP(ip).catch(() => {}), 1000 * 60 * 4);
+    setTimeout(() => ndpTrigger.triggerNDP(ip).catch(() => {}), 1000 * 60 * 8);
   }
 
   /*
