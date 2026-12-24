@@ -15,7 +15,7 @@
 'use strict';
 
 const _ = require('lodash');
-const { exec, execFile } = require('child-process-promise');
+const { execFile } = require('child-process-promise');
 const log = require('../net2/logger.js')(__filename);
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const Sensor = require('./Sensor.js').Sensor;
@@ -80,8 +80,11 @@ class OSIPlugin extends Sensor {
     })
 
     extensionManager.onSet("osiTimeout", async (msg, data) => {
-      const timeout = data.timeout || 600; // 10 mins
-      await rclient.setAsync(OSI_ADMIN_TIMEOUT, timeout);
+      const timeout = data.timeout == null ? 600 : data.timeout; // 10 mins
+      // the value ends up in ipset restore input, ipset timeout range is 0-2147483, 0 means never expire
+      if (!/^[1-9]\d{0,6}$/.test(String(timeout)) || Number(timeout) > 2147483)
+        throw new Error("Invalid osi timeout");
+      await rclient.setAsync(OSI_ADMIN_TIMEOUT, Number(timeout));
     })
 
   }
@@ -208,25 +211,32 @@ class OSIPlugin extends Sensor {
 
           log.info(`Tags ${tags.join(",")} applied to peer ${event.uid}`);
 
+          // tag and uid come from the policy request, never pass them through a shell
+          const activeItems = await rclient.smembersAsync(OSI_KEY).catch((err) => {
+            log.error("Failed to read OSI active set", err.message);
+            return [];
+          });
+          const getPeerTagSubnets = (tag) => {
+            const prefix = `identityTag,${tag},${event.uid},`;
+            return activeItems.filter(item => item.startsWith(prefix)).map(item => item.substring(prefix.length));
+          };
+
           for (const tag of tags) {
             if (this.appliedTags[tag]) {
               log.info("Tag already applied, adding to osi_verified_subnet_set", event.uid, tag);
-              const cmd = `redis-cli smembers osi:active | awk -F, '$1 == "identityTag" && $2 == "${tag}" && $3 == "${event.uid}" {print "add osi_verified_subnet_set " $NF}' | sudo ipset -exist restore &> /dev/null`;
-              exec(cmd).catch((err) => { });
+              for (const subnet of getPeerTagSubnets(tag)) {
+                execFile("sudo", ["ipset", "add", "-!", "osi_verified_subnet_set", subnet]).catch((err) => { });
+              }
               return;
             }
           }
 
           // the group tag has not been applied yet, add to cache
           for (const tag of tags) {
-            const cmd = `redis-cli smembers osi:active | awk -F, '$1 == "identityTag" && $2 == "${tag}" && $3 == "${event.uid}" {print $NF}'`;
-            const result = await exec(cmd).catch((err) => {
-              log.error("Failed run cmd", cmd, err);
-            });
-            if (result && result.stdout) {
-              const stdout = result.stdout.trim();
+            const subnets = getPeerTagSubnets(tag);
+            if (subnets.length) {
               this.tagsTrackingForSubnet[tag] = this.tagsTrackingForSubnet[tag] || [];
-              for (const subnet of stdout.split("\n")) {
+              for (const subnet of subnets) {
                 log.info("Adding peer to tag tracking cache", event.uid, tag, subnet);
                 this.tagsTrackingForSubnet[tag].push(subnet);
               }

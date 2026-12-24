@@ -78,6 +78,9 @@ const APP_MAP_SIZE = 1000;
 const SIG_MAP_SIZE = 1000;
 const PROXY_CONN_SIZE = 100;
 const DNS_CACHE_SIZE = 100;
+// far above what a normal DNS response carries
+const MAX_DNS_ADDRESSES = 64;
+const MAX_DNS_NAMES = 16;
 // max age (seconds) of a bpid block marker, checked against its own write time (bpidts) rather
 // than the conn hash's TTL, which slides forward on every read and would otherwise let a stale
 // marker suppress a flow indefinitely
@@ -133,6 +136,20 @@ function ValidateIPaddress(ipaddress) {
     return (true)
   }
   return (false)
+}
+
+// every address is saved under every name, so an unlimited response could flood redis
+function limitDnsAnswers(answers) {
+  let addressCount = 0;
+  let nameCount = 0;
+  return answers.filter(answer => {
+    if (net.isIP(answer)) {
+      addressCount++;
+      return addressCount <= MAX_DNS_ADDRESSES;
+    }
+    nameCount++;
+    return nameCount <= MAX_DNS_NAMES;
+  });
 }
 
 class BroDetect {
@@ -581,7 +598,7 @@ class BroDetect {
       return;
     }
     if (obj.answers && obj.answers.length)
-      obj.answers = obj.answers.filter(a => !a.startsWith('<unknown type'))
+      obj.answers = limitDnsAnswers(obj.answers.filter(a => !a.startsWith('<unknown type')))
 
     // only logs request with answers at this moment
     if (!(obj["id.orig_h"] && obj.answers && obj.answers.length && obj.query && obj.query.length))
@@ -1774,7 +1791,7 @@ class BroDetect {
         }
         // no need to set ttl here, OldDataCleanSensor will take care of it
 
-        await rclient.pipelineAndLog(transaction)
+        await rclient.pipelineAndLog(transaction, true)
         log.verbose(`${type}:Save:Done`, key, start, end, flows.length, '=>', Object.keys(stashed).length);
 
       } catch (err) {

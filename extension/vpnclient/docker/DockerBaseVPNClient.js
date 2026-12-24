@@ -30,6 +30,7 @@ const { Rule } = require('../../../net2/Iptables.js');
 const iptc = require('../../../control/IptablesControl.js');
 const routing = require('../../routing/routing.js');
 const scheduler = require('../../../util/scheduler.js');
+const sem = require('../../../sensor/SensorEventManager.js').getInstance();
 const _ = require('lodash');
 const ipUtil = require('../../../util/IPUtil.js');
 
@@ -319,7 +320,9 @@ if $programname == 'docker_vpn_${this.profileId}' then {
   }
 
   async _start() {
+    this._startDeferred = false;
     await this._testAndStartDocker();
+    const wanBindChanged = await this._reconcileWanBind();
     await execFile("mkdir", ["-p", this._getDockerConfigDirectory()]);
     await this.__prepareAssets();
     await execFile("mkdir", ["-p", this._getWorkingDirectory()]);
@@ -333,14 +336,28 @@ if $programname == 'docker_vpn_${this.profileId}' then {
     // docker network is already created, add ip route and SNAT rule before container is started by docker-compose
     const remoteIP = await this._getRemoteIP();
     const remoteIP6 = await this._getRemoteIP6();
+    const fwmark = this.getFwMark();
     if (remoteIP) {
       await iptc.addRule(new Rule('nat').chn('FW_POSTROUTING').src(remoteIP).jmp('MASQUERADE'))
+      if (fwmark)
+        await iptc.addRule(this._getWanBindRule(remoteIP, 4, Rule.stdMark(fwmark, routing.MASK_REG)));
       // add the container IP to wan_routable so that packets from wan interfaces can be routed to the container
       await routing.addRouteToTable(remoteIP, null, this.getInterfaceName(), "wan_routable", 1024, 4).catch((err) => {});
     }
     if (remoteIP6) {
       await iptc.addRule(new Rule('nat').fam(6).chn('FW_POSTROUTING').src(remoteIP6).jmp('MASQUERADE'))
+      if (fwmark)
+        await iptc.addRule(this._getWanBindRule(remoteIP6, 6, Rule.stdMark(fwmark, routing.MASK_REG)));
       await routing.addRouteToTable(remoteIP6, null, this.getInterfaceName(), "wan_routable", 1024, 6).catch((err) => {});
+    }
+    // until FireMain finishes initialization mark rule changes are only queued, a container started now would keep the old routing.
+    // phase is read after the last await so the listener cannot miss the transition.
+    // a pending deferral keeps deferring, an earlier start's queued mark rule is only removed by the restart after init.
+    // a changed binding defers too, its old mark rule stays live until init finishes, e.g. after the binding is removed
+    if ((this.settings.wanUUID || this._onInitFinished || wanBindChanged) && f.isMain() && !(await this._isContainerActive()) && iptc.phase !== 'autonomous') {
+      log.info(`Defer start of docker VPN client ${this.profileId} until iptables initialization finishes`);
+      this._deferStartUntilInit();
+      return;
     }
     await execFile("sudo", ["systemctl", "start", `docker-compose@${this.profileId}`]);
     let t = 0;
@@ -358,13 +375,97 @@ if $programname == 'docker_vpn_${this.profileId}' then {
     await this._testAndStartDocker();
     const remoteIP = await this._getRemoteIP();
     const remoteIP6 = await this._getRemoteIP6();
-    if (remoteIP)
+    if (remoteIP) {
       await iptc.addRule(new Rule('nat').chn('FW_POSTROUTING').src(remoteIP).jmp('MASQUERADE').opr('-D'))
-    if (remoteIP6)
+      await this._removeWanBindRules(remoteIP, 4);
+    }
+    if (remoteIP6) {
       await iptc.addRule(new Rule('nat').fam(6).chn('FW_POSTROUTING').src(remoteIP6).jmp('MASQUERADE').opr('-D'))
+      await this._removeWanBindRules(remoteIP6, 6);
+    }
     await execFile("sudo", ["systemctl", "stop", `docker-compose@${this.profileId}`]);
     await this._removeNetwork();
     await this._removeRsyslogConf();
+  }
+
+  _isWanBindable() {
+    return true;
+  }
+
+  async _isContainerActive() {
+    return execFile("sudo", ["systemctl", "-q", "is-active", `docker-compose@${this.profileId}`]).then(() => true).catch((err) => false);
+  }
+
+  _deferStartUntilInit() {
+    this._startDeferred = true;
+    if (this._onInitFinished)
+      return;
+    this._onInitFinished = (event) => {
+      if (event.phase !== 'autonomous')
+        return;
+      sem.removeListener('Control:StateChanged', this._onInitFinished);
+      this._onInitFinished = null;
+      // every start since the deferral was deferred too, so a client still started needs the restart
+      if (this._started) {
+        log.info(`Iptables initialization finished, restart deferred docker VPN client ${this.profileId}`);
+        this.scheduleRestart();
+      }
+    };
+    sem.on('Control:StateChanged', this._onInitFinished);
+  }
+
+  _getWanBindRule(ip, family, mark) {
+    return new Rule('mangle').fam(family).chn('FW_VC_WAN_BIND').src(ip).jmp(`MARK --set-xmark ${mark}`);
+  }
+
+  async _getWanBindMarks(ip, family) {
+    const marks = [];
+    const lines = await execFile("sudo", [family === 6 ? "ip6tables" : "iptables", "-w", "-t", "mangle", "-S", "FW_VC_WAN_BIND"]).then(result => result.stdout.split("\n")).catch((err) => []);
+    for (const line of lines) {
+      const match = line.match(/^-A FW_VC_WAN_BIND -s (\S+)\/\d+ -j MARK --set-xmark (\S+)$/);
+      if (match && match[1] === ip)
+        marks.push(match[2]);
+    }
+    return marks;
+  }
+
+  // a start without a stop must leave the container on the binding of this start, returns whether the binding changed
+  async _reconcileWanBind() {
+    const fwmark = this.getFwMark();
+    const expected = fwmark ? Rule.stdMark(fwmark, routing.MASK_REG) : null;
+    const stale = [];
+    let changed = false;
+    for (const [ip, family] of [[await this._getRemoteIP(), 4], [await this._getRemoteIP6(), 6]]) {
+      if (!ip)
+        continue;
+      const marks = await this._getWanBindMarks(ip, family);
+      for (const mark of marks.filter(mark => mark !== expected))
+        stale.push(this._getWanBindRule(ip, family, mark));
+      if (expected && !marks.includes(expected))
+        changed = true;
+    }
+    if (stale.length)
+      changed = true;
+    if (!changed)
+      return false;
+    if (await this._isContainerActive()) {
+      // restart rather than swap the rule in place, connections MASQUERADEd to the old WAN's address would stay on it
+      log.info(`WAN binding of docker VPN client ${this.profileId} changed, stop the container before start`);
+      await this._stop();
+    } else {
+      for (const rule of stale)
+        await iptc.addRule(rule.opr('-D'));
+    }
+    return true;
+  }
+
+  async _removeWanBindRules(ip, family) {
+    // the rule may carry the mark of a binding that has changed or a WAN that is gone since it was added
+    const marks = new Set(sysManager.getWanInterfaces().map(intf => Rule.stdMark(intf.rtid, routing.MASK_REG)));
+    for (const mark of await this._getWanBindMarks(ip, family))
+      marks.add(mark);
+    for (const mark of marks)
+      await iptc.addRule(this._getWanBindRule(ip, family, mark).opr('-D'));
   }
 
   async getRoutedSubnets() {

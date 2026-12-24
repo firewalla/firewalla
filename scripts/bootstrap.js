@@ -12,6 +12,7 @@ const Cloud = require('../encipher');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const licenseUtil = require('../util/license.js');
 const eptGroup = require('../util/eptGroup.js');
+const { maskId, maskKnownIds } = require('../util/util.js');
 const bone = require('../lib/Bone.js');
 const networkTool = require('../net2/NetworkTool.js')();
 const sysManager = require('../net2/SysManager.js');
@@ -53,8 +54,9 @@ const stamp = () => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 
+// console output bypasses the logger, so the ids this process knows are masked here
 const write = (level, msg) =>
-  console.log(`${stamp()} \u001b[${LEVEL_COLOR[level]}m${level}\u001b[39m Onboard: ${msg} (up=${Math.round(uptime())}s)`);
+  console.log(`${stamp()} \u001b[${LEVEL_COLOR[level]}m${level}\u001b[39m Onboard: ${maskKnownIds(msg)} (up=${Math.round(uptime())}s)`);
 
 const log = msg => write('INFO', msg);
 const warn = msg => write('WARN', msg);
@@ -143,16 +145,18 @@ function parsePayload(evalue) {
 
 async function installLicense(licenseUuid, mac) {
   await bone.waitUntilCloudReadyAsync();
-  const license = await bone.getLicenseAsync(licenseUuid, mac);
+  const license = await bone.getLicenseAsync(licenseUuid, mac).catch(e => {
+    throw new Error(String(e && e.message).split(licenseUuid.trim()).join(maskId(licenseUuid.trim())));
+  });
   if (!license || !license.DATA || !license.DATA.UUID) {
-    throw new Error(`license fetch failed for ${licenseUuid}`);
+    throw new Error(`license fetch failed for ${maskId(licenseUuid)}`);
   }
   await licenseUtil.writeLicenseAsync(license);
   return license;
 }
 
 async function installLicenseAndMark(licenseUuid, mac) {
-  log(`installing license ${licenseUuid}`);
+  log(`installing license ${maskId(licenseUuid)}`);
   const license = await retry('installLicense', () => installLicense(licenseUuid, mac));
   await persistState({
     stage: 'licensed',
@@ -161,7 +165,7 @@ async function installLicenseAndMark(licenseUuid, mac) {
     bound_mac: license.DATA.MAC,
     licensed_at: new Date().toISOString(),
   });
-  log(`license installed uuid=${license.DATA.UUID} type=${license.DATA.LICENSE}`);
+  log(`license installed uuid=${maskId(license.DATA.UUID)} type=${license.DATA.LICENSE}`);
   return license;
 }
 
@@ -265,7 +269,7 @@ async function main(onboard) {
 
   const bid = _.get(onboard, 'activation.bid') || uuid.v4();
   const rid = eptcloud.eptGenerateInvite().r;
-  log(`register bid=${bid} rid=${rid}`);
+  log(`register bid=${bid}`);
   await retry('registerBootstrap', () => registerBootstrap({ bootstrapId: bid, rid, gid }));
   mark('registered');
   await persistState({ stage: 'awaiting_activation', bootstrap_id: bid, rid });
@@ -307,7 +311,7 @@ PROVISION_BASE = process.env.FW_PROVISION_BASE || onboard.provisionBase || DEFAU
 
 main(onboard).catch(async (err) => {
   error(`bootstrap failed: ${err.message}`);
-  if (err.stack) console.log(err.stack);
+  if (err.stack) console.log(maskKnownIds(err.stack));
   log(`timing: gid=${timing.gid}s registered=${timing.registered}s activated=${timing.activated}s`);
   try { await persistState({ stage: 'failed', error: err.message, failed_at: new Date().toISOString(), timing }); } catch (_) {}
   process.exitCode = 1;
