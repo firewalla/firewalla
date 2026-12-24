@@ -440,6 +440,16 @@ class Policy {
     return !strict || this.direction !== "outbound" || outbound;
   }
 
+  // the entries of this.tag that cover the alarm's device: its network, or a tag the alarm carries
+  matchedTags(alarm) {
+    return this.tag.filter(t =>
+      _.has(alarm, 'p.intf.id') && t === Policy.INTF_PREFIX + alarm['p.intf.id'] ||
+      Object.values(Constants.TAG_TYPE_MAP).some(config =>
+        _.isArray(alarm[config.alarmIdKey]) && alarm[config.alarmIdKey].some(tid => t === `${config.ruleTagPrefix}${tid}`)
+      )
+    )
+  }
+
   match(alarm) {
     log.debug(`Comparing policy:${this.pid} and alarm:${alarm.aid} ...`)
 
@@ -500,23 +510,9 @@ class Policy {
       return false; // vpn profile not match
     }
 
-    if (
-      this.tag &&
-      _.isArray(this.tag) &&
-      !_.isEmpty(this.tag)) {
-      const intfMatched = this.tag.some(t => _.has(alarm, 'p.intf.id') && t === Policy.INTF_PREFIX + alarm['p.intf.id']);
-      let tagMatched = false;
-      for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-        const config = Constants.TAG_TYPE_MAP[type];
-        if (_.has(alarm, config.alarmIdKey) && _.isArray(alarm[config.alarmIdKey]) &&
-          alarm[config.alarmIdKey].some(tid => this.tag.includes(`${config.ruleTagPrefix}${tid}`))
-        )
-          tagMatched = true;
-      }
-      if (!intfMatched && !tagMatched) {
-        log.debug(`interface/tag doesn't match`)
-        return false; // tag not match
-      }
+    if (_.isArray(this.tag) && !_.isEmpty(this.tag) && _.isEmpty(this.matchedTags(alarm))) {
+      log.debug(`interface/tag doesn't match`)
+      return false; // tag not match
     }
 
     if (this.localPort && alarm['p.device.port']) {
