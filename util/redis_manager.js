@@ -54,13 +54,16 @@ redis.RedisClient.prototype.scanResults = async function(pattern, count = 1000) 
 
 // mulit in redis is more like a resource lock other than triditional transaction,
 // redis doesn't stop processing commands on error, neither does it rollback any
-// multi() with exec() in redis package just pipelines commands
-// multi() with exec_transaction() actually wraps commands with multi and exec
+// batch() with exec() in redis package just pipelines commands
+// multi() with exec() actually wraps commands with multi and exec, other clients wait until all of them are done
 // https://redis.io/docs/latest/develop/interact/transactions/
-redis.RedisClient.prototype.pipelineAndLog = async function(commands) {
-  const multi = this.multi(commands)
+redis.RedisClient.prototype.pipelineAndLog = async function(commands, transaction = false) {
+  const multi = transaction ? this.multi(commands) : this.batch(commands)
   // don't use execAsync() here as it's overwritten with logger
   const results = await util.promisify(multi.exec).bind(multi)()
+  // batch() reports a lost connection as a result of each command, multi() rejects
+  const aborted = results.find(r => r instanceof redis.AbortError)
+  if (aborted) throw aborted
   for (let i in results) {
     if (results[i] instanceof Error)
       log.error('Error in pipeline', commands[i], results[i])

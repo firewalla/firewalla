@@ -52,11 +52,28 @@ describe('Test difference', () => {
 
 describe('Test versionCompare', () => {
     it('should compare versions', () => {
-        expect(versionCompare("", "1.62"), true);
-        expect(versionCompare("1.25", "1.62"), true);
-        expect(versionCompare("1.64 (13)", "1.62"), false);
-        expect(versionCompare("1.62 (13)", "1.62"), false);
-        expect(versionCompare("1.62", "1.62"), false);
-        expect(versionCompare("1.62.10", "1.62.4"), false);
+        expect(versionCompare("", "1.62")).to.be.true;
+        expect(versionCompare("1.25", "1.62")).to.be.true;
+        expect(versionCompare("1.64 (13)", "1.62")).to.be.false;
+        expect(versionCompare("1.62 (13)", "1.62")).to.be.false;
+        expect(versionCompare("1.62", "1.62")).to.be.false;
+        expect(versionCompare("1.62.10", "1.62.4")).to.be.false;
+    });
+
+    it('should compare build numbers of equal versions', () => {
+        expect(versionCompare("1.71-18", "1.71-41")).to.be.true;
+        expect(versionCompare("1.71-41", "1.71-41")).to.be.false;
+        expect(versionCompare("1.71-58", "1.71-41")).to.be.false;
+        expect(versionCompare("1.71 (22)", "1.71 (23)")).to.be.true;
+        expect(versionCompare("1.71 (23)", "1.71 (23)")).to.be.false;
+        expect(versionCompare("2.13.0(116)", "2.13.0(121)")).to.be.true;
+        expect(versionCompare("2.13.1(1)", "2.13.0(119)")).to.be.false;
+        expect(versionCompare("1.70-99", "1.71-1")).to.be.true;
+    });
+
+    it('should ignore a build number only one side carries', () => {
+        expect(versionCompare("1.71-18", "1.71")).to.be.false;
+        expect(versionCompare("1.71", "1.71-41")).to.be.false;
+        expect(versionCompare("4.15.0-70-generic", "4.15.0")).to.be.false;
     });
 });

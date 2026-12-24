@@ -23,7 +23,8 @@ if sudo iptables -S FW_FORWARD &>/dev/null; then
   sudo ipset add -! osi_rules_match_all_knob6 8000::/1 &>/dev/null
 
   OSI_TIMEOUT=$(redis-cli get osi:admin:timeout)
-  if [[ -z "$OSI_TIMEOUT" ]]; then
+  # ipset timeout range is 0-2147483, 0 means never expire
+  if ! [[ "$OSI_TIMEOUT" =~ ^[1-9][0-9]{0,6}$ ]] || (( OSI_TIMEOUT > 2147483 )); then
     OSI_TIMEOUT=600 # default 10 mins
   fi
 

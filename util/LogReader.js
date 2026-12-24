@@ -17,7 +17,6 @@
 
 const {spawn} = require('child_process');
 const log = require('../net2/logger.js')(__filename);
-const readline = require('readline');
 
 class Tail {
   constructor(file, sudo = false, delayMs = 0) {
@@ -43,9 +42,7 @@ class Tail {
                          { stdio: ['ignore', 'pipe', 'ignore'] }
                         );
 
-    const reader = readline.createInterface({ input: source.stdout });
-
-    reader.on('line', async (line) => {
+    const processLine = async (line) => {
       if (this.lineCallback) {
         if (this.delayMs) {
           setTimeout(async () => {
@@ -63,6 +60,17 @@ class Tail {
             log.error(`Failed to process line: ${line}`, err)
           }
         }
+      }
+    };
+
+    // readline in Node 24 also splits on U+2028/U+2029, which are legal inside a JSON string
+    source.stdout.setEncoding('utf8');
+    let incompleteLine = '';
+    source.stdout.on('data', (chunk) => {
+      const lines = (incompleteLine + chunk).split('\n');
+      incompleteLine = lines.pop();
+      for (const line of lines) {
+        processLine(line.endsWith('\r') ? line.slice(0, -1) : line);
       }
     });
 

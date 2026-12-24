@@ -61,6 +61,10 @@ const scheduler = require('../util/scheduler.js');
 
 const INSTANCE_NAME = "server";
 
+// a decimal string or number only, anything else ends up verbatim in the openvpn config
+const isValidPort = (port) => /^\d{1,5}$/.test(String(port)) && Number(port) > 0 && Number(port) < 65536;
+const isValidProtocol = (protocol) => ["udp", "tcp"].includes(protocol);
+
 class VpnManager {
   constructor() {
     if (instance == null) {
@@ -363,6 +367,34 @@ class VpnManager {
     });
   }
 
+  // null out any value that is not a plain address/port/protocol, the caller's defaults take over
+  dropInvalidConfig() {
+    const isValidIPv6Subnet = (subnet) => {
+      try {
+        const addr = new Address6(subnet);
+        // a zone id, i.e. everything after %, is free-form text in ip-address
+        return addr.isValid() && addr.zone === "";
+      } catch (err) {
+        return false;
+      }
+    };
+    const checks = {
+      serverNetwork: net.isIPv4,
+      netmask: net.isIPv4,
+      serverNetwork6: isValidIPv6Subnet,
+      localPort: isValidPort,
+      externalPort: isValidPort,
+      protocol: isValidProtocol
+    };
+    for (const key of Object.keys(checks)) {
+      if (this[key] != null && !checks[key](this[key])) {
+        log.error(`VPNManager:CONFIGURE:Invalid ${key} in VPN config: ${this[key]}`);
+        this[key] = null;
+        this.needRestart = true;
+      }
+    }
+  }
+
   async configure(config) {
     if (config) {
       if (config.serverNetwork) {
@@ -407,6 +439,9 @@ class VpnManager {
         }
       }
     }
+    // these values come from the app policy and reach confgen.sh, the openvpn config and iptables,
+    // drop anything malformed here so the defaults below regenerate it
+    this.dropInvalidConfig();
     if (this.serverNetwork == null) {
       this.serverNetwork = this.generateNetwork();
       this.needRestart = true;
@@ -455,10 +490,11 @@ class VpnManager {
       this.needRestart = true;
     this.mydns = mydns;
     const confGenLockFile = "/dev/shm/vpn_confgen_lock_file";
-    const cmd = `cd ${fHome}/vpn; flock -n ${confGenLockFile} -c 'sudo ENCRYPT=${platform.getDHKeySize()} ./confgen.sh ${this.instanceName} ${mydns} ${this.serverNetwork} ${this.netmask} ${this.localPort} ${this.protocol} ${mydns6} ${this.serverNetwork6}' && sync`
-    log.info("VPNManager:CONFIGURE:cmd", cmd);
+    const args = ["-n", confGenLockFile, "sudo", `ENCRYPT=${platform.getDHKeySize()}`, "./confgen.sh",
+      this.instanceName, mydns, this.serverNetwork, this.netmask, String(this.localPort), this.protocol, mydns6, this.serverNetwork6];
+    log.info("VPNManager:CONFIGURE:cmd", "flock", args.join(" "));
     this.confgenFailed = false;
-    await execAsync(cmd).catch((err) => {
+    await execFile("flock", args, {cwd: `${fHome}/vpn`}).then(() => execFile("sync", [])).catch((err) => {
       log.error("VPNManager:CONFIGURE:Error", "Unable to generate server config for " + this.instanceName, err);
       this.confgenFailed = true;
       // the conf on disk is still the old one: the next configure must restart openvpn on the new one,
@@ -961,13 +997,12 @@ class VpnManager {
     let ovpn_file = util.format("%s/ovpns/%s.ovpn", process.env.HOME, commonName);
     let ovpn_password = util.format("%s/ovpns/%s.ovpn.password", process.env.HOME, commonName);
     protocol = protocol || platform.getVPNServerDefaultProtocol();
-    const portNum = parseInt(externalPort);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    if (!isValidPort(externalPort)) {
       log.error(`Invalid externalPort for getOvpnFile: ${externalPort}`);
       return null;
     }
-    externalPort = portNum;
-    if (!['udp', 'tcp'].includes(protocol)) {
+    externalPort = Number(externalPort);
+    if (!isValidProtocol(protocol)) {
       log.error(`Invalid protocol for getOvpnFile: ${protocol}`);
       return null;
     }
