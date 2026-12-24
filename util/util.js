@@ -130,7 +130,7 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "auth_server_shared_secret", "acct_server_shared_secret", "private_key_passwd",
   // OpenConnect VPN client OTP seed
   "mfaSeed",
-  "authKey", "identitySecret", "hostKey",
+  "authKey", "identitySecret", "hostKey", "appSecret", "nonce",
   // MAC pseudonyms: a log line or an upload must not pair them with the MACs they hide
   "hmid", "p.device.hmid",
   // account and MSP operator emails, a log line has no use for them
