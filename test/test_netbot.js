@@ -1192,6 +1192,40 @@ describe('test netbot input validation', function() {
     }
   });
 
+  describe('vpnClient policy profileId', function() {
+    const VWG_UUID = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+    let stored, origGetTagByUid;
+
+    before(() => {
+      const fakeTag = {
+        policy: {},
+        loadPolicyAsync: async () => ({}),
+        setPolicyAsync: async (name, data) => { stored.push([name, data]) },
+      };
+      origGetTagByUid = netbot.tagManager.getTagByUid;
+      netbot.tagManager.getTagByUid = () => fakeTag;
+    });
+    after(() => { netbot.tagManager.getTagByUid = origGetTagByUid });
+    beforeEach(() => { stored = [] });
+
+    const setPolicy = (value) => netbot.setHandler(gid, {target: 'tag:1', data: {item: 'policy', value}});
+
+    for (const profileId of [';touch /tmp/a', 'a-b', 'twelvecharsx', 42, 0, false, ['vpn'], 'VWG:', 'VWG:;id', `VWG:${VWG_UUID};id`]) {
+      it(`rejects ${JSON.stringify(profileId)} and stores nothing`, async () => {
+        await shouldReject(() => setPolicy({acl: true, vpnClient: {state: true, profileId}}), 400, /^invalid profileId$/);
+        expect(stored).to.be.empty;
+      });
+    }
+
+    for (const vpnClient of [{state: true, profileId: 'vpn_1'}, {state: true, profileId: `VWG:${VWG_UUID}`},
+      {state: false, profileId: ''}, {state: false, profileId: null}, {state: false}, null]) {
+      it(`accepts ${JSON.stringify(vpnClient)}`, async () => {
+        await setPolicy({vpnClient});
+        expect(stored).to.deep.equal([['vpnClient', vpnClient]]);
+      });
+    }
+  });
+
   describe('dnsTestDomain', function() {
 
     // the domain goes into a root shell line of test_wan.sh, so a value that is not a domain is refused before the client is looked up
