@@ -432,6 +432,12 @@ function isLocalDomainSuffixValid(suffix) {
   return suffix.split(".").every(label => label.length >= 1 && label.length <= 63);
 }
 
+// names only the user may publish for a device: localhost, and fire.walla, the box's own name.
+// Takes a canonicalized alias
+function isReservedLocalHostname(alias) {
+  return alias.split(".")[0] === "localhost" || alias === "fire.walla" || alias.endsWith(".fire.walla");
+}
+
 // a rule target or a TLS host, i.e. a domain name that may carry a leading "*." wildcard.
 // the same shape dnsmasq entries and iptables --tls-host arguments are built from
 function isDomainTargetValid(domain) {
@@ -760,6 +766,7 @@ module.exports = {
   isDomainValid,
   isLocalDomainSuffixValid,
   getLocalDomainSuffix,
+  isReservedLocalHostname,
   isDomainTargetValid,
   isCategoryDomainValid,
   isRuleIdValid,

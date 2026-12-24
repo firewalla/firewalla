@@ -449,13 +449,27 @@ class Monitorable {
       : VPNClient.getRouteIpsetName(profileId);
   }
 
+  // the profileId in a vpnClient policy is either a VPN profile id or "VWG:<uuid>"
+  static isVPNClientProfileIdValid(profileId) {
+    if (!_.isString(profileId))
+      return false;
+    if (profileId.startsWith(Constants.ACL_VIRT_WAN_GROUP_PREFIX))
+      return VirtWanGroup.isUUIDValid(profileId.substring(Constants.ACL_VIRT_WAN_GROUP_PREFIX.length));
+    return VPNClient.isProfileIdValid(profileId);
+  }
+
   async vpnClient(policy) {
     // opt-out: subclass didn't wire the hooks
     if (this.getVPNClientRules === Monitorable.prototype.getVPNClientRules)
       return;
     try {
       const state = policy.state;
-      const profileId = policy.profileId;
+      let profileId = policy.profileId;
+      // a bad value may have been stored by an older version, treat it as unset
+      if (profileId && !Monitorable.isVPNClientProfileIdValid(profileId)) {
+        log.error(`Invalid VPN profile id on ${this.constructor.getClassName()} ${this.getGUID()}, ignore it`);
+        profileId = null;
+      }
 
       if (this._profileId && profileId !== this._profileId) {
         log.info(`Current VPN profile id is different from the previous profile id ${this._profileId}, remove old rule on ${this.constructor.getClassName()} ${this.getGUID()}`);

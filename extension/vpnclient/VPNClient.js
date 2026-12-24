@@ -1432,6 +1432,13 @@ class VPNClient {
     });
   }
 
+  // profileId ends up in interface, ipset and iptables chain names used in commands run as root
+  static isProfileIdValid(profileId) {
+    // the kernel takes at most 15 characters in an interface name
+    const maxLength = 15 - Constants.VC_INTF_PREFIX.length;
+    return _.isString(profileId) && profileId.length <= maxLength && /^[a-zA-Z0-9_]+$/.test(profileId);
+  }
+
   static async profileExists(profileId) {
     const profileIds = await this.listProfileIds();
     return profileIds && profileIds.includes(profileId);
