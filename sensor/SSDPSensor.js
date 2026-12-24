@@ -22,17 +22,18 @@ const sem = require('../sensor/SensorEventManager.js').getInstance();
 
 const SSDPClient = require('node-ssdp').Client
 
-const request = require('request')
+const upnpHttp = require('../extension/upnp/upnpHttp.js')
 
 const xml2json = require('../extension/xml2json/xml2json.js')
 
 const l2 = require('../util/Layer2.js');
 
-const URL = require('url').URL;
 const sm = require('../net2/SysManager.js');
 const Message = require('../net2/Message.js');
 const scheduler = require('../util/scheduler.js');
 const os = require('os');
+
+const MAX_FETCHES = 4;
 
 class SSDPSensor extends Sensor {
 
@@ -40,32 +41,38 @@ class SSDPSensor extends Sensor {
     log.debug('SSDP:Received:', statusCode, headers, rinfo)
     // only support ipv4 yet
     if(rinfo.family === 'IPv4' && statusCode === 200) {
-      let ip = rinfo.address;
-      let location = headers.LOCATION;
+      const ip = rinfo.address;
+      const location = headers.LOCATION;
 
-      try {
-        let url = new URL(location);
-
-        if (!sm.inMySubnets4(url.hostname)) {
-          log.warn(`SSDP Location outside of v4 subnets: ${location} via ${ip}:${rinfo.port}`);
-          this.locationCache[ip] = 0;
-          return;
-        }
-      } catch(e) {
-        log.error("Invalid SSDP location", headers, statusCode, rinfo, e);
+      // the description must be on the responder, so a reply cannot point the box at another host
+      if (!upnpHttp.onResponder(location, ip)) {
+        log.verbose(`SSDP location not on the responder ${ip}, dropped: ${upnpHttp.displayUrl(location)}`);
+        return;
+      }
+      // the box names other devices, so a reply from any of its own addresses is dropped: it could point at a box API
+      if (sm.getInterfaces(false).some(i => i.ip_address === ip || (i.ip4_addresses || []).includes(ip))) {
+        log.verbose(`SSDP responder is the box itself ${ip}, dropped`);
+        return;
+      }
+      if (!sm.inMySubnets4(ip)) {
+        log.verbose(`SSDP responder outside of v4 subnets: ${ip}:${rinfo.port}`);
         return;
       }
 
-
-      let lastFoundTimestamp = this.locationCache[ip];
-      if(!lastFoundTimestamp || lastFoundTimestamp < new Date() / 1000 - this.CACHE_INTERVAL) {
-        this.locationCache[ip] = new Date() / 1000;
-        this.parseURL(ip, location, (err) => {
-          if(err) {
-            this.locationCache[ip] = 0;
-          }
-        })
+      const now = new Date() / 1000;
+      const lastFoundTimestamp = this.locationCache[ip];
+      if (lastFoundTimestamp && lastFoundTimestamp >= now - this.CACHE_INTERVAL)
+        return;
+      // the cache is left alone, so the device is fetched on a later search
+      if (this.fetching >= MAX_FETCHES) {
+        log.verbose(`SSDP fetches at the limit of ${MAX_FETCHES}, dropped ${upnpHttp.displayUrl(location)}`);
+        return;
       }
+
+      // a failed fetch stays throttled too, so a bad device is not refetched on every search
+      this.locationCache[ip] = now;
+      this.fetching++;
+      this.parseURL(ip, location).finally(() => this.fetching--);
     } else if (statusCode !== 200) {
       log.debug("Got an error ssdp response: ", headers, statusCode, rinfo)
     } else {
@@ -106,34 +113,29 @@ class SSDPSensor extends Sensor {
     });
   }
 
-  parseURL(ip, location, callback) {
-    let options = {
+  // never rejects: failures are logged, and the caller only waits for it to finish
+  async parseURL(ip, location) {
+    const options = {
       uri: location,
       method: 'GET',
       followRedirect: false,
     }
-    request(options, (err, response, body) => {
-      if(err) {
-        log.error("Failed to GET", location, "err:", err)
-        callback(err)
-        return
+    let body;
+    try {
+      ({ body } = await upnpHttp.fetch(options));
+    } catch (err) {
+      log.warn(`Failed to GET ${upnpHttp.displayUrl(location)}:`, err.message);
+      return;
+    }
+
+    try {
+      const rr = this.parseContent(await xml2json.parse(body))
+      if(rr && rr.deviceName) {
+        this.notify(ip, rr)
       }
-
-      xml2json.parse(body)
-        .then(result => {
-          const rr = this.parseContent(result)
-
-          if(rr && rr.deviceName) {
-            this.notify(ip, rr)
-          }
-
-          callback(null)
-        })
-        .catch(err => {
-          log.error(`Invalid SSDP XML for location ${location}, err: ${err}`)
-          callback(err)
-        })
-    });
+    } catch (err) {
+      log.warn(`Invalid SSDP XML for location ${upnpHttp.displayUrl(location)}, err: ${err}`)
+    }
   }
 
   getElement(object, element) {
@@ -231,6 +233,7 @@ class SSDPSensor extends Sensor {
 
   run() {
     this.locationCache = {};
+    this.fetching = 0;
     this.CACHE_INTERVAL = this.config.cacheTTL || 3600; // one hour
     this.reloadGate = new scheduler.ChangeGate("SSDPSensor", () => this.listenInputs(), () => sm.isInputGateOn());
 

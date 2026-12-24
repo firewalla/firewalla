@@ -134,8 +134,10 @@ module.exports = class {
       this.generation++;
       // check availability of UPnP
       const defaultWanIp = sysManager.myDefaultWanIp();
-      if (defaultWanIp && ipUtil.isPrivate(defaultWanIp) && !(await mode.isRouterModeOn())) {
-        const wanUpnpClient = natupnp.createClient({listenAddr: defaultWanIp, allowedSourceAddress: sysManager.myDefaultGateway()});
+      const defaultGateway = sysManager.myDefaultGateway();
+      // the gateway is the only source the client accepts replies from, so no gateway means no client
+      if (defaultWanIp && defaultGateway && ipUtil.isPrivate(defaultWanIp) && !(await mode.isRouterModeOn())) {
+        const wanUpnpClient = natupnp.createClient({listenAddr: defaultWanIp, allowedSourceAddress: defaultGateway});
         wanUpnpClient.externalIp((err, ip) => {
           if (err || ip == null) {
             log.info(`UPnP write client may not work on WAN ${defaultWanIp}`);
@@ -144,7 +146,6 @@ module.exports = class {
         this.wanUpnpClient = wanUpnpClient;
       }
       // check availability of NATPMP
-      const defaultGateway = sysManager.myDefaultGateway();
       if (defaultGateway && ipUtil.isPrivate(defaultWanIp) && !(await mode.isRouterModeOn())) {
         const wanNatPmpClient = natpmp.connect(defaultGateway, defaultWanIp);
         wanNatPmpClient.on('error', (err) => {
