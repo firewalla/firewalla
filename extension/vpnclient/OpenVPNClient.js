@@ -88,6 +88,24 @@ class OpenVPNClient extends VPNClient {
     return path;
   }
 
+  // written by service_start.sh when this profile has to run on the distro openvpn
+  _getUseSystemPath() {
+    return `${f.getHiddenFolder()}/run/ovpn_profile/${this.profileId}.use_system`;
+  }
+
+  // the pin written by service_start.sh or support: "<profile sha256> <reason> [detail]", valid
+  // only for the profile with that sha256, the same rule service_start.sh applies
+  async _getOpenvpnStartState(ovpnSha256) {
+    const pin = await fs.readFileAsync(this._getUseSystemPath(), "utf8").catch(() => "");
+    const [sha256, reason, ...detail] = pin.trim().split(/\s+/);
+    if (!ovpnSha256 || sha256 !== ovpnSha256)
+      return null;
+    // service_start.sh only checks the sha256, so a pin without a reason is in effect too
+    if (!reason)
+      return { reason: "manual" };
+    return detail.length ? { reason, detail: detail.join(" ") } : { reason };
+  }
+
   _getUserPassPath() {
     const path = f.getHiddenFolder() + "/run/ovpn_profile/" + this.profileId + ".userpass";
     return path;
@@ -275,10 +293,12 @@ class OpenVPNClient extends VPNClient {
     const revisedContent = OvpnConfig.serialize(entries);
     if (!OvpnConfig.roundTrips(entries, revisedContent))
       return {reason: "round-trip mismatch"};
+    // lets service_start.sh tie its use_system pin to the profile this config comes from
+    const runtimeContent = `${revisedContent}# fw-profile-sha256 ${crypto.createHash('sha256').update(content).digest('hex')}\n`;
     const runtimeOvpnPath = this._getRuntimeProfilePath();
     // the profile on disk is what a running daemon loaded, and systemctl start keeps that daemon on its old mark
     const lastMark = await fs.readFileAsync(runtimeOvpnPath, {encoding: 'utf8'}).then((c) => this._getLastMark(c)).catch((err) => null);
-    await fs.writeFileAsync(runtimeOvpnPath, revisedContent, {encoding: 'utf8'});
+    await fs.writeFileAsync(runtimeOvpnPath, runtimeContent, {encoding: 'utf8'});
     return {markChanged: lastMark !== this._getLastMark(revisedContent)};
   }
 
@@ -313,13 +333,28 @@ class OpenVPNClient extends VPNClient {
     return dnsServers;
   }
 
+  async start() {
+    // started by FireMain or the app rather than a reconnect, which keeps _started
+    this._retryNewOpenvpn = !this._started;
+    return super.start();
+  }
+
   async _start() {
     const profileId = this.profileId;
     if (!profileId)
       throw new Error("profileId is not set");
     const markChanged = await this._generateRuntimeProfile();
     let cmd;
-    if (this.isFirstLaunch || markChanged) {
+    let retried = false;
+    if (this._retryNewOpenvpn) {
+      // a fallback may come from a one-off failure: try the static openvpn again when FireMain or the
+      // app starts the client, not on a reconnect; a manual pin stays
+      const pin = await fs.readFileAsync(this._getUseSystemPath(), "utf8").catch(() => "");
+      if (pin.trim().split(/\s+/)[1] === "new_openvpn_start_failed")
+        retried = await fs.unlinkAsync(this._getUseSystemPath()).then(() => true).catch(() => false);
+    }
+    // a running daemon is still on the distro openvpn
+    if (this.isFirstLaunch || markChanged || retried) {
       //Use `restart` to force the OpenVPN client to reconnect to the server, 
       //thus enabling it to fetch the new configuration from the server again after an upgrade.
       log.debug("first launch or WAN binding change, using restart instead of start.");
@@ -358,6 +393,8 @@ class OpenVPNClient extends VPNClient {
     }
     const profilePath = this._getProfilePath();
     await fs.writeFileAsync(profilePath, content, 'utf8');
+    // a save, even of the same content, asks for the binary to be chosen again
+    await fs.unlinkAsync(this._getUseSystemPath()).catch(() => {});
     if (password) {
       const passwordPath = this._getPasswordPath();
       await fs.writeFileAsync(passwordPath, password, 'utf8');
@@ -506,7 +543,7 @@ class OpenVPNClient extends VPNClient {
       this._getProfilePath(), this._getRuntimeProfilePath(), this._getUserPassPath(), this._getPasswordPath(), 
       this._getGatewayFilePath(), this._getPushOptionsPath(), this._getSubnetFilePath(), this._getIP4FilePath(),
       this._getGatewayFilePath(6), this._getSubnetFilePath(6), this._getIP6FilePath(),
-      this._getBypassSubnetFilePath(), this._getBypassSubnetFilePath(6)
+      this._getBypassSubnetFilePath(), this._getBypassSubnetFilePath(6), this._getUseSystemPath()
     ];
     for (const file of filesToDelete)
       await fs.unlinkAsync(file).catch((err) => {});
@@ -555,6 +592,10 @@ class OpenVPNClient extends VPNClient {
     attributes.pass = pass;
     attributes.password = password;
     attributes.type = "openvpn";
+    // lets the app tell the user this profile runs on the old openvpn and should be updated
+    const openvpnStartState = await this._getOpenvpnStartState(attributes.ovpnSha256);
+    if (openvpnStartState)
+      attributes.openvpnStartState = openvpnStartState;
     return attributes;
   }
 
