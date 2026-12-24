@@ -453,8 +453,8 @@ class Monitorable {
   static isVPNClientProfileIdValid(profileId) {
     if (!_.isString(profileId))
       return false;
-    if (profileId.startsWith("VWG:"))
-      return VirtWanGroup.isUUIDValid(profileId.substring(4));
+    if (profileId.startsWith(Constants.ACL_VIRT_WAN_GROUP_PREFIX))
+      return VirtWanGroup.isUUIDValid(profileId.substring(Constants.ACL_VIRT_WAN_GROUP_PREFIX.length));
     return VPNClient.isProfileIdValid(profileId);
   }
 
