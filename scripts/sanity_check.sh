@@ -1106,8 +1106,13 @@ check_ipset() {
     echo "---------------------- Active IPset ------------------"
     printf "%25s %10s\n" "IPSET" "NUM"
     local IPSETS=$(sudo iptables -w -L -n | grep -E -o "match-set [^ ]*" | sed 's=match-set ==' | sort | uniq)
+    # one call for all sets, a sudo ipset per set takes seconds on boxes with hundreds of them
+    local -A NUMS
+    sudo ipset list -t | awk '/^Name: / {name=$2} /^Number of entries: / {print name, $4}' |
+      while read -r NAME COUNT; do NUMS[$NAME]=$COUNT; done
     for IPSET in $IPSETS $(sudo ipset list -name | grep bd_default_c); do
-        local NUM=$(($(sudo ipset -S $IPSET | wc -l)-1))
+        # old kernels (4.9 on purple) don't report the number of entries
+        local NUM=${NUMS[$IPSET]:-$(($(sudo ipset -S $IPSET | wc -l)-1))}
         local COLOR=""
         local UNCOLOR="\e[0m"
         if [[ $NUM -gt 0 ]]; then
@@ -1672,8 +1677,19 @@ check_connection() {
     "http://firewalla.com"
   )
 
+  # all at once, so unreachable URLs take 10s in total rather than 10s each
+  local -a fds
+  local fd i code url
   for url in "${URLs[@]}"; do
-    code=$(curl -s -o /dev/null -w "%{http_code}" "$url")
+    exec {fd}< <(curl -s -o /dev/null --max-time 10 -w "%{http_code}" "$url")
+    fds+=("$fd")
+  done
+
+  for i in "${!URLs[@]}"; do
+    url=${URLs[$i]}
+    fd=${fds[$i]}
+    read -r code <&"$fd"
+    exec {fd}<&-
     if [[ $code -eq 000 ]]; then
       echo -e "\e[41m>>> $url is NOT reachable <<<\e[0m"
     else

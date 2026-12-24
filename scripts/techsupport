@@ -175,7 +175,8 @@ scrubLogs() {
 # the console copy that forever keeps in ~/.forever colors the level
 dropDebugLogs() {
   local prog='/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] / { l = $3; gsub(/\033\[[0-9;]*m/, "", l); skip = (l == "VERBOSE" || l == "DEBUG" || l == "SILLY") } !skip'
-  sudo find . -type f -name "*.log*" -print0 | xargs -0 -r sudo env LC_ALL=C bash -c '
+  # scc.log is a report with log excerpts, what follows an excerpt does not continue it
+  sudo find . -type f -name "*.log*" ! -name scc.log -print0 | xargs -0 -r sudo env LC_ALL=C bash -c '
     p=$1; d=$2; shift 2
     for f; do
       # outside the bundle, so find does not list it; written back so the file keeps owner and mode.
@@ -251,7 +252,8 @@ else
   fi
   cp -rfp /home/pi/.forever/* .
   cp  /log/redis/redis-server.log .
-  timeout 40 /home/pi/firewalla/scripts/sanity_check.sh > scc.log
+  timeout 110 /home/pi/firewalla/scripts/sanity_check.sh > scc.log
+  [ $? -eq 124 ] && printf '\ntechsupport: sanity_check.sh timed out after 110s, this report is incomplete\n' >> scc.log
   # drop secret fields by name at any depth (same names as keysToRedact in util/util.js), any wlan or hostapd interface
   (curl -s "http://localhost:8837/v1/config/active" | jq 'del(.hostapd[]?.params?.ssid, .interface.wlan[]?.wpaSupplicant) | del(.. | objects | (.password, .passwd, .passhash, .psk, .key, .psks, .secret, .private_key_pass, .privateKey, .presharedKey, .keypass, .serverKey, .serverCA, .pass, .ddnsToken, .jwtToken, .token, .bearer, .wpa_passphrase, .wpa_psk, .sae_password, .wep_key0, .wep_key1, .wep_key2, .wep_key3, .auth_server_shared_secret, .acct_server_shared_secret, .private_key_passwd))' | cat) &> frcc.log
 
