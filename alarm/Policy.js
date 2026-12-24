@@ -445,7 +445,8 @@ class Policy {
   coversAlarmFlow(alarm) {
     return this.action === 'allow' && !Policy.ALARM_MUTING_ALLOW_TYPES.includes(this.type) &&
       // an alarm without a direction defaults to outbound, which is not evidence enough here
-      this.matchesDirection(alarm, true) && (this.direction !== 'outbound' || alarm['p.local_is_client'] === '1') &&
+      this.matchesDirection(alarm, true) && (this.direction !== 'outbound' || alarm['p.local_is_client'] === '1' ||
+        alarm['p.local_is_client'] === undefined && Policy.LOCAL_CLIENT_ALARM_TYPES.includes(alarm.type)) &&
       // an internet rule leaves out the local networks, which the alarm can't show reliably
       !['mac', 'internet'].includes(this.type) &&
       (!this.localPort || alarm['p.device.port']) && (!this.remotePort || alarm['p.dest.port']) && (!this.protocol || alarm['p.protocol']) &&
@@ -920,6 +921,10 @@ Policy.ALARM_MUTING_ALLOW_TYPES = ["ip", "remoteIpPort", "domain", "dns"];
 
 // the rule types match() compares with an alarm; a rule of any other type never matches one
 Policy.ALARM_MATCH_TYPES = ["ip", "net", "dns", "domain", "mac", "category", "devicePort", "remotePort", "country"];
+
+// FlowMonitor builds these alarms only from flows the local device started (checkAlarmThreshold),
+// without saying so in p.local_is_client
+Policy.LOCAL_CLIENT_ALARM_TYPES = ["ALARM_GAME", "ALARM_VIDEO", "ALARM_PORN", "ALARM_VPN"];
 
 // what a rule may override in the disturbance parameters, i.e. what PolicyDisturbManager's own
 // defaults hold. anything else would be overriding a rule field instead
