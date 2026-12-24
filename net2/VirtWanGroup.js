@@ -201,7 +201,7 @@ class VirtWanGroup {
           await routing.addRouteToTable("default", gw, c.getInterfaceName(), this._getRTName(), metric, 4).catch((err) => { });
           if (localIP6)
             await routing.addRouteToTable("default", gw6, c.getInterfaceName(), this._getRTName(), metric, 6).catch((err) => { });
-          const dnsServers = await c._getDNSServers() || [];
+          const dnsServers = await c.getDNSServers();
           for (const dnsServer of dnsServers) {
             let af = 4;
             if (!ipTool.isV4Format(dnsServer) && ipTool.isV6Format(dnsServer)) {
@@ -274,7 +274,7 @@ class VirtWanGroup {
             if (localIP6)
               await routing.addRouteToTable("default", gw6, c.getInterfaceName(), this._getRTName(), metric, 6).catch((err) => { });
           }
-          const dnsServers = await c._getDNSServers() || [];
+          const dnsServers = await c.getDNSServers();
           for (const dnsServer of dnsServers) {
             let af = 4;
             if (!ipTool.isV4Format(dnsServer) && ipTool.isV6Format(dnsServer)) {
@@ -383,7 +383,7 @@ class VirtWanGroup {
       }
       const client = VPNClient.getInstance(wan.profileId);
       if (client) {
-        Array.prototype.push.apply(readyDnsServers, await client._getDNSServers() || []);
+        Array.prototype.push.apply(readyDnsServers, await client.getDNSServers());
       }
     }
     const markDnsServer = (!_.isEmpty(routedDnsServers) && routedDnsServers[0]) || (!_.isEmpty(readyDnsServers) && readyDnsServers[0]);
