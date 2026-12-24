@@ -266,6 +266,9 @@ cat << EOF
 # restore mark on a REPLY packet of an existing connection
 -A FW_PREROUTING -m connmark ! --mark 0x0/0xffff -m conntrack --ctdir REPLY -j CONNMARK --restore-mark --nfmask 0xffff --ctmask 0xffff
 -A FW_PREROUTING -m mark ! --mark 0x0/0xffff -j RETURN
+# docker vpn clients bound to a WAN, ahead of the connbytes return so every packet gets the mark
+-N FW_VC_WAN_BIND
+-A FW_PREROUTING -j FW_VC_WAN_BIND
 # check the first 6 original packets of a new connection, so tls match sees a ClientHello split over up to 3 segments
 -A FW_PREROUTING -m connbytes --connbytes 7 --connbytes-dir original --connbytes-mode packets -j RETURN
 

@@ -283,6 +283,11 @@ class NetworkProfile extends Monitorable {
       return null;
   }
 
+  // lets fwapc's pairing port through on the network's interface (FW_INPUT_FWAPC_PAIRING, iptables_common.sh)
+  static fwapcPairingRule(intf, uuid) {
+    return new Rule().chn("FW_INPUT_FWAPC_PAIRING").iif(intf).jmp("RETURN").comment(uuid);
+  }
+
   static getNetIpsetName(uuid, af = 4) {
     // TODO: need find a better way to get a unique name from uuid
     if (uuid) {
@@ -450,6 +455,10 @@ class NetworkProfile extends Monitorable {
     for (const command of commands) {
       await iptc.addRule(command.opr(operation));
     }
+    // APs and switches pair over Ethernet (link type 1), never over a tunnel or a router-mode WAN
+    const linkType = await fsp.readFile(`/sys/class/net/${realIntf}/type`, 'utf8').then(t => t.trim()).catch(() => null);
+    const pairing = linkType === '1' && operation === '-D';
+    await iptc.addRule(NetworkProfile.fwapcPairingRule(realIntf, this.o.uuid).opr(pairing ? '-I' : '-D'));
     await this.setULALocalOnlyRule();
     const netIpsetName = NetworkProfile.getNetIpsetName(this.o.uuid);
     const netIpsetName6 = NetworkProfile.getNetIpsetName(this.o.uuid, 6);
@@ -691,7 +700,7 @@ class NetworkProfile extends Monitorable {
     const invalidDropRule = new Rule().chn("FW_WAN_INVALID_DROP").oif(realIntf).jmp("DROP").comment(this.o.uuid);
     const invalidDropRule6 = invalidDropRule.clone().fam(6);
 
-    const rules = [inputRule, inputRuleSec, inputRule6, inputRule6Sec, invalidDropRule, invalidDropRule6];
+    const rules = [inputRule, inputRuleSec, inputRule6, inputRule6Sec, invalidDropRule, invalidDropRule6, NetworkProfile.fwapcPairingRule(realIntf, this.o.uuid)];
     await iptc.addRuleBatch(rules, '-D');
 
     const netListIpsetName = NetworkProfile.getNetListIpsetName(this.o.uuid);

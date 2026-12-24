@@ -109,8 +109,6 @@
     },
     "WOLSensor": {},
     "CaptivePortalPlugin": {},
-    "APIRelaySensor": {},
-    "VPNRelaySensor": {},
     "BoneSensor": {},
     "AdditionalPairPlugin": {},
     "DockerPlugin": {},
@@ -122,6 +120,7 @@
     },
     "GuardianSensor": {},
     "DNSCryptPlugin": {},
+    "NTPRedirectPlugin": {},
     "UnboundPlugin": {},
     "VPNCheckPlugin": {},
     "SafeSearchPlugin": {},
@@ -247,11 +246,9 @@
     },
     "DNSMASQSensor": {},
     "IntelReportSensor": {},
-    "VPNRelaySensor": {},
     "PublicIPSensor": {
       "interval": 7200
     },
-    "APIRelaySensor": {},
     "CategoryUpdateSensor": {
       "regularInterval": 28800,
       "securityInterval": 14400,
@@ -1481,8 +1478,6 @@
     "naughty_monkey": false,
     "redirect_httpd": false,
     "ntp_redirect": false,
-    "api_relay": false,
-    "vpn_relay": false,
     "upstream_dns": false,
     "insane_mode": false,
     "doh": false,
@@ -1581,6 +1576,23 @@
       "port": 8843,
       "version": "v1"
     }
+  },
+  "nts": {
+    "servers": [
+      "time.cloudflare.com",
+      "nts.netnod.se",
+      "nts.meta.com",
+      "any.time.nl",
+      "virginia.time.system76.com",
+      "ptbtime1.ptb.de"
+    ]
+  },
+  "ntp": {
+    "servers": [
+      "ntp.ubuntu.com",
+      "time.apple.com",
+      "time.nist.gov"
+    ]
   },
   "profiles": {
     "alarm": {

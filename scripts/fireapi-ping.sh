@@ -21,7 +21,8 @@ fireapi_ping() {
                 "mtype": "cmd",
                 "id": "53D8D66E-02BC-44A7-B7C5-B7668FBCC4BA",
                 "data": {
-                    "item": "ping"
+                    "item": "ping",
+                    "ignoreRate": true
                 },
                 "type": "jsonmsg",
                 "target": "0.0.0.0"
