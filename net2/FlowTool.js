@@ -21,6 +21,7 @@ const rclient = require('../util/redis_manager.js').getRedisClient()
 const util = require('util');
 const networkProfileManager = require('../net2/NetworkProfileManager.js');
 const LogQuery = require('./LogQuery.js')
+const flowStore = require('./FlowStore.js')
 
 const TypeFlowTool = require('../flow/TypeFlowTool.js')
 const typeFlowTool = {
@@ -109,16 +110,10 @@ class FlowTool extends LogQuery {
 
   // max of min ts in all feeds, ignoring feed that has no flow
   async getValidGlobalTS(feeds) {
-    const multi = []
+    let ts = null;
     for (const feed of feeds) {
       const key = feed.base.getLogKey(feed.options.mac, feed.options);
-      multi.push(['zrangebyscore', key, 0, '+inf', 'LIMIT', 0 , 1, 'WITHSCORES']);
-    }
-    const results = await rclient.pipelineAndLog(multi);
-    // log.debug('getValidGlobalTS:', JSON.stringify(multi), results)
-    let ts = null;
-    for (const result of results) {
-      const t = Number(result[1]);
+      const t = await flowStore.oldestTs(key);
       if (t && t > ts) ts = t;
     }
 
@@ -141,7 +136,9 @@ class FlowTool extends LogQuery {
 
       let skip = false
 
-      const validTS = await this.getValidGlobalTS(feeds)
+      // without a limit the system feeds answer the whole query and are read to their end
+      const complete = await flowStore.isSqliteOnly()
+      const validTS = complete ? null : await this.getValidGlobalTS(feeds)
       log.debug(`validTS for system flows: ${validTS}`)
       if (sysOptions.ts <= validTS)
         skip = true
@@ -153,7 +150,7 @@ class FlowTool extends LogQuery {
         queryDone = true
 
       if (!skip) {
-        results = await this.logFeeder(sysOptions, feeds, true)
+        results = await this.logFeeder(sysOptions, feeds, !complete)
         if (results.length >= sysOptions.count) {
           log.verbose(`got ${results.length} system flows, query done`)
           results = results.slice(0, sysOptions.count);
@@ -315,7 +312,7 @@ class FlowTool extends LogQuery {
     const begin = options.begin || end - 3600 * 6; // 6 hours
     const key = this.getLogKey(target, options);
 
-    const results = await rclient.zrangebyscoreAsync([key, begin, end]);
+    const results = await flowStore.range(key, { min: begin, max: end, asc: true });
 
     if(results === null || results.length === 0) {
       return [];
@@ -419,7 +416,7 @@ class FlowTool extends LogQuery {
 
   async getDeviceLogs(options) {
     // use TypeFlow as look ahead to cut empty queries in advance
-    if ((options.category || options.app) && options.mac != 'system') {
+    if ((options.category || options.app) && options.mac != 'system' && !Array.isArray(options.mac)) {
       let found = false
       while (options.asc ? options.ts < options.ets : options.ts > options.ets) {
         let allDimensionFound = true

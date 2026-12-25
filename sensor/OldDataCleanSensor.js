@@ -39,6 +39,7 @@ const NetworkProfileManager = require('../net2/NetworkProfileManager.js');
 const MessageBus = require('../net2/MessageBus.js');
 const messageBus = new MessageBus('info');
 const { deleteHostsRelatedData, resetDap } = require('../net2/DeviceCleanup.js');
+const flowStore = require('../net2/FlowStore.js');
 
 const _ = require('lodash');
 
@@ -602,6 +603,9 @@ class OldDataCleanSensor extends Sensor {
       if (withHostTTL)
         this.hostTTLRunning = true;
       await this.regularClean(fullClean, withHostTTL);
+      await flowStore.clean(type => ({ expire: this.getExpiredDate(type), count: this.getCount(type) })).catch(err => {
+        log.error('Failed to clean flow database', err);
+      });
       await this.cleanHostActive();
       await Host.destroyOrphanEnvs().catch(err => {
         log.error('Failed to destroy ipsets of removed devices', err);
