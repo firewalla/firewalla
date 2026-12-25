@@ -685,3 +685,39 @@ describe('Alarm policy match under emergency access', function () {
     expect(policyMatchCalls).to.equal(0);
   });
 });
+
+describe('Alarm dedup window', function () {
+  this.timeout(10000);
+
+  const info = {
+    'p.device.mac': '02:00:00:00:DE:D0', 'p.device.ip': '192.0.2.10', 'p.dest.ip': '198.51.100.7',
+    'p.dest.name': '198.51.100.7', 'p.dest.port': 443, 'p.intf.id': 'dedup-window-test'
+  };
+  const createdAt = Date.now() / 1000 - 1800;
+  let aid;
+
+  const candidate = (alarmTimestamp) => {
+    const alarm = new Alarm.IntelAlarm(createdAt, info['p.device.ip'], 'major', info);
+    alarm.alarmTimestamp = alarmTimestamp;
+    return alarm;
+  };
+
+  before(async () => {
+    await fc.getConfig(true);
+    // saved just now, but created half an hour ago, as after a queue backlog
+    aid = await am2.saveAlarm(candidate(createdAt));
+    await rclient.zaddAsync('alarm_active', createdAt, aid);
+  });
+
+  after(async () => {
+    await am2.removeAlarmAsync(aid);
+  });
+
+  it('should find an alarm created within the cooldown before the candidate was created', async () => {
+    expect(await am2.dedup(candidate(createdAt + 60))).to.be.true;
+  });
+
+  it('should not find an alarm created more than the cooldown before the candidate', async () => {
+    expect(await am2.dedup(candidate(Date.now() / 1000))).to.be.false;
+  });
+});
