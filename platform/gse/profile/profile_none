@@ -9,6 +9,7 @@
   ],
   "taskset": [
     ["zeek", "0-3"],
+    ["zssids", "0-3"],
     ["FireApi", "0-3"],
     ["FireMain", "0-3"],
     ["FireMon", "0-3"],
