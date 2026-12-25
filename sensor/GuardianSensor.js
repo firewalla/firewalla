@@ -75,6 +75,11 @@ class GuardianSensor extends Sensor {
       return this.setBusiness(data);
     });
 
+    // no _precedeRecord, it would copy the secret into redis
+    extensionManager.onSet("guardian.sioSecret", async (msg, data) => {
+      return this.setSioSecret(data);
+    });
+
     extensionManager.onSet("msp.data", async (msg, data) => {
       try {await extensionManager._precedeRecord(msg.id, {origin: await this.getMspData({alias: data.alias})})} catch(err) {};
       return this.setMspData(data);
@@ -124,8 +129,8 @@ class GuardianSensor extends Sensor {
 
     await Promise.all(aliases.map(async alias => {
       const guardian = new Guardian(alias, this.config);
+      this.guardianMap[alias] = guardian; // before init() opens the socket, so its commands reach this guardian
       await guardian.init();
-      this.guardianMap[alias] = guardian;
     }))
   }
 
@@ -168,6 +173,11 @@ class GuardianSensor extends Sensor {
   async setBusiness(data = {}) {
     const guardian = await this.getGuardianByAlias(data.alias);
     return guardian.setBusiness(data);
+  }
+
+  async setSioSecret(data = {}) {
+    const guardian = await this.getGuardianByAlias(data.alias);
+    return guardian.setSioSecret(data);
   }
 
   async setMspData(data = {}) {

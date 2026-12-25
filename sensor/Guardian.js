@@ -66,6 +66,9 @@ module.exports = class {
     this.configBizModeKey = `ext.guardian.business${suffix}`; // this key save msp instance basic info, e.g. id/name/plan
     this.configAdminStatusKey = `ext.guardian.socketio.adminStatus${suffix}`;
     this.configActiveTsKey = `ext.guardian.socketio.activeTs${suffix}`; // last time this session was known to be alive
+    this.configSioSecretKey = `ext.guardian.socketio.secret${suffix}`; // {sid, secret} sent in box_registration
+    // non-enumerable: callers serialize the Guardian (e.g. _precedeRecord's history copy), the secret must not go along
+    Object.defineProperty(this, 'sioSecret', { value: null, writable: true });
     this.mspDataKey = `${REDIS_KEY_MSP_DATA}${suffix}`; // this key save msp user's info, e.g. targetlists
     this.liveTransportCache = {};
     this.socketConnected = false; // Track socket.io connectivity status
@@ -322,6 +325,47 @@ module.exports = class {
     await rclient.setAsync(this.configBizModeKey, JSON.stringify(data));
   }
 
+  async getSioSecret() {
+    const data = await rclient.getAsync(this.configSioSecretKey);
+    if (!data) return null;
+    try {
+      return JSON.parse(data);
+    } catch (err) {
+      log.error("Failed to parse socket.io secret", this.name); // the parse error quotes the data
+      return null;
+    }
+  }
+
+  // MSP takes the returned sid as the ack and then enforces the secret, so the secret must be on disk before
+  // returning. Any failure throws (no ack) and MSP tries again later
+  async setSioSecret(data = {}) {
+    const { sid, secret } = data;
+    if (typeof sid !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sid) ||
+      typeof secret !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(secret)) {
+      const err = new Error("invalid socket.io sid or secret");
+      err.code = 400;
+      throw err;
+    }
+    // a Buffer: node_redis's debug output and errors print string args, not buffers
+    await rclient.setAsync(this.configSioSecretKey, Buffer.from(JSON.stringify({ sid, secret })))
+      .catch(() => { throw new Error("failed to store socket.io secret"); }); // a redis error carries the args
+    // BGSAVE is refused while another save runs (that one may predate the SET); once ours is accepted, the
+    // save that finishes next is ours or a later one, both holding the SET
+    await rclient.bgsaveAsync();
+    let status = null;
+    for (let i = 0; i < 30 && !status; i++) {
+      await delay(1000);
+      const info = await rclient.infoAsync('persistence');
+      if (/rdb_bgsave_in_progress:0/.test(info)) status = (info.match(/rdb_last_bgsave_status:(\w+)/) || [])[1] || 'unknown';
+    }
+    if (status !== 'ok') throw new Error(`socket.io secret not saved to disk: ${status || 'timeout'}`);
+    // a redis restart in between reports ok but reloads an older snapshot without it
+    if (await rclient.getAsync(this.configSioSecretKey) !== JSON.stringify({ sid, secret })) throw new Error("socket.io secret lost while saving");
+    await execFile("sync", []);
+    this.sioSecret = { sid, secret }; // sent in box_registration from the next connect, the current one is kept
+    return { sid };
+  }
+
   async getMspId() {
     const business = await this.getBusiness();
     const mspId = business ? business.id : "";
@@ -379,6 +423,8 @@ module.exports = class {
     await rclient.unlinkAsync(this.configServerKey);
     await rclient.unlinkAsync(this.configRegionKey);
     await rclient.unlinkAsync(this.configActiveTsKey);
+    // the socket.io secret stays (only unpair or reset clear it): a box presenting a secret MSP no longer records is still
+    // accepted, while one that dropped it could be refused by a record MSP kept
     return true;
   }
 
@@ -437,6 +483,7 @@ module.exports = class {
 
     const region = await this.getRegion();
     const socketPath = region ? `/${region}/socket.io` : '/socket.io'
+    this.sioSecret = await this.getSioSecret();
     this.socket = io(server, {
       path: socketPath,
       transports: ['websocket'],
@@ -463,11 +510,11 @@ module.exports = class {
       this.socketConnected = true;
       lastAttemptTs = Date.now();
       log.forceInfo(`Socket IO connection to ${this.name} ${server}${region ? ", " + region : ""} is connected.`);
-      this.socket && this.socket.emit("box_registration", {
+      this.socket && this.socket.emit("box_registration", Object.assign({
         gid: gid,
         eid: eid,
         mspId: mspId
-      });
+      }, this.sioSecret)); // adds sid and secret once the box holds a secret
     });
 
     this.socket.on('disconnect', (reason) => {
@@ -654,6 +701,8 @@ module.exports = class {
     await rclient.unlinkAsync(this.configBizModeKey);
     await rclient.unlinkAsync(this.configAdminStatusKey);
     await rclient.unlinkAsync(this.configActiveTsKey);
+    await rclient.unlinkAsync(this.configSioSecretKey);
+    this.sioSecret = null;
     if (this.name != "support")
       await rclient.unlinkAsync(REDIS_KEY_EID_BLACKLIST); // msp no longer manages the box, release its readonly eids
     await rclient.unlinkAsync(this.mspDataKey);
