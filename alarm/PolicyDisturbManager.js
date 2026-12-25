@@ -99,10 +99,6 @@ class PolicyDisturbManager {
     });
   }
 
-  _getPolicyTargets(policy) {
-    return _.uniq(_.compact(_.concat(policy.targets, policy.target)));
-  }
-
   _getAppNameFromTarget(target) {
     if (!target) return "";
     if (target.startsWith(DISTURB_TARGET_PREFIX))
@@ -135,7 +131,7 @@ class PolicyDisturbManager {
 
   _buildEffectivePolicies(policy) {
     const pid = String(policy.pid);
-    const targets = this._getPolicyTargets(policy);
+    const targets = Policy.getTargets(policy);
 
     if (_.isEmpty(targets)) {
       log.warn(`Policy ${pid} has no valid targets for disturb, skip`);
@@ -253,7 +249,7 @@ class PolicyDisturbManager {
 
   async checkIfNeedDisableQuic(policy) {
     await this.configLoaded;
-    const targets = this._getPolicyTargets(policy);
+    const targets = Policy.getTargets(policy);
     if (_.isEmpty(targets)) return false;
 
     for (const target of targets) {

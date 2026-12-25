@@ -783,6 +783,11 @@ class Policy {
     return Number(disturbQuota) > Number(this.disturbTimeUsed);
   }
 
+  // what a rule points at: target, plus targets when the App sends a list of them
+  static getTargets(policy) {
+    return _.uniq(_.compact(_.concat(policy.targets, policy.target)));
+  }
+
   static getMathcedTarget(policy) {
     let target = "";
     if (policy.scope) {
