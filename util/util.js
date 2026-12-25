@@ -655,6 +655,166 @@ function difference(obj1, obj2) {
   return _.uniq(_diff(obj1, obj2).concat(_diff(obj2, obj1)));
 }
 
+// networks (LAN/WAN, an interface with meta.type) added, removed or changed between two network configs,
+// matched by meta.uuid, so a deleted LAN reads as removed instead of a whole interface section in the diff
+function networkChanges(orig, next) {
+  const networks = (config) => {
+    const result = {};
+    for (const intfs of _.values(_.get(config, "interface")))
+      for (const [intf, conf] of Object.entries(intfs || {}))
+        // a default config saved before the first App save has no uuid yet, keyed by its interface then
+        if (_.get(conf, "meta.type")) result[_.get(conf, "meta.uuid") || `intf:${intf}`] = { intf, conf };
+    return result;
+  };
+  const brief = ({ intf, conf }) => _.omitBy({ intf, type: conf.meta.type, name: conf.meta.name, uuid: conf.meta.uuid }, _.isNil);
+  const before = networks(orig);
+  const after = networks(next);
+  // the save that gives a network its uuid does not add it
+  for (const uuid of Object.keys(after)) {
+    const unnamed = `intf:${after[uuid].intf}`;
+    if (!before[uuid] && before[unnamed]) { before[uuid] = before[unnamed]; delete before[unnamed]; }
+  }
+  const added = _.difference(Object.keys(after), Object.keys(before));
+  const removed = _.difference(Object.keys(before), Object.keys(after));
+  // a NAT entry to a network added or removed in this save belongs to that network, not to the other end
+  const addedOrRemoved = new Set(added.map(uuid => after[uuid].intf).concat(removed.map(uuid => before[uuid].intf)));
+  // NAT entries are keyed by plugin and name their interfaces in in/out
+  const natOf = (config, intf) => _.pickBy(_.get(config, "nat") || {}, e =>
+    (_.get(e, "in") === intf && !addedOrRemoved.has(_.get(e, "out"))) || (_.get(e, "out") === intf && !addedOrRemoved.has(_.get(e, "in"))));
+  // a WAN's part in the default route: failover order and backup, or its load-balance weight
+  const defaultRouteOf = (config, intf) => {
+    const route = _.get(config, "routing.global.default");
+    if (!_.isPlainObject(route)) return null;
+    const order = _.isArray(route.viaIntfs) ? route.viaIntfs : [route.viaIntf, route.viaIntf2].filter(Boolean);
+    const hop = _.find(_.isArray(route.nextHops) ? route.nextHops : [], h => _.get(h, "viaIntf") === intf);
+    const backup = _.castArray(_.get(route, "backup.viaIntfs") || []).includes(intf);
+    if (!hop && !order.includes(intf) && !backup) return null;
+    return { type: route.type, seq: order.indexOf(intf), weight: _.get(hop, "weight"), backup };
+  };
+  // false, "" or null where a field was missing is a change too (allowOnFirewall: false closes the port)
+  const changedKeys = (a, b) => _.union(_.keys(a), _.keys(b)).filter(k => !_.isEqual(_.get(a, [k]), _.get(b, [k])));
+  const changed = [];
+  for (const uuid of _.intersection(Object.keys(before), Object.keys(after))) {
+    const { intf: oldIntf, conf: oldConf } = before[uuid];
+    const { intf, conf } = after[uuid];
+    // a uuid given by this save is not an edit
+    const fields = changedKeys(conf, _.get(oldConf, "meta.uuid") ? oldConf : _.set(_.cloneDeep(oldConf), "meta.uuid", uuid));
+    if (!_.isEqual(natOf(orig, oldIntf), natOf(next, intf))) fields.push("nat");
+    if (!_.isEqual(defaultRouteOf(orig, oldIntf), defaultRouteOf(next, intf))) fields.push("routing");
+    // sections keyed by the interface (dhcp, dns, ...) belong to the network too
+    for (const section of _.union(_.keys(orig), _.keys(next)).filter(k => !["interface", "nat"].includes(k)))
+      if (!_.isEqual(_.get(orig, [section, oldIntf]), _.get(next, [section, intf]))) fields.push(section);
+    // moved to another interface: oldIntf, not a field, as "intf" is also a bridge's port list
+    if (!fields.length && oldIntf === intf) continue;
+    const entry = Object.assign(brief(after[uuid]), { fields: _.uniq(fields) });
+    if (oldIntf !== intf) entry.oldIntf = oldIntf;
+    const oldName = _.get(oldConf, "meta.name");
+    if (oldName !== entry.name && !_.isNil(oldName)) entry.oldName = oldName;
+    changed.push(entry);
+  }
+  return _.pickBy({
+    added: added.map(uuid => brief(after[uuid])),
+    removed: removed.map(uuid => brief(before[uuid])),
+    changed
+  }, list => list.length);
+}
+
+// value with meta.uuid dropped where orig has the same interface without one
+function withoutNewUuids(value, orig) {
+  const copy = _.cloneDeep(value);
+  for (const [family, intfs] of Object.entries(_.get(copy, "interface") || {}))
+    for (const [intf, conf] of Object.entries(intfs || {}))
+      if (_.has(conf, "meta.uuid") && _.has(orig, ["interface", family, intf]) && !_.has(orig, ["interface", family, intf, "meta", "uuid"]))
+        delete conf.meta.uuid;
+  return copy;
+}
+
+// ids of the devices, groups/users, rules and alarms an app request points to, by kind
+// parsers: isMac, and tag (a rule tag string to {type, uid}) and devicePort ({mac}) as rule enforcement reads them
+// what the action history keeps of an alarm a record points to, with the rule or mute it was handled by
+function alarmRef(alarm) {
+  return _.pick(alarm, ['type', 'timestamp', 'p.device.mac', 'p.device.name', 'p.dest.name', 'result', 'result_policy', 'result_exception']);
+}
+
+function requestRefIds(item, target, value, parsers) {
+  const { isMac, tag: parseTag, devicePort: parseDevicePort } = parsers;
+  const ids = { host: new Set(), tag: new Set(), policy: new Set(), alarm: new Set(), network: new Set(), category: new Set() };
+  const v = _.isPlainObject(value) ? value : {};
+  const prefixed = (p) => _.isString(item) && item.startsWith(p);
+  const addHost = (mac) => { if (_.isString(mac) && isMac(mac)) ids.host.add(mac.toUpperCase()); };
+  const addScope = (s) => {
+    if (!_.isString(s)) return;
+    const parsed = parseTag && parseTag(s);
+    if (parsed) (parsed.type === "intf" ? ids.network : ids.tag).add(String(parsed.uid));
+    else if (s.startsWith("network:")) ids.network.add(s.substring(8));
+    else addHost(s);
+  };
+  const addId = (set, id) => { if (!_.isNil(id) && id !== "") set.add(String(id)); };
+  // a rule's scope and tags, and a target that names a device or group
+  const addRule = (r) => {
+    if (!_.isPlainObject(r)) return;
+    for (const s of _.castArray(r.tag || [])) addScope(s);
+    for (const s of _.castArray(r.scope || [])) addScope(s);
+    // a route rule's WAN, not a VPN client or a VPN group (VC:, VWG:)
+    if (_.isString(r.wanUUID) && !r.wanUUID.includes(":")) ids.network.add(r.wanUUID);
+    if (!_.isString(r.target)) return;
+    if (r.type === "category") ids.category.add(r.target);
+    if (r.type === "mac" || r.type === "device") addHost(r.target);
+    else if (r.type === "devicePort" && parseDevicePort) addHost(_.get(parseDevicePort(r.target), "mac"));
+    else if (r.type === "tag") addScope(r.target.includes(":") ? r.target : `tag:${r.target}`);
+    // a device rule can name more devices (PolicyDisturbManager)
+    if (r.type === "device") _.castArray(r.targets || []).forEach(addHost);
+  };
+  addScope(target);
+  // "tag" set targets the bare uid
+  if (item === "tag" && _.isString(target) && !target.startsWith("tag:")) ids.tag.add(target);
+  if (prefixed("policy:")) addRule(v);
+  else {
+    for (const s of _.castArray(v.tag || [])) addScope(s);
+    for (const s of _.castArray(v.scope || [])) addScope(s);
+  }
+  if (item === "policy") {
+    // group/user membership is a list of bare uids
+    for (const uid of _.castArray(v.tags || []).concat(_.castArray(v.userTags || [])))
+      addId(ids.tag, _.isString(uid) && uid.startsWith("tag:") ? uid.substring(4) : uid);
+    const toMac = _.get(v, "portforward.toMac");
+    if (_.isString(toMac) && isMac(toMac)) ids.host.add(toMac.toUpperCase());
+  }
+  if (prefixed("tag:")) addId(ids.tag, v.uid);
+  // a target list (custom category) command names it
+  if (/CustomizedCategory$|IncludeDomain$|ExcludeDomain$|^updateIncludedElements$|^deleteCategory$/.test(item)) addId(ids.category, v.category);
+  // host:identify takes a list of MACs
+  if (prefixed("host:") || item === "setManualSpoof") _.castArray(v.mac || []).forEach(addHost);
+  if (item === "host:create") addHost(_.get(v, "host.mac"));
+  if (item === "staBssSteer") addHost(v.staMAC);
+  // a device mute names the device by the alarm key
+  if (prefixed("exception:")) {
+    addHost(v["p.device.mac"]);
+    // a mute for groups or users
+    for (const c of Object.values(Constants.TAG_TYPE_MAP)) _.castArray(v[c.alarmIdKey] || []).forEach(uid => addId(ids.tag, uid));
+  }
+  if (prefixed("policy:")) {
+    // a batch's new and changed rules carry their own scope
+    for (const r of _.castArray(_.get(v, "actions.create") || []).concat(_.castArray(_.get(v, "actions.update") || []))) addRule(r);
+    const actions = _.castArray(_.get(v, "actions.delete") || []).concat(_.castArray(_.get(v, "actions.update") || []));
+    // a create copying a rule carries the old pid, the new rule does not depend on it
+    for (const p of [item === "policy:create" ? null : v.pid, v.policyID, ..._.castArray(v.policyIDs || []), ...actions])
+      addId(ids.policy, _.isPlainObject(p) ? p.pid : p);
+  }
+  if (prefixed("alarm:")) {
+    for (const aid of [v.alarmID, ..._.castArray(v.alarmIDs || [])]) addId(ids.alarm, aid);
+    // the device or group a rule or allow made from an alarm is set to (AlarmManager2.buildPolicyFromAlarm)
+    const info = _.isPlainObject(v.info) ? v.info : {};
+    addHost(info.device);
+    // a rule on a device port names the device in its target
+    if (info.type === "devicePort" && _.isString(info.target) && parseDevicePort) addHost(_.get(parseDevicePort(info.target), "mac"));
+    // a bare uid per type for a rule, a list of prefixed ones for a mute (AlarmManager2.createException)
+    for (const c of Object.values(Constants.TAG_TYPE_MAP))
+      for (const t of _.castArray(info[c.ruleTagPrefix.slice(0, -1)] || [])) _.isString(t) && t.includes(":") ? addScope(t) : addId(ids.tag, t);
+  }
+  return _.mapValues(ids, set => [...set]);
+}
+
 // check if a value is the default value
 function _isDefaultValue(v) {
   return v === undefined || v === null || v === false || v === "";
@@ -783,6 +943,7 @@ function isIpInSubnet(ip, subnet) {
 }
 
 module.exports = {
+  alarmRef,
   extend,
   getPreferredBName,
   getPreferredName,
@@ -790,6 +951,9 @@ module.exports = {
   difference,
   isPlainIP,
   isDnsServer,
+  networkChanges,
+  withoutNewUuids,
+  requestRefIds,
   versionCompare,
   argumentsToString,
   redactLog,
