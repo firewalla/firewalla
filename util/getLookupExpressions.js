@@ -13,9 +13,9 @@
  *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+var net = require('net');
 var StringCursor = require('./StringCursor');
 
-var HOSTNAME_IP_PATTERN = /\d+\.\d+\.\d+\.\d+/;
 var HOSTNAME_SEPARATOR = '.';
 var MAX_HOSTNAME_SEGMENTS = 5;
 
@@ -23,7 +23,8 @@ var PATH_SEPARATOR = '/';
 var MAX_PATH_SEGMENTS = 4;
 
 function getHostnameExpressions(hostname) {
-  if (HOSTNAME_IP_PATTERN.test(hostname)) {
+  // hostname may carry a port
+  if (net.isIP(hostname.split(':')[0])) {
     return [hostname];
   }
 
