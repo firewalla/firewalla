@@ -160,6 +160,63 @@ describe('DNS service config resilience', () => {
     expect(await plugin.getEffectiveFamilyServers()).to.deep.equal(['9.9.9.9']);
   });
 
+  function loadFamily({ stored = null, bone = null, writes = [], warnings = [] } = {}) {
+    const FamilyProtectPlugin = proxyquire('../sensor/FamilyProtectPlugin.js', {
+      '../net2/logger.js': () => Object.assign(logger(), { warn: (msg) => warnings.push(msg) }),
+      './base/DnsServicePluginBase.js': loadBase(),
+      './base/HealthCheckMixin.js': loadHealthMixin(),
+      './ExtensionManager.js': extensionManager,
+      '../sensor/SensorEventManager.js': sem,
+      '../net2/Firewalla.js': { getUserConfigFolder: () => '/tmp/firewalla', getBoneInfoAsync: async () => bone },
+      '../net2/IdentityManager.js': { isIdentity: () => false, getGUID: () => null, getIdentityByGUID: () => null },
+      '../util/redis_manager.js': {
+        getRedisClient: () => ({
+          getAsync: async () => stored && JSON.stringify(stored),
+          setAsync: async (key, value) => writes.push(JSON.parse(value))
+        })
+      },
+      '../net2/config.js': { isFeatureOn: () => true },
+      '../util/scheduler': {},
+      '../util/DNSUpstreamHealthCheck.js': {}
+    });
+    return initPlugin(new FamilyProtectPlugin({}), 'family_protect');
+  }
+
+  const invalidServers = ['dns.example.com', '1.1.1.3:53', '[fd00::1]:53', '1.1.1.3#0', '1.1.1.3#65536', '1.1.1.3#',
+    'fe80::1%br0', '1.1.1.3\naddress=/example.test/192.0.2.1', '/example.test/192.0.2.1', '1.1.1.3\u0000x', 0, false, 53, {}];
+
+  it('should refuse to save a Family Protect server that is not an IP with an optional port', async () => {
+    const writes = [];
+    const plugin = loadFamily({ writes });
+    for (const servers of [...invalidServers.map(s => ['1.1.1.3', s]), '1.1.1.3', {}, false, 0, '']) {
+      const error = await plugin.setFamilyConfig({ servers }).then(() => null, (err) => err);
+      expect(error && error.message, JSON.stringify(servers)).to.equal('Invalid family DNS server');
+    }
+    expect(writes).to.have.lengthOf(0);
+
+    for (const servers of [['1.1.1.3', '1.0.0.3#53', 'fd00::1#65535', '', null], [], null])
+      await plugin.setFamilyConfig({ servers });
+    expect(writes).to.have.lengthOf(3);
+  });
+
+  it('should ignore invalid stored, event and cloud Family Protect servers', async () => {
+    const warnings = [];
+    const stored = loadFamily({ stored: { servers: [...invalidServers, '', null, '9.9.9.9'] }, warnings });
+    expect((await stored.getFamilyConfig()).servers).to.deep.equal(['9.9.9.9']);
+    await stored.getFamilyConfig();
+    expect(warnings).to.have.lengthOf(invalidServers.length);
+
+    stored.applyFamilyConfig({ servers: ['/example.test/192.0.2.1', '1.1.1.3#53'] });
+    expect(await stored.familyDnsAddr()).to.deep.equal(['1.1.1.3#53']);
+    stored.applyFamilyConfig({ servers: ['dns.example.com'] });
+    expect(await stored.familyDnsAddr()).to.deep.equal(['9.9.9.9']);
+
+    const bone = (familymode) => ({ config: { dns: { familymode } } });
+    const cloud = loadFamily({ stored: { servers: ['dns.example.com'] }, bone: bone(['bad', '1.1.1.3']) });
+    expect(await cloud.familyDnsAddr()).to.deep.equal(['1.1.1.3']);
+    expect(await loadFamily({ bone: bone(['bad']) }).familyDnsAddr()).to.deep.equal(['8.8.8.8']);
+  });
+
   it('should ignore malformed Unbound redis entries and keep defaults', async () => {
     const unbound = proxyquire('../extension/unbound/unbound.js', {
       '../../net2/logger': logger,

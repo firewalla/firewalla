@@ -15,6 +15,7 @@
 'use strict';
 
 const fsp = require('fs').promises
+const net = require('net');
 const { spawn } = require('child_process');
 
 const _ = require('lodash');
@@ -37,6 +38,17 @@ function extend(target) {
     }
   });
   return target;
+}
+
+// the character list keeps out a zone id, and anything after a NUL that net.isIP might not see
+function isPlainIP(s) {
+  return _.isString(s) && /^[\da-f.:]+$/i.test(s) && net.isIP(s) !== 0;
+}
+
+// what we let into dnsmasq's server=: a plain IP, optionally #port
+function isDnsServer(s) {
+  const m = _.isString(s) && s.match(/^([^#]+)(?:#(\d{1,5}))?$/);
+  return Boolean(m) && isPlainIP(m[1]) && (!m[2] || (m[2] > 0 && m[2] <= 65535));
 }
 
 function getPreferredName(hostObject) {
@@ -776,6 +788,8 @@ module.exports = {
   getPreferredName,
   delay,
   difference,
+  isPlainIP,
+  isDnsServer,
   versionCompare,
   argumentsToString,
   redactLog,
