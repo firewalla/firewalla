@@ -584,7 +584,9 @@ module.exports = class DNSMASQ {
   }
 
   _policyDirectiveLine(directive, domain, options, tag) {
-    const line = (d, value) => `${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${d}/${value}$${tag}`;
+    // a device's own upstream goes high to beat doh, unbound and family protect
+    const high = options.seq === Constants.RULE_SEQ_HI || options.deviceUpstream;
+    const line = (d, value) => `${directive}${high ? "-high" : ""}=/${d}/${value}$${tag}`;
     // an empty domain is dnsmasq's no-dots server, which skips block/allow arbitration for single-label names; "#" matches all names
     const filterDomain = domain === "" ? "#" : domain;
     switch (options.action) {
@@ -595,7 +597,7 @@ module.exports = class DNSMASQ {
       case "resolve":
       case "address":
         // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
-        return line(domain, options.resolver);
+        return line(options.deviceUpstream ? filterDomain : domain, options.resolver);
       default:
         return null;
     }

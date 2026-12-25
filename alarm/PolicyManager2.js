@@ -1825,6 +1825,7 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const deviceUpstream = policy.isDeviceScopedUpstreamRule();
 
     let remoteSet4 = null;
     let remoteSet6 = null;
@@ -1934,7 +1935,7 @@ class PolicyManager2 {
             const scheduling = policy.isSchedulingPolicy();
             if (action != "block" || policy.dnsmasq_only) { // dnsmasq_only + block indicates if DNS block should be applied on internet block
               // empty string matches all domains
-              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
               dnsmasq.scheduleRestartDNSService();
             }
           }
@@ -1970,7 +1971,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) { // always implement allow rule in dnsmasq, but implement block rule only in iptables
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -2073,7 +2074,7 @@ class PolicyManager2 {
         const matchType = "re";
 
         const flag = await dnsmasq.addPolicyFilterEntry([target], {
-          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType
+          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, deviceUpstream
         }).catch((err) => {
           log.error("Failed to add dnsmasq policy entry", err);
         });

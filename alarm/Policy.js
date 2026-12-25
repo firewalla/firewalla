@@ -188,6 +188,11 @@ class Policy {
     return (this.type === "mac" || this.type === "internet") && this.isDeviceScopedResolveRule();
   }
 
+  // "#" and non-IP resolvers stay at regular priority: a high "server=/domain/#" is an allow that beats blocks
+  isDeviceScopedUpstreamRule() {
+    return this.isDeviceScopedResolveRule() && isDnsServer(this.resolver);
+  }
+
   isDeviceUpstreamRule() {
     return this.isDeviceResolveRule() && isDnsServer(this.resolver);
   }

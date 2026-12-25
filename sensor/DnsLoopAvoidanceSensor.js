@@ -25,6 +25,9 @@ const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
 const _ = require('lodash');
 const sem = require('./SensorEventManager.js').getInstance();
+const PolicyManager2 = require('../alarm/PolicyManager2.js');
+const pm2 = new PolicyManager2();
+const { isIpInSubnet } = require('../util/util.js');
 
 class DnsLoopAvoidanceSensor extends Sensor {
   run() {
@@ -80,15 +83,26 @@ class DnsLoopAvoidanceSensor extends Sensor {
             return null;
           });
           if (data) {
-            if (_.isObject(data.doh) && data.doh.state === true) {
+            const rules = (await pm2.loadActivePoliciesAsync())
+              .filter(p => p.isDeviceUpstreamRule() && _.includes(p.getDeviceScope(), macEntry.mac));
+            // such a rule goes ahead of every other upstream, one pointing back at the device or the box loops
+            const loopAddrs = [].concat(ipv4Addr, ipv6Addrs, '127.0.0.0/8', '::1',
+              ...sysManager.getInterfaces(false).map(i => [].concat(i.ip_address, i.ip6_addresses)));
+            const loops = rules.some(p => loopAddrs.some(a => isIpInSubnet(p.resolver.split('#')[0], a)));
+            // a scheduled rule does not count, outside its window the default upstream is back
+            if (!loops && rules.some(p => !p.cronTime)) {
+              log.info(`Device ${macEntry.mac} has its own upstream dns rule, no need to turn off dns booster on it`);
+              continue;
+            }
+            if (!loops && _.isObject(data.doh) && data.doh.state === true) {
               log.info(`Device ${macEntry.mac} is using doh as DNS upstream, no need to turn off dns booster on it`);
               continue;
             }
-            if (data.family === true) {
+            if (!loops && data.family === true) {
               log.info(`Device ${macEntry.mac} is using family protect as DNS upstream, no need to turn off dns booster on it`);
               continue;
             }
-            if (_.isObject(data.unbound) && data.unbound.state === true) {
+            if (!loops && _.isObject(data.unbound) && data.unbound.state === true) {
               log.info(`Device ${macEntry.mac} is using unbound as DNS upstream, no need to turn off dns booster on it`);
               continue;
             }
