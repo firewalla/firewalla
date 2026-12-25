@@ -136,7 +136,8 @@ class DomainTrieNode {
   constructor() {
     this.suffixMatchValues = null;
     this.exactMatchValues = null;
-    this.children = {};
+    // no prototype, domain labels can be "constructor" or "__proto__"
+    this.children = Object.create(null);
   }
 }
 

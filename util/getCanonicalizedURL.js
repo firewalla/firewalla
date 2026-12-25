@@ -3,6 +3,7 @@ var StringCursor = require('./StringCursor');
 
 var PERCENT_ESCAPE = /%([A-Fa-f0-9]{2})/g;
 var ESCAPED_CHARCODES = [35, 37];
+var SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 function hasPercentEscape(url) {
   return PERCENT_ESCAPE.test(url);
@@ -68,7 +69,8 @@ function getCanonicalizedURL(url) {
   url = url.replace(/[\t\r\n]/g, '');
 
   var cursor = new StringCursor(url);
-  var protocol = cursor.chompUntilIfExists(':') || 'http';
+  // without "://" a colon belongs to the port, path or query
+  var protocol = SCHEME_PATTERN.test(url) ? cursor.chompUntil(':') : 'http';
   cursor.chompWhile('/');
   var host = cursor.chompUntil('/').split(':');
   var hostname = host[0];
