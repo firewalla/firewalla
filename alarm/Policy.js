@@ -28,10 +28,9 @@ const Alarm = require('./Alarm.js')
 
 const _ = require('lodash');
 const flat = require('flat');
-const iptool = require('ip');
 const Constants = require('../net2/Constants.js');
 const { hasControlChar, isRuleIdValid, isRuleMatchValueValid, isRuleProtocolValid,
-  isDscpClassValid } = require('../util/util.js');
+  isDscpClassValid, isIpInSubnet } = require('../util/util.js');
 const POLICY_MIN_EXPIRE_TIME = 60 // if policy is going to expire in 60 seconds, don't bother to enforce it.
 
 function arraysEqual(a, b) {
@@ -515,19 +514,19 @@ class Policy {
       }
     }
 
-    if (this.localPort && alarm['p.device.port']) {
-      const notInRange = this.portInRange(this.localPort, alarm['p.device.port']);
-      if (!notInRange) return false;
+    // a rule on a port or protocol covers only an alarm known to be on it; most Zeek notices carry neither
+    if (this.localPort && !(alarm['p.device.port'] && this.portInRange(this.localPort, alarm['p.device.port']))) {
+      log.debug(`local port doesn't match`)
+      return false;
     }
 
-    if (this.remotePort && alarm['p.dest.port']) {
-      const notInRange = this.portInRange(this.remotePort, alarm['p.dest.port']);
-      if (!notInRange) return false;
+    if (this.remotePort && !(alarm['p.dest.port'] && this.portInRange(this.remotePort, alarm['p.dest.port']))) {
+      log.debug(`remote port doesn't match`)
+      return false;
     }
 
-    // a port-based rule only applies to the protocol it specifies
-    if (this.protocol && alarm['p.protocol'] &&
-      String(this.protocol).toLowerCase() !== String(alarm['p.protocol']).toLowerCase()
+    if (this.protocol && (!alarm['p.protocol'] ||
+      String(this.protocol).toLowerCase() !== String(alarm['p.protocol']).toLowerCase())
     ) {
       log.debug(`protocol doesn't match`)
       return false;
@@ -551,7 +550,7 @@ class Policy {
         }
       case "net":
         if (alarm['p.dest.ip']) {
-          return iptool.cidrSubnet(this.target).contains(alarm['p.dest.ip'])
+          return isIpInSubnet(alarm['p.dest.ip'], this.target)
         } else {
           return false
         }
