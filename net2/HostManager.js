@@ -1512,21 +1512,19 @@ module.exports = class HostManager extends Monitorable {
   async getGuardians(json) {
     const Guardian = require('../sensor/Guardian.js');
     const result = []
+    // each alias's socket.io secret sid (null: none), never the secret; the key tells MSP this firmware supports it
+    const sioSids = {};
     let aliases = await rclient.zrangeAsync("guardian:alias:list", 0, -1);
     aliases = _.uniq((aliases || []).concat("default"));
     await Promise.all(aliases.map(async alias => {
       const guardian = new Guardian(alias, {}, false);
       const guardianInfo = await guardian.getGuardianInfo();
       result.push(guardianInfo);
+      const sioSecret = await guardian.getSioSecret();
+      sioSids[alias] = sioSecret ? sioSecret.sid : null;
     }))
     json.guardians = result;
-  }
-
-  // always set, null included: the key tells MSP this firmware supports the socket.io secret; never the secret
-  async guardianSioSidForInit(json) {
-    const Guardian = require('../sensor/Guardian.js');
-    const sioSecret = await new Guardian("default", {}, false).getSioSecret();
-    json.guardianSioSid = sioSecret ? sioSecret.sid : null;
+    json.guardianSioSids = sioSids;
   }
 
   async getDataUsagePlan() {
@@ -1836,7 +1834,6 @@ module.exports = class HostManager extends Monitorable {
       this.getGuessedRouters(json),
       this.getGuardian(json),
       this.getGuardians(json),
-      this.guardianSioSidForInit(json),
       this.getMspData(json),
       this.monthlyDataUsageForInit(json),
       this.networkConfig(json),

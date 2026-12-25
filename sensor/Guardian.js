@@ -423,8 +423,8 @@ module.exports = class {
     await rclient.unlinkAsync(this.configServerKey);
     await rclient.unlinkAsync(this.configRegionKey);
     await rclient.unlinkAsync(this.configActiveTsKey);
-    await rclient.unlinkAsync(this.configSioSecretKey);
-    this.sioSecret = null;
+    // the socket.io secret stays (only unpair or reset clear it): a box presenting a secret MSP no longer records is still
+    // accepted, while one that dropped it could be refused by a record MSP kept
     return true;
   }
 
