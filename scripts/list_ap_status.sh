@@ -122,6 +122,8 @@ displaytime() {
         echo "$1"
         return 0
     }
+    # an AP reports the uptime: anything but digits would be evaluated as a bash expression
+    [[ $1 =~ ^[0-9]+$ ]] || { echo "$NO_VALUE"; return 0; }
     local T=$1
     local D=$((T/60/60/24))
     local H=$((T/60/60%24))
@@ -136,7 +138,7 @@ displaytime() {
 }
 
 convert_eth_speed() {
-  if [[ $1 == '-1' ]]; then
+  if [[ ! $1 =~ ^[0-9]+$ ]]; then
     output=$NO_VALUE
   elif [[ $1 -ge 1000 ]]; then
     output=$(echo "scale=1;${1}/1000"|bc|sed 's/\.0//')G
@@ -159,7 +161,8 @@ ap_data=$(ap_config | jq -r ".assets|to_entries|sort_by(.key)[]|[.key, .value.sy
 timeit ap_data
 ap_status=$(local_api status/ap|jq -r ".info")
 ap_status_mac=$(echo "$ap_status" |  jq -r  'to_entries[]|.key as $mac| .value.aps|map($mac, .bssid)|@tsv')
-ap_status2=$(echo "$ap_status" | jq -r "to_entries[]|[.key,.value.branch//\"-\",.value.ts//\"-\",.value.version//\"-\",.value.imageVersion//\"-\",.value.sysUptime,(.value.eths|.eth0.linkSpeed//-1,.eth1.linkSpeed//-1),.value.activeUplink//\"-\",.value.lastActiveUplinkTs//\"-\",.value.aps[\"ath2\"].upRssi//\"-\",.value.latencyToController//\"-\", .value.aps[\"ath2\"].upBssid//\"-\", ([.value.wifis[].temp]|max)//\"-\"]|@tsv")
+# fields are what each AP reports: control characters are dropped so none can carry the \x1f separator
+ap_status2=$(echo "$ap_status" | jq -r "to_entries[]|[.key,.value.branch//\"-\",.value.ts//\"-\",.value.version//\"-\",.value.imageVersion//\"-\",.value.sysUptime//\"-\",(.value.eths|.eth0.linkSpeed//-1,.eth1.linkSpeed//-1),.value.activeUplink//\"-\",.value.lastActiveUplinkTs//\"-\",.value.aps[\"ath2\"].upRssi//\"-\",.value.latencyToController//\"-\", .value.aps[\"ath2\"].upBssid//\"-\", ([.value.wifis[].temp]|max)//\"-\"]|map(tostring|gsub(\"[[:cntrl:]]\";\"\"))|join(\"\\u001f\")")
 timeit ap_status
 wg_dump=$(sudo wg show wg_ap dump)
 timeit wg_dump
@@ -170,15 +173,16 @@ now_ts=$(date +%s)
 declare -a ap_names ap_ips
 test -n "$ap_data" && while read ap_mac ap_meshmode ap_pubkey
 do
-    IFS=',' read ap_branch ap_last_handshake_ts ap_version ap_iversion ap_uptime eth0_speed eth1_speed ap_active_uplink ap_last_active_uplink_ts ap_backhaul_up_rssi ap_latency ap_backhaul_up_bssid ap_wifis_temp_max < <( echo "$ap_status2" | awk -F'\t' "\$1==\"$ap_mac\" {print \$2\",\"\$3\",\"\$4\",\"\$5\",\"\$6\",\"\$7\",\"\$8\",\"\$9\",\"\$10\",\"\$11\",\"\$12\",\"\$13\",\"\$14}")
+    # \x1f is not whitespace, so read keeps empty fields in place, and no field can hold it
+    IFS=$'\x1f' read -r ap_branch ap_last_handshake_ts ap_version ap_iversion ap_uptime eth0_speed eth1_speed ap_active_uplink ap_last_active_uplink_ts ap_backhaul_up_rssi ap_latency ap_backhaul_up_bssid ap_wifis_temp_max < <( echo "$ap_status2" | awk -F$'\x1f' -v m="$ap_mac" '$1==m {print substr($0, length($1)+2)}')
     timeit read
     if [[ -n "$ap_pubkey" ]]; then
-      echo "$wg_ap_peers_pubkeys" | fgrep -q $ap_pubkey && ap_adopted=adopted || ap_adopted=pending
+      echo "$wg_ap_peers_pubkeys" | fgrep -qx -- "$ap_pubkey" && ap_adopted=adopted || ap_adopted=pending
     else
       ap_adopted=pending
     fi
     test -n "$ap_pubkey" || continue
-    read ap_endpoint ap_vpn_ip < <(echo "$wg_dump"| awk "\$1==\"$ap_pubkey\" {print \$3\" \"\$4}")
+    read ap_endpoint ap_vpn_ip < <(echo "$wg_dump"| awk -v k="$ap_pubkey" '$1==k {print $3" "$4}')
     timeit read
     device_vpn_ip=${ap_vpn_ip/\/32/}
     ap_ip=${ap_endpoint%:*}
@@ -189,8 +193,8 @@ do
     ap_name=$(redis-cli --raw hget host:mac:$ap_mac name || echo $NO_VALUE)
     ap_names+=("$ap_name")
 
-    ap_last_handshake=$(test ${ap_last_handshake_ts:-0} -gt 0 && displaytime $((now_ts-ap_last_handshake_ts)) 2>/dev/null || echo "$NO_VALUE")
-    ap_stations_per_ap=$(echo "$ap_sta_counts" | fgrep -c $ap_mac)
+    ap_last_handshake=$([[ $ap_last_handshake_ts =~ ^[0-9]+$ ]] && test $ap_last_handshake_ts -gt 0 && displaytime $((now_ts-ap_last_handshake_ts)) 2>/dev/null || echo "$NO_VALUE")
+    ap_stations_per_ap=$(echo "$ap_sta_counts" | fgrep -c -- "$ap_mac")
     timeit ap_stations_per_ap
     for apcp in $AP_COLS
     do
@@ -219,8 +223,8 @@ do
                 fi
                 ;;
             bh_up_mac_rssi)
-              if [[ "${ap_backhaul_up_bssid:0:9}" == '20:6D:31:' ]]; then
-                bh_up_mac=$(echo "$ap_status_mac" | awk "/$ap_backhaul_up_bssid/ {print \$1}")
+              if [[ "$ap_backhaul_up_bssid" =~ ^20:6D:31(:[0-9A-Fa-f]{2}){3}$ ]]; then
+                bh_up_mac=$(echo "$ap_status_mac" | awk -F'\t' -v b="$ap_backhaul_up_bssid" '{for (i = 2; i <= NF; i += 2) if (toupper($i) == toupper(b)) {print $1; next}}')
                 apd="${bh_up_mac: -8}@$ap_backhaul_up_rssi"
               else
                 apd=$NO_VALUE
