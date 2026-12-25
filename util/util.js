@@ -21,6 +21,7 @@ const _ = require('lodash');
 const stream = require('stream');
 const moment = require('moment');
 const Constants = require('../net2/Constants.js');
+const { Address4, Address6 } = require('ip-address');
 
 const { getCanonicalizedDomainname } = require('./getCanonicalizedURL.js');
 
@@ -756,6 +757,19 @@ function gc() {
   return true;
 }
 
+// whether ip lies in subnet, a CIDR or a bare address; false across address families or on invalid input
+function isIpInSubnet(ip, subnet) {
+  if (!_.isString(ip) || !_.isString(subnet)) return false;
+  for (const AddressClass of [Address4, Address6]) {
+    const net = new AddressClass(subnet);
+    if (net.isValid()) {
+      const addr = new AddressClass(ip);
+      return addr.isValid() && addr.isInSubnet(net);
+    }
+  }
+  return false;
+}
+
 module.exports = {
   extend,
   getPreferredBName,
@@ -784,6 +798,7 @@ module.exports = {
   isRuleMatchValueValid,
   isRuleProtocolValid,
   isDscpClassValid,
+  isIpInSubnet,
   hasControlChar: objHasControlChar,
   generateStrictDateTs,
   isHashDomain,
