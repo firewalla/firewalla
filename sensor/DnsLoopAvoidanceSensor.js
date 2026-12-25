@@ -87,7 +87,7 @@ class DnsLoopAvoidanceSensor extends Sensor {
               .filter(p => p.isDeviceUpstreamRule() && _.includes(p.getDeviceScope(), macEntry.mac));
             // such a rule goes ahead of every other upstream, one pointing back at the device or the box loops
             const loopAddrs = [].concat(ipv4Addr, ipv6Addrs, '127.0.0.0/8', '::1',
-              ...sysManager.getInterfaces(false).map(i => [].concat(i.ip_address, i.ip6_addresses)));
+              ...sysManager.getInterfaces(false).map(i => [].concat(i.ip_address, i.ip4_addresses, i.ip6_addresses)));
             const loops = rules.some(p => loopAddrs.some(a => isIpInSubnet(p.resolver.split('#')[0], a)));
             // a scheduled rule does not count, outside its window the default upstream is back
             if (!loops && rules.some(p => !p.cronTime)) {
