@@ -143,6 +143,7 @@ const simpleRuleSetMap = {
 }
 
 const validActions = ["block", "allow", "qos", "route", "match_group", "alarm", "resolve", "address", "snat", "bypass"];
+const DEVICE_RESOLVER_ERROR = "Resolver must be an IP address, optionally #port";
 
 // the cloud counts every policy feedback as a block, so only blocking policies report
 const intelFeedbackActions = ["block", "app_block"];
@@ -539,6 +540,11 @@ class PolicyManager2 {
       }
     }
 
+    // a stored rule with a bad resolver can still be disabled and enabled
+    const bad = p => p.isDeviceResolveRule() && !p.isDeviceUpstreamRule();
+    if (bad(merged) && (!bad(existing) || merged.resolver !== existing.resolver || merged.action !== existing.action))
+      throw new Error(DEVICE_RESOLVER_ERROR);
+
     await this._hmsetIfExists(merged);
 
     const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
@@ -589,6 +595,10 @@ class PolicyManager2 {
     try {
       if (this.isFirewallaOrCloud(policy) && (policy.action || "block") === "block") {
         callback(new Error("To keep Firewalla Box running normally, Firewalla Box or Firewalla Cloud can't be blocked."));
+        return
+      }
+      if (policy.isDeviceResolveRule() && !policy.isDeviceUpstreamRule()) {
+        callback(new Error(DEVICE_RESOLVER_ERROR));
         return
       }
       let policies = await this.getSamePolicies(policy)
