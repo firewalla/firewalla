@@ -43,6 +43,7 @@ const { execFile } = require('child-process-promise');
 const rp = require('request-promise');
 
 const NODE_VERSION_SUPPORTS_RSA = 12
+const LOGIN_SIG_VERSION = 1
 // const NOTIF_ONLINE_INTERVAL = fConfig.timing['notification.box_onlin.cooldown'] || 900
 const NOTIF_OFFLINE_THRESHOLD = fConfig.timing['notification.box_offline.threshold'] || 900
 const NOTIF_WAN_DOWN_THRESHOLD = fConfig.timing['notification.wan_down.threshold'] || 15
@@ -251,6 +252,43 @@ let legoEptCloud = class {
     }
   }
 
+  async loginRequest(path, json) {
+    const response = await rrWithErrHandling({
+      uri: this.endpoint + path,
+      family: 4,
+      method: 'POST',
+      json,
+      maxAttempts: 1, // eptLogin retries, as a nonce works only once
+    })
+    return response.body
+  }
+
+  // the assertion fields that prove possession of the private key
+  async signLogin() {
+    const { nonce } = await this.loginRequest('/login/challenge', {})
+    const version = Buffer.alloc(8)
+    version[7] = LOGIN_SIG_VERSION
+    // not from the file: early node 12 releases saved it as pkcs1
+    const publicKeyDer = this.myPublicKey.export({type:'spki', format:'der'})
+
+    const sign = crypto.createSign('RSA-SHA256')
+    for (const field of [
+      'fw-ept-login',
+      version,
+      this.endpoint.split('/').pop(),
+      this.appId,
+      crypto.createHash('sha256').update(publicKeyDer).digest(),
+      Buffer.from(nonce, 'base64'),
+    ]) {
+      const bytes = Buffer.from(field)
+      const length = Buffer.alloc(4)
+      length.writeUInt32BE(bytes.length, 0)
+      sign.update(length)
+      sign.update(bytes)
+    }
+    return { sigVersion: LOGIN_SIG_VERSION, nonce, signature: sign.sign(this.myprivkeyfile, 'base64') }
+  }
+
   // Info is not encrypted
   async eptLogin(appId, appSecret, eptInfo, tag, retry) {
     await this.loadKeys()
@@ -276,19 +314,36 @@ let legoEptCloud = class {
     if (!retry)
       log.info("Encipher URL:", this.endpoint);
 
-    const options = {
-      uri: this.endpoint + '/login/eptoken',
-      family: 4,
-      method: 'POST',
+    const maxAttempts = retry || 5
+    let signed = true
+    let locked = false // the server accepts only signed logins
+    let body
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const proof = signed ? await this.signLogin() : {}
+        body = await this.loginRequest('/login/eptoken', { assertion: Object.assign({}, assertion.assertion, proof) })
+        break
+      } catch (err) {
+        const status = err.statusCode
+        const code = _.get(err, 'body.code', '')
+        const refused = status >= 400 && status < 500 && status != 429 && code != 'NONCE_INVALID'
+        locked = locked || code == 'ENDPOINT_LOCKED'
+        if (attempt >= maxAttempts || refused && !signed && !locked) throw err
 
-      json: assertion,
-      maxAttempts: retry || 5,
-      retryDelay: 1000,
-    };
+        // servers without signed logins refuse the challenge. It can also fail or be throttled while the
+        // login works, so the last two attempts are unsigned in any case
+        const sign = locked || signed && !refused && status != 429 && attempt < maxAttempts - 2
+        if (sign != signed) log.info('Login failed, go on', sign ? 'with' : 'without', 'signature', status || err.message, code)
+        signed = sign
+        if (!refused) {
+          // rrWithErrHandling blocks requests for 10 seconds after a 429
+          const wait = status == 429 ? 20000 : 1000 * 2 ** (attempt - 1)
+          await delay(wait * (0.5 + Math.random()))
+        }
+      }
+    }
+    log.info('Logged in, signature sent:', signed)
 
-    const response = await rrWithErrHandling(options)
-
-    const body = response.body
     this.token = body.access_token;
     this.eid = body.eid;
     this.groups = body.groups;
@@ -298,7 +353,13 @@ let legoEptCloud = class {
   }
 
   async eptRelogin() {
-    return this.eptLogin(this.appId, this.appSecret, this.eptInfo, this.tag);
+    // one login for all requests that fail at the same time
+    if (!this.relogin) {
+      const done = () => { this.relogin = null }
+      this.relogin = this.eptLogin(this.appId, this.appSecret, this.eptInfo, this.tag)
+      this.relogin.then(done, done)
+    }
+    return this.relogin
   }
 
   eptHandleError(code, callback) {
