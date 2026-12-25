@@ -27,6 +27,8 @@ const sysManager = require('./SysManager')
 const asyncNative = require('../util/asyncNative.js');
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const Identity = require('./Identity.js')
+const MessageBus = require('./MessageBus.js');
+const messageBus = new MessageBus('info')
 
 const Promise = require('bluebird');
 const _ = require('lodash');
@@ -122,6 +124,18 @@ class IdentityManager {
       return;
     const { deleteRelatedData } = require('./DeviceCleanup.js');
     const guid = identity.getGUID();
+    // sent before the slow cleanup below, a late removal could hit a forward created for the same identity added again
+    messageBus.publish("FeaturePolicy", "Extension:PortForwarding", null, {
+      "applyToAll": "*",
+      "wanUUID": "*",
+      "extIP": "*",
+      "toPort": "*",
+      "protocol": "*",
+      "toGuid": guid,
+      "_type": "*",
+      "state": false,
+      "dport": "*"
+    })
     await deleteRelatedData([guid]);
     await rclient.unlinkAsync(`neighbor:${guid}`);
     await rclient.unlinkAsync(`host:user_agent2:${guid}`);
@@ -217,6 +231,8 @@ class IdentityManager {
             if (f.isMain() && sysManager.isIptablesReady()) {
               const identities = this.allIdentities[ns] || {};
               for (const uid of Object.keys(identities)) {
+                // an add to a set that is not created yet is dropped, and updateIPs() will not add it again
+                await this.nsClassMap[ns].ensureCreateEnforcementEnv(uid);
                 const ips = Object.keys(this.ipUidMap[ns]).filter(ip => this.ipUidMap[ns][ip] === uid);
                 identities[uid] && await identities[uid].updateIPs(ips);
               }

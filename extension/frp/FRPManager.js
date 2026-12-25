@@ -46,15 +46,4 @@ module.exports = class {
 
     return this.frpSession.support
   }
-
-  getVPNRelayFRP() {
-    if(!this.frpSession.vpnRelay) {
-      let vpnRelay = new FRP("vpnRelay")
-      vpnRelay.templateFilename = "vpnRelay.ini.template"
-      this.frpSession.vpnRelay = vpnRelay
-    }
-
-    return this.frpSession.vpnRelay
-  }  
-
 }

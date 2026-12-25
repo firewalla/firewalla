@@ -173,7 +173,7 @@ class WireGuard {
     const confPath = `${f.getUserConfigFolder()}/${config.intf}.conf`;
     await fs.writeFileAsync(confPath, entries.join('\n'), {encoding: 'utf8'});
     await execFile('sudo', ['wg', 'setconf', config.intf, confPath]).catch((err) => {
-      log.error(`Failed to set config on ${config.intf}`, err.message);
+      log.error(`Failed to set config on ${config.intf}, exit code ${err.code}`);
     });
   }
 

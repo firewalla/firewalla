@@ -1192,6 +1192,40 @@ describe('test netbot input validation', function() {
     }
   });
 
+  describe('vpnClient policy profileId', function() {
+    const VWG_UUID = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+    let stored, origGetTagByUid;
+
+    before(() => {
+      const fakeTag = {
+        policy: {},
+        loadPolicyAsync: async () => ({}),
+        setPolicyAsync: async (name, data) => { stored.push([name, data]) },
+      };
+      origGetTagByUid = netbot.tagManager.getTagByUid;
+      netbot.tagManager.getTagByUid = () => fakeTag;
+    });
+    after(() => { netbot.tagManager.getTagByUid = origGetTagByUid });
+    beforeEach(() => { stored = [] });
+
+    const setPolicy = (value) => netbot.setHandler(gid, {target: 'tag:1', data: {item: 'policy', value}});
+
+    for (const profileId of [';touch /tmp/a', 'a-b', 'twelvecharsx', 42, 0, false, ['vpn'], 'VWG:', 'VWG:;id', `VWG:${VWG_UUID};id`]) {
+      it(`rejects ${JSON.stringify(profileId)} and stores nothing`, async () => {
+        await shouldReject(() => setPolicy({acl: true, vpnClient: {state: true, profileId}}), 400, /^invalid profileId$/);
+        expect(stored).to.be.empty;
+      });
+    }
+
+    for (const vpnClient of [{state: true, profileId: 'vpn_1'}, {state: true, profileId: `VWG:${VWG_UUID}`},
+      {state: false, profileId: ''}, {state: false, profileId: null}, {state: false}, null]) {
+      it(`accepts ${JSON.stringify(vpnClient)}`, async () => {
+        await setPolicy({vpnClient});
+        expect(stored).to.deep.equal([['vpnClient', vpnClient]]);
+      });
+    }
+  });
+
   describe('dnsTestDomain', function() {
 
     // the domain goes into a root shell line of test_wan.sh, so a value that is not a domain is refused before the client is looked up
@@ -1313,5 +1347,57 @@ describe('test netbot input validation', function() {
     it('createOrUpdateCustomizedCategory accepts a uuid', async () => {
       await shouldPass(() => cmd('createOrUpdateCustomizedCategory', {category: '3d0a201e-0b2f-4b0e-8e2f-0b2f4b0e8e2f', obj: {}}), /name is not specified/);
     });
+  });
+});
+
+describe('test init daemon ops', function() {
+  const fwapc = require('../net2/fwapc.js');
+  const sl = require('../sensor/APISensorLoader.js');
+  const calls = [];
+  const fakeCall = (daemon) => async (method, path) => {
+    calls.push({ daemon, method, path });
+    return { code: 200, body: { daemon, path } };
+  };
+
+  before(function() {
+    this.fwapcApiCall = fwapc.apiCall;
+    this.getSensor = sl.getSensor;
+    this.toJson2 = netbot.hostManager.toJson2;
+    fwapc.apiCall = fakeCall('fwapc');
+    sl.getSensor = (name) => name == 'DapSensor' ? { apiCall: fakeCall('dap') } : this.getSensor(name);
+    // host data is not under test and costs seconds per init
+    netbot.hostManager.toJson2 = async () => ({});
+  });
+
+  after(function() {
+    fwapc.apiCall = this.fwapcApiCall;
+    sl.getSensor = this.getSensor;
+    netbot.hostManager.toJson2 = this.toJson2;
+  });
+
+  it('should run only GET fwapc and dap ops', async () => {
+    const resp = await call({mtype: 'init', type: 'jsonmsg', data: {
+      // a distinct payload so the init cache cannot serve it
+      testNonce: Date.now(),
+      fwapcOps: [
+        { key: 'stations', path: '/config/stations' },
+        { key: 'country', method: 'get', path: '/config/country' },
+        { key: 'post', method: 'POST', path: '/config/set', body: {} },
+        { key: 'del', method: 'delete', path: '/mac_auth/allowed/x' },
+        { key: 'put', method: 'PUT', path: '/config/rules/x' },
+        { key: 'num', method: 7, path: '/config/stations' },
+      ],
+      dapOps: [
+        { key: 'dapInfo', method: 'GET', path: '/info' },
+        { key: 'dapReset', method: 'POST', path: '/reset-dap/x' },
+      ],
+    }});
+    expect(resp).to.have.property('stations');
+    expect(resp).to.have.property('country');
+    expect(resp).to.have.property('dapInfo');
+    for (const key of ['post', 'del', 'put', 'num', 'dapReset'])
+      expect(resp, key).to.not.have.property(key);
+    expect(calls.every(c => c.method == 'GET')).to.be.true;
+    expect(calls.map(c => c.path).sort()).to.eql(['/config/country', '/config/stations', '/info']);
   });
 });

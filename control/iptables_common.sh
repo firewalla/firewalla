@@ -213,6 +213,17 @@ ip6tables_file=${FIREWALLA_HIDDEN}/run/iptables/ip6tables.script
 # ============= filter =============
 filter_file=${FIREWALLA_HIDDEN}/run/iptables/filter
 
+# ACL off exempts local flows both ways, and otherwise only connections the acl off device started.
+# both ends must be local for the local rules: box-wide acl off puts match-all sets in acl_off_set
+acl_off_return_rules() {
+cat << EOF
+-A $1 -m set --match-set acl_off_set src,src -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set src,src -m set ! --match-set monitored_net_set dst,dst -m conntrack --ctdir ORIGINAL -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set ! --match-set monitored_net_set src,src -m conntrack --ctdir REPLY -j RETURN
+EOF
+}
+
 create_filter_table() {
 cat << EOF > "$filter_file"
 -N FW_OUTPUT
@@ -226,6 +237,8 @@ cat << EOF > "$filter_file"
 -N FW_INPUT_ACCEPT
 
 -N FW_INPUT_DROP
+
+-N FW_INPUT_FWAPC_PAIRING
 
 -N FW_PLAIN_DROP
 -A FW_PLAIN_DROP -j CONNMARK --set-xmark 0x200/0x80000200
@@ -248,9 +261,7 @@ cat << EOF > "$filter_file"
 -A FW_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_DROP)
 # do not generate too many logs for flows from same (srcip, dstip, dstport)
 -A FW_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_RATE_LIMITED_DROP
 -A FW_DROP -j FW_RATE_EXCEEDED_DROP
@@ -262,9 +273,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_DROP)
 -A FW_SEC_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_RATE_LIMITED_DROP
 -A FW_SEC_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -275,9 +284,7 @@ cat << EOF > "$filter_file"
 -A FW_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_TLS_DROP)
 -A FW_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_TLS_RATE_LIMITED_DROP
 -A FW_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -288,9 +295,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_TLS_DROP)
 -A FW_SEC_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_TLS_RATE_LIMITED_DROP
 -A FW_SEC_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -634,6 +639,12 @@ cat << EOF
 # accept packet to DHCP client, sometimes the reply is a unicast packet and will not be considered as a reply packet of the original broadcast packet by conntrack module
 -A FW_INPUT_ACCEPT -p udp --dport 68 --sport 67:68 -j ACCEPT
 -A FW_INPUT_ACCEPT -p tcp --dport 68 --sport 67:68 -j ACCEPT
+
+# fwapc's control port tells APs apart by source IP, so only from wg_ap; its pairing port only from the
+# Ethernet networks APs and switches pair on, each returned by its NetworkProfile
+-A FW_INPUT_FWAPC_PAIRING -j DROP
+-A FW_INPUT_DROP -p udp --dport 8838 ! -i wg_ap -j DROP
+-A FW_INPUT_DROP -p udp --dport 8839 -j FW_INPUT_FWAPC_PAIRING
 
 # drop packet that already marked as DROP
 -A FW_FORWARD_FASTPATH -m connmark --mark 0x200/0x200 -j FW_PLAIN_DROP

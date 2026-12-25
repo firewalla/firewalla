@@ -46,7 +46,7 @@ class VirtWanGroup {
     const uuid = o.uuid;
     if (!uuid)
       return null;
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
+    if (!VirtWanGroup.isUUIDValid(uuid)) {
       log.error(`VirtWanGroup: invalid uuid format: ${uuid}`);
       return null;
     }
@@ -99,6 +99,10 @@ class VirtWanGroup {
       delete this.failback;
     this.applyConfig();
     return refreshNeeded;
+  }
+
+  static isUUIDValid(uuid) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid);
   }
 
   static hasMember(profileId) {
@@ -201,7 +205,7 @@ class VirtWanGroup {
           await routing.addRouteToTable("default", gw, c.getInterfaceName(), this._getRTName(), metric, 4).catch((err) => { });
           if (localIP6)
             await routing.addRouteToTable("default", gw6, c.getInterfaceName(), this._getRTName(), metric, 6).catch((err) => { });
-          const dnsServers = await c._getDNSServers() || [];
+          const dnsServers = await c.getDNSServers();
           for (const dnsServer of dnsServers) {
             let af = 4;
             if (!ipTool.isV4Format(dnsServer) && ipTool.isV6Format(dnsServer)) {
@@ -274,7 +278,7 @@ class VirtWanGroup {
             if (localIP6)
               await routing.addRouteToTable("default", gw6, c.getInterfaceName(), this._getRTName(), metric, 6).catch((err) => { });
           }
-          const dnsServers = await c._getDNSServers() || [];
+          const dnsServers = await c.getDNSServers();
           for (const dnsServer of dnsServers) {
             let af = 4;
             if (!ipTool.isV4Format(dnsServer) && ipTool.isV6Format(dnsServer)) {
@@ -383,7 +387,7 @@ class VirtWanGroup {
       }
       const client = VPNClient.getInstance(wan.profileId);
       if (client) {
-        Array.prototype.push.apply(readyDnsServers, await client._getDNSServers() || []);
+        Array.prototype.push.apply(readyDnsServers, await client.getDNSServers());
       }
     }
     const markDnsServer = (!_.isEmpty(routedDnsServers) && routedDnsServers[0]) || (!_.isEmpty(readyDnsServers) && readyDnsServers[0]);

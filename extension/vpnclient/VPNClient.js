@@ -262,7 +262,7 @@ class VPNClient {
   }
 
   async _updateDNSRedirectChain() {
-    const dnsServers = await this._getDNSServers() || [];
+    const dnsServers = await this.getDNSServers();
     log.verbose("Updating dns redirect chain on servers:", dnsServers);
 
     const chain = VPNClient.getDNSRedirectChainName(this.profileId);
@@ -330,7 +330,7 @@ class VPNClient {
     }
     const routedSubnets = await this.getEffectiveRoutedSubnets();
     const bypassSubnets = await this.getBypassSubnets();
-    const dnsServers = await this._getDNSServers() || [];
+    const dnsServers = await this.getDNSServers();
 
     if (routedSubnets.length)
       log.info(`Adding routes for vpn ${this.profileId}`, routedSubnets);
@@ -835,6 +835,22 @@ class VPNClient {
     return [];
   }
 
+  // the list can come from an imported config or from the VPN server, and ends up in ip route
+  // arguments and dnsmasq config lines, so keep plain IP addresses only. node 12 accepts a zone
+  // id after '%', which has no meaning for a server behind the tunnel
+  async getDNSServers() {
+    const servers = await this._getDNSServers();
+    if (!_.isArray(servers))
+      return [];
+    return servers.filter((server) => {
+      if (_.isString(server) && net.isIP(server) && !server.includes('%'))
+        return true;
+      if (server !== "" && server != null)
+        log.warn(`Ignore invalid DNS server of ${this.profileId}: ${server}`);
+      return false;
+    });
+  }
+
   // applicable to pointtopoint interfaces
   async _getRemoteIP() {
     return null;
@@ -935,13 +951,16 @@ class VPNClient {
     const validSubnets = [];
     if (subnets && Array.isArray(subnets)) {
       for (let subnet of subnets) {
+        if (!_.isString(subnet))
+          continue;
         const ipSubnets = subnet.split('/');
-        if (ipSubnets.length != 2 && ipSubnets.length != 3) {
+        if (ipSubnets.length != 2) {
           continue;
         }
         const ipAddr = ipSubnets[0];
         const maskLength = ipSubnets[1];
-        if (isNaN(maskLength) || !Number.isInteger(Number(maskLength))) {
+        // the subnet is passed on to ip route as is, so both parts must be exactly an address and a number
+        if (!net.isIP(ipAddr) || !/^\d{1,3}$/.test(maskLength)) {
           continue;
         }
         let maskLenNum = Number(maskLength);
@@ -1094,7 +1113,7 @@ class VPNClient {
     // tunnel is down. It must exist whenever the client is enabled (not only under strictVPN) so that hard route
     // rules actually drop instead of leaking to the default WAN. It is removed only in stop().
     await vpnClientEnforcer.enforceStrictVPN(this.getInterfaceName());
-    const dnsServers = await this._getDNSServers() || [];
+    const dnsServers = await this.getDNSServers();
     const DNSMASQ = require('../dnsmasq/dnsmasq.js');
     const dnsmasq = new DNSMASQ();
     const dnsmasqEntries = [`mark=${rtId}$${VPNClient.getDnsMarkTag(this.profileId)}$*!${Constants.DNS_DEFAULT_WAN_TAG}`];
@@ -1240,7 +1259,7 @@ class VPNClient {
     await iptc.addRule(new Rule('nat').chn('FW_VC_SNAT').oif(intf).jmp('MASQUERADE').opr('-D'));
     await iptc.addRule(new Rule('nat').fam(6).chn('FW_VC_SNAT').oif(intf).jmp('MASQUERADE').opr('-D'));
     await this.loadSettings();
-    const dnsServers = await this._getDNSServers() || [];
+    const dnsServers = await this.getDNSServers();
     if (dnsServers.length > 0) {
       // always attempt to remove dns redirect rule, no matter whether 'routeDNS' in set in settings
       await vpnClientEnforcer.unenforceDNSRedirect(this.getInterfaceName(), dnsServers, VPNClient.getDNSRedirectChainName(this.profileId));
@@ -1413,6 +1432,13 @@ class VPNClient {
     });
   }
 
+  // profileId ends up in interface, ipset and iptables chain names used in commands run as root
+  static isProfileIdValid(profileId) {
+    // the kernel takes at most 15 characters in an interface name
+    const maxLength = 15 - Constants.VC_INTF_PREFIX.length;
+    return _.isString(profileId) && profileId.length <= maxLength && /^[a-zA-Z0-9_]+$/.test(profileId);
+  }
+
   static async profileExists(profileId) {
     const profileIds = await this.listProfileIds();
     return profileIds && profileIds.includes(profileId);
@@ -1474,7 +1500,7 @@ class VPNClient {
       result.rtId = await vpnClientEnforcer.getRtId(this.getInterfaceName());
     })());
     promises.push((async () => {
-      result.dnsServers = await this._getDNSServers() || [];
+      result.dnsServers = await this.getDNSServers();
     })());
     promises.push((async () => {
       result.sessionLog = includeContent ? await this.getLatestSessionLog() : null;
@@ -1617,7 +1643,7 @@ class VPNClient {
   async _runDnsTest() {
     if (!this.settings.routeDNS || !this._isDnsTestSupported())
       return true;
-    const servers = (await this._getDNSServers() || []).filter(server => net.isIPv4(server)).slice(0, 3);
+    const servers = (await this.getDNSServers()).filter(server => net.isIPv4(server)).slice(0, 3);
     if (_.isEmpty(servers))
       return true;
     const domain = this.settings.dnsTestDomain || DEFAULT_DNS_TEST_DOMAIN;
