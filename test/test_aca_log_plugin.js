@@ -27,6 +27,7 @@ const AlarmManager2 = require('../alarm/AlarmManager2.js');
 const Policy = require('../alarm/Policy.js');
 const HostManager = require('../net2/HostManager.js');
 const HostTool = require('../net2/HostTool.js');
+const sysManager = require('../net2/SysManager.js');
 const AcaLogPlugin = require('../sensor/AcaLogPlugin.js');
 const LogReader = require('../util/LogReader.js');
 
@@ -75,6 +76,7 @@ describe('AcaLogPlugin', function () {
     originals.getIdentityOrHost = HostManager.prototype.getIdentityOrHost;
     originals.isRecordingOn = HostTool.prototype.isRecordingOn;
     originals.getMacEntryByIPRecord = HostTool.prototype.getMacEntryByIPRecord;
+    originals.isMyMac = sysManager.isMyMac;
   });
 
   beforeEach(() => {
@@ -133,6 +135,7 @@ describe('AcaLogPlugin', function () {
       };
     };
     HostTool.prototype.isRecordingOn = async () => recordingOn;
+    sysManager.isMyMac = (mac) => mac === FIREWALLA_MAC;
     HostTool.prototype.getMacEntryByIPRecord = async (ip) => {
       for (const mac of Object.keys(DEVICES)) {
         if (DEVICES[mac].ip === ip) {
@@ -155,6 +158,7 @@ describe('AcaLogPlugin', function () {
     HostManager.prototype.getIdentityOrHost = originals.getIdentityOrHost;
     HostTool.prototype.isRecordingOn = originals.isRecordingOn;
     HostTool.prototype.getMacEntryByIPRecord = originals.getMacEntryByIPRecord;
+    sysManager.isMyMac = originals.isMyMac;
   });
 
   describe('default rules', () => {
@@ -482,6 +486,18 @@ describe('AcaLogPlugin', function () {
       await plugin.processLine(tunnelLine);
 
       expect(alarms).to.have.length(0);
+    });
+
+    it('alarms on a finding about the box itself, which is never a monitored device', async () => {
+      recordingOn = false;
+      features.aca_box_egress = true;
+      await plugin.processLine(findingLine(FIREWALLA_MAC, {
+        type: 'box_new_egress', msg: 'the box itself connected to 120.48.56.97:59484 over tcp',
+        dst: '120.48.56.97', dst_p: 59484, proto: 'tcp', evidence: { key: 'tcp/59484/120.48.56.97' },
+      }));
+
+      expect(alarms).to.have.length(1);
+      expect(alarms[0]['p.aca.rule']).to.equal('box_new_egress');
     });
 
     it('skips devices the box does not know', async () => {
