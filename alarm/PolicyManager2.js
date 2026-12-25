@@ -3590,7 +3590,7 @@ class PolicyManager2 {
     }
   }
 
-  async _matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort) {
+  async _matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, ipsetCache) {
     const security = rule.isSecurityBlockPolicy();
 
     // matching remote target
@@ -3622,14 +3622,14 @@ class PolicyManager2 {
           if (!_.isEmpty(rule.tags) || !_.isEmpty(rule.intfs) || !_.isEmpty(rule.scope) || !_.isEmpty(rule.guids) || rule.localPort || rule.remotePort || rule.parentRgId || Number.isInteger(rule.ipttl) || rule.seq !== Constants.RULE_SEQ_REG && !security) { // security block on all devices will use common ipset and iptables rule
             remoteSet4 = Block.getDstSet(rule.pid);
             remoteSet6 = Block.getDstSet6(rule.pid);
-            if (!(this.ipsetCache[remoteSet4] && _.intersection(this.ipsetCache[remoteSet4], remoteIpsToCheck).length > 0) && !(this.ipsetCache[remoteSet6] && _.intersection(this.ipsetCache[remoteSet6], remoteIpsToCheck).length > 0))
+            if (!(ipsetCache[remoteSet4] && _.intersection(ipsetCache[remoteSet4], remoteIpsToCheck).length > 0) && !(ipsetCache[remoteSet6] && _.intersection(ipsetCache[remoteSet6], remoteIpsToCheck).length > 0))
               return false;
           } else {
             remoteSet4 = (security ? 'sec_' : '') + (rule.action === "allow" ? 'allow_' : 'block_') + (rule.direction === "inbound" ? "ib_" : (rule.direction === "outbound" ? "ob_" : "")) + simpleRuleSetMap[rule.type];
             remoteSet6 = remoteSet4 + "6";
             const mappedAddresses = (await domainIPTool.getMappedIPAddresses(rule.target, { blockSet: remoteSet4 })) || [];
             if (!(_.intersection(mappedAddresses, remoteIpsToCheck).length > 0)
-              || !(this.ipsetCache[remoteSet4] && _.intersection(this.ipsetCache[remoteSet4], remoteIpsToCheck).length > 0) && !(this.ipsetCache[remoteSet6] && _.intersection(this.ipsetCache[remoteSet6], remoteIpsToCheck).length > 0)
+              || !(ipsetCache[remoteSet4] && _.intersection(ipsetCache[remoteSet4], remoteIpsToCheck).length > 0) && !(ipsetCache[remoteSet6] && _.intersection(ipsetCache[remoteSet6], remoteIpsToCheck).length > 0)
             )
               return false;
           }
@@ -3664,14 +3664,14 @@ class PolicyManager2 {
           }
           const remoteIPSet4 = categoryUpdater.getIPSetName(target, true);
           const remoteIPSet6 = categoryUpdater.getIPSetNameForIPV6(target, true);
-          if ((this.ipsetCache[remoteIPSet4] && this.ipsetCache[remoteIPSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
-            (this.ipsetCache[remoteIPSet6] && this.ipsetCache[remoteIPSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net))))))
+          if ((ipsetCache[remoteIPSet4] && ipsetCache[remoteIPSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
+            (ipsetCache[remoteIPSet6] && ipsetCache[remoteIPSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net))))))
             return true;
           if (!rule.dnsmasq_only) {
             const remoteDomainSet4 = categoryUpdater.getIPSetName(target, false);
             const remoteDomainSet6 = categoryUpdater.getIPSetNameForIPV6(target, false);
-            if ((this.ipsetCache[remoteDomainSet4] && this.ipsetCache[remoteDomainSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
-              (this.ipsetCache[remoteDomainSet6] && this.ipsetCache[remoteDomainSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net))))))
+            if ((ipsetCache[remoteDomainSet4] && ipsetCache[remoteDomainSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
+              (ipsetCache[remoteDomainSet6] && ipsetCache[remoteDomainSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net))))))
               return true;
           }
 
@@ -3685,10 +3685,10 @@ class PolicyManager2 {
             const netportIpset4 = categoryUpdater.getNetPortIPSetName(target);
             const domainportIpset4 = categoryUpdater.getDomainPortIPSetName(target);
             let elements = [];
-            if (this.ipsetCache[netportIpset4])
-              elements = elements.concat(this.ipsetCache[netportIpset4]);
-            if (this.ipsetCache[domainportIpset4])
-              elements = elements.concat(this.ipsetCache[domainportIpset4]);
+            if (ipsetCache[netportIpset4])
+              elements = elements.concat(ipsetCache[netportIpset4]);
+            if (ipsetCache[domainportIpset4])
+              elements = elements.concat(ipsetCache[domainportIpset4]);
             for (const item of elements) {
               let [net, protoport] = item.split(",");
               if (protoport !== `${protocol}:${remotePort}`) {
@@ -3705,10 +3705,10 @@ class PolicyManager2 {
             const netportIpset6 = categoryUpdater.getNetPortIPSetNameForIPV6(target);
             const domainportIpset6 = categoryUpdater.getDomainPortIPSetNameForIPV6(target);
             elements = [];
-            if (this.ipsetCache[netportIpset6])
-              elements = elements.concat(this.ipsetCache[netportIpset6]);
-            if (this.ipsetCache[domainportIpset6])
-              elements = elements.concat(this.ipsetCache[domainportIpset6]);
+            if (ipsetCache[netportIpset6])
+              elements = elements.concat(ipsetCache[netportIpset6]);
+            if (ipsetCache[domainportIpset6])
+              elements = elements.concat(ipsetCache[domainportIpset6]);
             for (const item of elements) {
               let [net, protoport] = item.split(",");
               if (protoport !== `${protocol}:${remotePort}`) {
@@ -3731,8 +3731,8 @@ class PolicyManager2 {
         for (const target of targets) {
           const remoteSet4 = categoryUpdater.getIPSetName(countryUpdater.getCategory(target));
           const remoteSet6 = categoryUpdater.getIPSetNameForIPV6(countryUpdater.getCategory(target));
-          if ((this.ipsetCache[remoteSet4] && this.ipsetCache[remoteSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
-            (this.ipsetCache[remoteSet6] && this.ipsetCache[remoteSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net)))))
+          if ((ipsetCache[remoteSet4] && ipsetCache[remoteSet4].some(net => remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(new Address4(net))))) ||
+            (ipsetCache[remoteSet6] && ipsetCache[remoteSet6].some(net => remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(new Address6(net)))))
           )
             return true;
         }
@@ -3957,13 +3957,13 @@ class PolicyManager2 {
         for (const subRule of subRules) {
           if (await this._isBypassedFor(subRule, localMac, bypassRules))
             continue;
-          if (await this._matchRemote(subRule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort)) {
+          if (await this._matchRemote(subRule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, this.ipsetCache)) {
             return subRule;
           }
         }
         continue;
       } else {
-        if (!await this._matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort))
+        if (!await this._matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, this.ipsetCache))
           continue;
       }
       // reach here if the rule matches the criteria
