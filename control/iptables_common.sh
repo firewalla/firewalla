@@ -214,6 +214,17 @@ ip6tables_file=${FIREWALLA_HIDDEN}/run/iptables/ip6tables.script
 # ============= filter =============
 filter_file=${FIREWALLA_HIDDEN}/run/iptables/filter
 
+# ACL off exempts local flows both ways, and otherwise only connections the acl off device started.
+# both ends must be local for the local rules: box-wide acl off puts match-all sets in acl_off_set
+acl_off_return_rules() {
+cat << EOF
+-A $1 -m set --match-set acl_off_set src,src -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set src,src -m set ! --match-set monitored_net_set dst,dst -m conntrack --ctdir ORIGINAL -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set ! --match-set monitored_net_set src,src -m conntrack --ctdir REPLY -j RETURN
+EOF
+}
+
 create_filter_table() {
 cat << EOF > "$filter_file"
 -N FW_OUTPUT
@@ -251,9 +262,7 @@ cat << EOF > "$filter_file"
 -A FW_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_DROP)
 # do not generate too many logs for flows from same (srcip, dstip, dstport)
 -A FW_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_RATE_LIMITED_DROP
 -A FW_DROP -j FW_RATE_EXCEEDED_DROP
@@ -265,9 +274,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_DROP)
 -A FW_SEC_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_RATE_LIMITED_DROP
 -A FW_SEC_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -278,9 +285,7 @@ cat << EOF > "$filter_file"
 -A FW_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_TLS_DROP)
 -A FW_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_TLS_RATE_LIMITED_DROP
 -A FW_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -291,9 +296,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_TLS_DROP)
 -A FW_SEC_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_TLS_RATE_LIMITED_DROP
 -A FW_SEC_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
