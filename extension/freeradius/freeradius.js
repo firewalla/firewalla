@@ -661,6 +661,34 @@ class FreeRadius {
     }
   }
 
+  // AD commands of the container CLI (ad-test, ad-join, ad-leave, ad-status). A password goes on stdin,
+  // never into args or logs; the result is the last stdout line, JSON
+  async adCommand(args, input, options = {}, timeout = 120000) {
+    if (!await this._isContainerRunning(options))
+      return { ok: false, error: "freeradius server is not running" };
+    const r = await new Promise((resolve) => {
+      const child = require('child_process').spawn('sudo', ['docker-compose', '-f', `${dockerDir}/docker-compose.yml`, 'exec', '-T', 'freeradius',
+        '/usr/bin/node', '/root/freeradius/freeradius.js', ...args]);
+      let stdout = "", stderr = "";
+      // whole characters only: a group name may be non-ASCII and split across chunks
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      const timer = setTimeout(() => child.kill('SIGKILL'), timeout);
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.stdin.on('error', () => { });
+      child.on('error', (err) => { clearTimeout(timer); resolve({ code: 1, stdout, stderr: err.message }); });
+      child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+      child.stdin.end(input || "");
+    });
+    const last = (text) => String(text).trim().split("\n").pop() || "";
+    let data = null;
+    try { data = JSON.parse(last(r.stdout).replace(/^\[[^\]]*\]\s*/, "")); } catch (err) { }
+    if (r.code === 0 && data) return { ok: true, data };
+    const error = last(r.stderr) || last(r.stdout) || `${args[0]} exited with ${r.code}`;
+    return { ok: false, error: error.replace(/^\[[^\]]*\]\s*(Error:\s*)?/, "") };
+  }
+
   // skip configDir check if force is true
   async saveFile(filepath, content, force = false, mode = 0o644) {
     if (!filepath || typeof filepath !== 'string') {
@@ -1439,7 +1467,7 @@ class FreeRadius {
 
   // redact secret values in a JSON string, values may contain escaped quotes
   mask(jsonStr) {
-    return jsonStr.replace(/"(secret|passwd|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
+    return jsonStr.replace(/"(secret|passwd|password|passhash|psk|private_key_pass)"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1":"*** redacted ***"');
   }
 
   maskLog(jsonStr) {
