@@ -214,14 +214,14 @@ ip6tables_file=${FIREWALLA_HIDDEN}/run/iptables/ip6tables.script
 # ============= filter =============
 filter_file=${FIREWALLA_HIDDEN}/run/iptables/filter
 
-# ACL off exempts local flows both ways, but only connections the device started otherwise,
-# so inbound connections from the internet are still blocked
+# ACL off exempts local flows both ways, and otherwise only connections the acl off device started.
+# both ends must be local for the local rules: box-wide acl off puts match-all sets in acl_off_set
 acl_off_return_rules() {
 cat << EOF
--A $1 -m set --match-set acl_off_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
--A $1 -m set --match-set acl_off_set dst,dst -m set --match-set monitored_net_set src,src -j RETURN
--A $1 -m set --match-set acl_off_set src,src -m conntrack --ctdir ORIGINAL -j RETURN
--A $1 -m set --match-set acl_off_set dst,dst -m conntrack --ctdir REPLY -j RETURN
+-A $1 -m set --match-set acl_off_set src,src -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set src,src -m set ! --match-set monitored_net_set dst,dst -m conntrack --ctdir ORIGINAL -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set ! --match-set monitored_net_set src,src -m conntrack --ctdir REPLY -j RETURN
 EOF
 }
 
