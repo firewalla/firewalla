@@ -208,11 +208,9 @@ dumpEssentialLogs() {
   sudo cp -p /etc/firewalla_release .
 }
 
-mkdir -p $FIREWALLA_TMP
-cd $FIREWALLA_TMP
-rm -r -f techsupport
-mkdir techsupport
-cd techsupport
+mkdir -p "$FIREWALLA_TMP" && cd "$FIREWALLA_TMP" || exit 1
+sudo rm -r -f techsupport
+mkdir techsupport && cd techsupport || exit 1
 sudo dmesg > dmesg.txt
 ifconfig > ifconfig.txt
 ps -ef > ps.txt
@@ -270,7 +268,8 @@ fi
 expandArchives
 dropDebugLogs
 scrubLogs
-sudo chmod a+r *
+# . and not *: chmod -R follows a link named on the command line, out of the staging dir
+sudo chmod -R a+rX .
 cd ..
 tar -zcvf support.tar.gz techsupport
 # some files are owned by root, need to use sudo to remove
