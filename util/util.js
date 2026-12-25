@@ -15,6 +15,7 @@
 'use strict';
 
 const fsp = require('fs').promises
+const net = require('net');
 const { spawn } = require('child_process');
 
 const _ = require('lodash');
@@ -36,6 +37,11 @@ function extend(target) {
     }
   });
   return target;
+}
+
+// node 12 accepts a zone id after '%'
+function isPlainIP(s) {
+  return _.isString(s) && net.isIP(s) !== 0 && !s.includes('%');
 }
 
 function getPreferredName(hostObject) {
@@ -762,6 +768,7 @@ module.exports = {
   getPreferredName,
   delay,
   difference,
+  isPlainIP,
   versionCompare,
   argumentsToString,
   redactLog,

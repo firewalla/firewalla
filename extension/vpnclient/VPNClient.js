@@ -26,6 +26,7 @@ Promise.promisifyAll(fs);
 const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const _ = require('lodash');
 const sclient = require('../../util/redis_manager.js').getSubscriptionClient();
+const { isPlainIP } = require('../../util/util.js');
 const vpnClientEnforcer = require('./VPNClientEnforcer.js');
 const routing = require('../routing/routing.js');
 const { Rule } = require('../../net2/Iptables.js');
@@ -880,14 +881,14 @@ class VPNClient {
   }
 
   // the list can come from an imported config or from the VPN server, and ends up in ip route
-  // arguments and dnsmasq config lines, so keep plain IP addresses only. node 12 accepts a zone
-  // id after '%', which has no meaning for a server behind the tunnel
+  // arguments and dnsmasq config lines, so keep plain IP addresses only: a zone id has no meaning
+  // for a server behind the tunnel
   async getDNSServers() {
     const servers = await this._getDNSServers();
     if (!_.isArray(servers))
       return [];
     return servers.filter((server) => {
-      if (_.isString(server) && net.isIP(server) && !server.includes('%'))
+      if (isPlainIP(server))
         return true;
       if (server !== "" && server != null)
         log.warn(`Ignore invalid DNS server of ${this.profileId}: ${server}`);
