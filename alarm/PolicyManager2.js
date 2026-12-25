@@ -3125,8 +3125,10 @@ class PolicyManager2 {
       const p = matchedPolicies[0]
       // still match allow policy with ip/domain, in other words
       // allow policy on a very specific target is considered as an exception for alarm
-      if (p.action == 'allow' && !['ip', 'remoteIpPort', 'domain', 'dns'].includes(p.type)) {
+      if (p.action == 'allow' && !Policy.ALARM_MUTING_ALLOW_TYPES.includes(p.type)) {
         log.info('ignore matched allow policy:', p.pid, p.action, p.type, p.target)
+        return false
+      } else if (p.isBlockAction() && await this.allowBeforeBlocks(alarm, matchedPolicies, policies, excludePid)) {
         return false
       } else {
         log.info('matched policy:', p.pid, p.action, p.type, p.target)
@@ -3137,6 +3139,38 @@ class PolicyManager2 {
     }
   }
 
+
+  // firecommit#12378: the sort above ranks user, device-type and SSID tag rules as box-wide, but the
+  // box walks such a rule at DEV_G when the device carries the tag itself, before network and
+  // box-wide rules. Returns the matched allow of that kind that the box applies before every block
+  // that may decide the flow, if any. It only turns a mute into a raised alarm, and only on what the
+  // alarm shows, so it can miss such an allow but never mutes an alarm.
+  async allowBeforeBlocks(alarm, matched, active, excludePid) {
+    const prefixes = ['user', 'device', 'ssid'].map(type => Constants.TAG_TYPE_MAP[type].ruleTagPrefix)
+    const allows = matched.filter(p => _.isArray(p.tag) && p.coversAlarmFlow(alarm) && _.isEmpty(p.scope) && _.isEmpty(p.guids) &&
+      !p.parentRgId && p.matchedTags(alarm).some(t => prefixes.some(prefix => t.startsWith(prefix))))
+    if (!allows.length) return null
+    // an allow on the alarm's exact destination mutes it, whichever allow the box applies first
+    if (matched.some(p => p.action === 'allow' && Policy.ALARM_MUTING_ALLOW_TYPES.includes(p.type))) return null
+    const device = await alarm.getDevice()
+    if (!device) return null
+    const ownTags = new Set()
+    for (const type of ['user', 'device', 'ssid'])
+      for (const uid of await device.getTags(type))
+        ownTags.add(`${Constants.TAG_TYPE_MAP[type].ruleTagPrefix}${uid}`)
+    // the blocks that may decide the flow before the allow: the matched ones, any block on the device
+    // itself (it comes before DEV_G whether it matched or not), and one in an earlier band that
+    // match() can't rule out (a type it can't compare with the alarm, or a category that may be a
+    // target list)
+    const unseen = p => !Policy.ALARM_MATCH_TYPES.includes(p.type) || p.type === 'category' && !p.isActiveProtectRule()
+    const blocks = active.filter(p => p.isBlockAction() && (matched.includes(p) ||
+      String(p.pid) !== String(excludePid) && !p.isDisabled() && !p.isExpired() && (p.isBeforeTagsOf(alarm) || unseen(p))))
+    const allow = allows.find(a => a.matchedTags(alarm).some(t => ownTags.has(t)) &&
+      blocks.every(b => b.getSeq() > a.getSeq() || b.getSeq() === a.getSeq() && !b.isBeforeTagsOf(alarm, matched.includes(b))))
+    if (allow)
+      log.info('ignore matched block policy:', matched[0].pid, ', the box applies allow policy', allow.pid, 'first')
+    return allow || null
+  }
 
   // utility functions
   async findPolicy(target, type) {

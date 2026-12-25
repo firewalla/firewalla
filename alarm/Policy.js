@@ -439,6 +439,45 @@ class Policy {
     return !strict || this.direction !== "outbound" || outbound;
   }
 
+  // an allow that enforcement applies to the alarm's flow wherever it lands: no condition the alarm
+  // can't confirm, and no specific target (those mute the alarm anyway)
+  coversAlarmFlow(alarm) {
+    return this.action === 'allow' && !Policy.ALARM_MUTING_ALLOW_TYPES.includes(this.type) &&
+      // an alarm without a direction defaults to outbound, which is not evidence enough here
+      this.matchesDirection(alarm, true) && (this.direction !== 'outbound' || alarm['p.local_is_client'] === '1' ||
+        alarm['p.local_is_client'] === undefined && Policy.LOCAL_CLIENT_ALARM_TYPES.includes(alarm.type)) &&
+      // an internet rule leaves out the local networks, which the alarm can't show reliably
+      !['mac', 'internet'].includes(this.type) &&
+      (!this.localPort || alarm['p.device.port']) && (!this.remotePort || alarm['p.dest.port']) && (!this.protocol || alarm['p.protocol']) &&
+      !this.upnp && !Number.isInteger(this.ipttl) && !this.dnsmasq_only && !this.wanUUID && !this.owanUUID &&
+      !this.origDst && !this.origDport && !this.dscpClass
+  }
+
+  // enforcement places this rule on the alarm's own device (DEV), or somewhere this can't tell.
+  // matched: the rule matched the alarm, so any scope or guids it has is the alarm's device
+  isBeforeTagsOf(alarm, matched = false) {
+    const mac = String(alarm['p.device.mac']).toUpperCase()
+    const guid = alarm['p.device.guid']
+    const target = String(this.target).toUpperCase()
+    return _.isArray(this.scope) && (matched ? !_.isEmpty(this.scope) : this.scope.some(m => String(m).toUpperCase() === mac)) ||
+      _.isArray(this.guids) && (matched ? !_.isEmpty(this.guids) : Boolean(guid) && this.guids.includes(guid)) ||
+      // rules whose target names the device, which _enforce turns into its scope
+      ['mac', 'internet'].includes(this.type) && hostTool.isMacAddress(this.target) && target === mac ||
+      this.type === 'devicePort' && (matched || target.startsWith(mac + ':')) ||
+      this.type === 'device' && (_.isEmpty(this.scope) || target === mac) ||
+      Boolean(this.parentRgId)
+  }
+
+  // the entries of this.tag that cover the alarm's device: its network, or a tag the alarm carries
+  matchedTags(alarm) {
+    return this.tag.filter(t =>
+      _.has(alarm, 'p.intf.id') && t === Policy.INTF_PREFIX + alarm['p.intf.id'] ||
+      Object.values(Constants.TAG_TYPE_MAP).some(config =>
+        _.isArray(alarm[config.alarmIdKey]) && alarm[config.alarmIdKey].some(tid => t === `${config.ruleTagPrefix}${tid}`)
+      )
+    )
+  }
+
   match(alarm) {
     log.debug(`Comparing policy:${this.pid} and alarm:${alarm.aid} ...`)
 
@@ -499,23 +538,9 @@ class Policy {
       return false; // vpn profile not match
     }
 
-    if (
-      this.tag &&
-      _.isArray(this.tag) &&
-      !_.isEmpty(this.tag)) {
-      const intfMatched = this.tag.some(t => _.has(alarm, 'p.intf.id') && t === Policy.INTF_PREFIX + alarm['p.intf.id']);
-      let tagMatched = false;
-      for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-        const config = Constants.TAG_TYPE_MAP[type];
-        if (_.has(alarm, config.alarmIdKey) && _.isArray(alarm[config.alarmIdKey]) &&
-          alarm[config.alarmIdKey].some(tid => this.tag.includes(`${config.ruleTagPrefix}${tid}`))
-        )
-          tagMatched = true;
-      }
-      if (!intfMatched && !tagMatched) {
-        log.debug(`interface/tag doesn't match`)
-        return false; // tag not match
-      }
+    if (_.isArray(this.tag) && !_.isEmpty(this.tag) && _.isEmpty(this.matchedTags(alarm))) {
+      log.debug(`interface/tag doesn't match`)
+      return false; // tag not match
     }
 
     // a rule on a port or protocol covers only an alarm known to be on it; most Zeek notices carry neither
@@ -544,7 +569,7 @@ class Policy {
       return false
     }
 
-    // for each policy type
+    // for each policy type; keep Policy.ALARM_MATCH_TYPES in step with these cases
     switch (this.type) {
       case "ip":
         if (alarm['p.dest.ip']) {
@@ -888,6 +913,17 @@ class Policy {
 // a devicePort target is "<mac>:<port>:<protocol>", and enforcement takes the part before the
 // port as the device, after the constructor has filtered scope
 Policy.ID_TARGET_TYPES = ["tag", "network", "category", "country", "devicePort"];
+
+// an allow on one of these specific targets still mutes a matching alarm: the user allowed exactly
+// that destination
+Policy.ALARM_MUTING_ALLOW_TYPES = ["ip", "remoteIpPort", "domain", "dns"];
+
+// the rule types match() compares with an alarm; a rule of any other type never matches one
+Policy.ALARM_MATCH_TYPES = ["ip", "net", "dns", "domain", "mac", "category", "devicePort", "remotePort", "country"];
+
+// FlowMonitor builds these alarms only from flows the local device started (checkAlarmThreshold),
+// without saying so in p.local_is_client
+Policy.LOCAL_CLIENT_ALARM_TYPES = ["ALARM_GAME", "ALARM_VIDEO", "ALARM_PORN", "ALARM_VPN"];
 
 // what a rule may override in the disturbance parameters, i.e. what PolicyDisturbManager's own
 // defaults hold. anything else would be overriding a rule field instead
