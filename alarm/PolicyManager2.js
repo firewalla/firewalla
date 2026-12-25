@@ -1553,9 +1553,7 @@ class PolicyManager2 {
         break;
       case "mac":
       case "internet":
-        if (target && ht.isMacAddress(target)) {
-          commonOptions.scope = [target];
-        }
+        commonOptions.scope = bypassPolicy.getDeviceScope();
         needBypassIptables = true;
         break;
       case "dns":
@@ -1920,11 +1918,7 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        // target: "TAG" is a placeholder for various rules from App
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
@@ -2692,10 +2686,7 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
@@ -3800,7 +3791,7 @@ class PolicyManager2 {
         case "mac":
         case "internet":
           if (ht.isMacAddress(target)) {
-            rule.scope = [target];
+            rule.scope = rule.getDeviceScope();
             rule.rank = 0;
           }
           break;

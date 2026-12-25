@@ -172,6 +172,11 @@ class Policy {
     this.timestamp = this.timestamp || new Date() / 1000;
   }
 
+  // legacy mac rules from the app carry the device in target, "TAG" there is a placeholder
+  getDeviceScope() {
+    return hostTool.isMacAddress(this.target) ? [this.target] : this.scope;
+  }
+
   isSchedulingPolicy() {
     return this.expire || this.expireTs || this.cronTime;
   }
