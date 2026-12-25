@@ -1522,6 +1522,13 @@ module.exports = class HostManager extends Monitorable {
     json.guardians = result;
   }
 
+  // always set, null included: the key tells MSP this firmware supports the socket.io secret; never the secret
+  async guardianSioSidForInit(json) {
+    const Guardian = require('../sensor/Guardian.js');
+    const sioSecret = await new Guardian("default", {}, false).getSioSecret();
+    json.guardianSioSid = sioSecret ? sioSecret.sid : null;
+  }
+
   async getDataUsagePlan() {
     const data = await rclient.getAsync(Constants.REDIS_KEY_DATA_PLAN_SETTINGS);
 
@@ -1829,6 +1836,7 @@ module.exports = class HostManager extends Monitorable {
       this.getGuessedRouters(json),
       this.getGuardian(json),
       this.getGuardians(json),
+      this.guardianSioSidForInit(json),
       this.getMspData(json),
       this.monthlyDataUsageForInit(json),
       this.networkConfig(json),
