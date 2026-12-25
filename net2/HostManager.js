@@ -1617,6 +1617,10 @@ module.exports = class HostManager extends Monitorable {
           config.interface.wlan[key] = temp;
         }
       }
+      for (const asset of Object.values(_.get(config, ['apc', 'assets']) || {}))
+        for (const section of ['sysConfig', 'switchSysConfig'])
+          for (const field of ['seq', 'magicTelnet', 'magicDebug'])
+            _.unset(asset, [section, field]);
     }
     json.networkConfig = config;
   }
