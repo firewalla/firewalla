@@ -101,7 +101,7 @@ const ipset = require('../net2/Ipset.js');
 const blockControl = require('../control/BlockControl.js');
 const _ = require('lodash');
 
-const { delay, isSameOrSubDomain, batchKeyExists, isDomainTargetValid } = require('../util/util.js');
+const { delay, isSameOrSubDomain, batchKeyExists, isDomainTargetValid, isIpInSubnet } = require('../util/util.js');
 const validator = require('validator');
 const iptool = require('ip');
 const util = require('util');
@@ -3601,17 +3601,10 @@ class PolicyManager2 {
         break;
       }
       case "net": {
-        const net4 = new Address4(rule.target);
-        const net6 = new Address6(rule.target);
-        if (net4.isValid()) {
-          if (!remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(net4)))
-            return false;
-        } else {
-          if (net6.isValid()) {
-            if (!remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(net6)))
-              return false;
-          }
-        }
+        // a target that is no subnet is left unchecked, as it always was
+        if ((new Address4(rule.target).isValid() || new Address6(rule.target).isValid())
+          && !remoteIpsToCheck.some(ip => isIpInSubnet(ip, rule.target)))
+          return false;
         break;
       }
       case "domain":

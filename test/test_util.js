@@ -18,7 +18,7 @@
 let chai = require('chai');
 let expect = chai.expect;
 
-const { versionCompare, difference } = require('../util/util.js');
+const { versionCompare, difference, isIpInSubnet } = require('../util/util.js');
 
 describe('Test difference', () => {
     it('should compare the different keys', () => {
@@ -75,5 +75,25 @@ describe('Test versionCompare', () => {
         expect(versionCompare("1.71-18", "1.71")).to.be.false;
         expect(versionCompare("1.71", "1.71-41")).to.be.false;
         expect(versionCompare("4.15.0-70-generic", "4.15.0")).to.be.false;
+    });
+});
+
+describe('Test isIpInSubnet', () => {
+    it('matches by address family', () => {
+        expect(isIpInSubnet('2001:db8:1::5', '2001:db8:1::/48')).to.be.true;
+        expect(isIpInSubnet('2001:dead::1', '2001:db8:1::/48')).to.be.false;
+        expect(isIpInSubnet('2607:f8b0:4004:c1b::64', '2a03:2880::/29')).to.be.false;
+        expect(isIpInSubnet('10.1.2.3', '10.0.0.0/8')).to.be.true;
+        expect(isIpInSubnet('11.1.2.3', '10.0.0.0/8')).to.be.false;
+        expect(isIpInSubnet('2001:db8::1', '10.0.0.0/8')).to.be.false;
+        expect(isIpInSubnet('32.1.13.184', '2001:db8::/32')).to.be.false;
+    });
+
+    it('treats a bare address as a host route and rejects invalid input', () => {
+        expect(isIpInSubnet('192.0.2.1', '192.0.2.1')).to.be.true;
+        expect(isIpInSubnet('192.0.2.2', '192.0.2.1')).to.be.false;
+        expect(isIpInSubnet('192.0.2.1', 'not-a-subnet')).to.be.false;
+        expect(isIpInSubnet('not-an-ip', '10.0.0.0/8')).to.be.false;
+        expect(isIpInSubnet(undefined, '10.0.0.0/8')).to.be.false;
     });
 });
