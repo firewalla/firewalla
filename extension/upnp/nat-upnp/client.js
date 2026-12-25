@@ -192,6 +192,7 @@ Client.prototype.externalIp = function externalIp(callback) {
 };
 
 Client.prototype.findGateway = function findGateway(callback) {
+  var self = this;
   var timeout;
   var timeouted = false;
   var p = this.ssdp.search(
@@ -211,7 +212,7 @@ Client.prototype.findGateway = function findGateway(callback) {
 
     // Create gateway
     if (info.location)
-      callback(null, nat.device.create(info.location), address);
+      callback(null, nat.device.create(info.location, self.ssdp.listenAddr), address);
   });
 };
 
