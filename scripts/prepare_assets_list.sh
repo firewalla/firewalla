@@ -14,7 +14,7 @@ rm -f $ASSETSD_PATH/*
 
 RELEASE_HASH=$(cat /etc/firewalla_release | grep HASH | cut -d: -f2 | xargs echo -n)
 
-OS_VERSION=u$(lsb_release -r | cut -f2 | cut -d'.' -f1)
+OS_VERSION=u$(get_os_major_version)
 
  awk '{print $0}' "${FW_PLATFORM_DIR}/all/files/assets.lst" > "${ASSETSD_PATH}/00_assets.lst"
 
