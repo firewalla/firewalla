@@ -32,8 +32,9 @@ const fc = require('../net2/config.js')
 const pairedMaxHistoryEntry = fc.getConfig().pairedDeviceMaxHistory || 100;
 // event types whose notification is on until the app explicitly turns it off, same as alarms
 const DEFAULT_ON_EVENT_TYPES = ["phone_paired", "weak_password_scan_start", "weak_password_scan_complete"];
-// "get" requests that change something, or let a phone join
-const CHANGING_GETS = ["vpnreset", "shadowsocksResetConfig", "generateRSAPublicKey", "pairingPayload"];
+// These are sent as "get" but change something (or let a new phone pair),
+// so they need a signature like "set" and "cmd" do. Add any new one here.
+const GETS_THAT_NEED_SIGNATURE = ["vpnreset", "shadowsocksResetConfig", "generateRSAPublicKey", "pairingPayload"];
 const URL = require("url");
 const bone = require("../lib/Bone");
 
@@ -4321,7 +4322,7 @@ class netBot extends ControllerBot {
     const { item, value, embeddedOps } = data || {};
     switch (mtype) {
       case "init": return _.some(embeddedOps, op => this.isChange({ mtype: "get", data: op }));
-      case "get": return CHANGING_GETS.includes(String(item)); // extensions are looked up by it as a string
+      case "get": return GETS_THAT_NEED_SIGNATURE.includes(String(item)); // extensions are looked up by it as a string
       case "cmd":
         if (item === "batchAction") return _.some(value, op => this.isChange(op));
         return item !== "ping" && !this.ignoreRecordTracelog(data);
