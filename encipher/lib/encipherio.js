@@ -33,6 +33,7 @@ const config = require('../../net2/config.js');
 const fConfig = require('../../net2/config.js').getConfig();
 const { delay } = require('../../util/util.js')
 const { rrWithErrHandling } = require('../../util/requestWrapper.js')
+const { encodeFields } = require('../../util/signedMessage.js')
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 // const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const era = require('../../event/EventRequestApi.js')
@@ -266,26 +267,18 @@ let legoEptCloud = class {
   // the assertion fields that prove possession of the private key
   async signLogin() {
     const { nonce } = await this.loginRequest('/login/challenge', {})
-    const version = Buffer.alloc(8)
-    version[7] = LOGIN_SIG_VERSION
     // not from the file: early node 12 releases saved it as pkcs1
     const publicKeyDer = this.myPublicKey.export({type:'spki', format:'der'})
 
     const sign = crypto.createSign('RSA-SHA256')
-    for (const field of [
+    sign.update(encodeFields([
       'fw-ept-login',
-      version,
+      LOGIN_SIG_VERSION,
       this.endpoint.split('/').pop(),
       this.appId,
       crypto.createHash('sha256').update(publicKeyDer).digest(),
       Buffer.from(nonce, 'base64'),
-    ]) {
-      const bytes = Buffer.from(field)
-      const length = Buffer.alloc(4)
-      length.writeUInt32BE(bytes.length, 0)
-      sign.update(length)
-      sign.update(bytes)
-    }
+    ]))
     return { sigVersion: LOGIN_SIG_VERSION, nonce, signature: sign.sign(this.myprivkeyfile, 'base64') }
   }
 
