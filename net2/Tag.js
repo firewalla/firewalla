@@ -232,8 +232,8 @@ class Tag extends Monitorable {
     await Ipset.destroy(Tag.getTagDeviceIPSetName(this.o.uid, 4));
     await Ipset.destroy(Tag.getTagDeviceIPSetName(this.o.uid, 6));
     // delete related dnsmasq config files
-    // tag_<uid>.conf is the group-group entry written in tags(), the rest is tag_<uid>_<feature>.conf
-    await exec(`sudo rm -f ${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}.conf ${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}_*`).catch((err) => {}); // delete files in global effective directory
+    // tag_<uid>_<policyKey>.conf are the group-group entries written in tags(), the rest are feature and member files
+    await exec(`sudo rm -f ${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}_*`).catch((err) => {}); // delete files in global effective directory
     await exec(`sudo rm -f ${f.getUserConfigFolder()}/dnsmasq/*/tag_${this.o.uid}_*`).catch((err) => {}); // delete files in network-wise effective directories
     dnsmasq.scheduleRestartDNSService();
     await this.fwapcDeleteGroup().catch((err) => {});
@@ -317,7 +317,9 @@ class Tag extends Monitorable {
         await Tag.removeDeviceMember(removedTag, Tag.getDeviceMemberSets(this.o.uid));
       }
     }
-    await fs.unlinkAsync(`${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}.conf`).catch((err) => {});
+    // one file per tag type, so applying one type leaves the membership of the others in place
+    const groupFile = `${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}_${policyKey}.conf`;
+    await fs.unlinkAsync(groupFile).catch((err) => {});
     // filter updated tags in case some tag is already deleted from system
     const updatedTags = [];
     for (let uid of tags) {
@@ -329,7 +331,7 @@ class Tag extends Monitorable {
       }
     }
     if (!_.isEmpty(updatedTags))
-      await dnsmasq.writeConfig(`${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}.conf`, `group-group=@${this.o.uid}${updatedTags.map(t => `@${t}`)}`);
+      await dnsmasq.writeConfig(groupFile, updatedTags.map(t => `group-group=@${this.o.uid}@${t}`));
     dnsmasq.scheduleRestartDNSService();
     this[`_${policyKey}`] = updatedTags;
     await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
