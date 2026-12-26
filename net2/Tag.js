@@ -57,7 +57,8 @@ const RESET_POLICY_KEYS = [
   Constants.POLICY_KEY_ISOLATION, // filter rules on tag device set, group config in fwapc
   "adblock", // dnsmasq config, tls rules on tag ipsets
   "family", "safeSearch", "doh", "unbound", // dnsmasq config
-  "device_service_scan" // per-tag setting kept in the scan sensor
+  "device_service_scan", // per-tag setting kept in the scan sensor
+  "aclTimer", "qosTimer" // a pending timer would write this tag's policy again, or a later tag's of the same uid
 ];
 
 
@@ -184,7 +185,9 @@ class Tag extends Monitorable {
     const defaultPolicy = this.constructor.defaultPolicy();
     const policy = {};
     await this.loadPolicyAsync();
-    for (const key of Object.keys(this.policy)) {
+    // the keys applied as well as the stored ones, so a policy still in effect is reset even if the stored policy
+    // no longer has it, otherwise its rules keep this tag's ipsets referenced past destroyEnv()
+    for (const key of _.union(Object.keys(this.policy), Object.keys(this.oper || {}))) {
       if (key === "freeradius_server") {
         // radius server is not enforced in PolicyManager, reset its config directly
         const frs = require('../sensor/SensorLoader.js').getSensor('FreeRadiusSensor');
@@ -218,7 +221,9 @@ class Tag extends Monitorable {
 
     for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
       const policyKey = Constants.TAG_TYPE_MAP[type].policyKey;
-      const parentUids = (this.policy && this.policy[policyKey]) || [];
+      // the membership tags() applied as well as the stored one, so a parent is detached even if the stored policy
+      // no longer names it, otherwise this tag's sets stay in it and a tag created again with this uid joins it
+      const parentUids = _.uniq([ ...this[`_${policyKey}`] || [], ...(this.policy && this.policy[policyKey]) || [] ].map(String));
       for (const parentUid of parentUids) {
         await Tag.removeDeviceMember(parentUid, Tag.getDeviceMemberSets(this.o.uid));
       }
@@ -231,6 +236,8 @@ class Tag extends Monitorable {
     await Ipset.destroy(Tag.getTagDeviceMacSetName(this.o.uid));
     await Ipset.destroy(Tag.getTagDeviceIPSetName(this.o.uid, 4));
     await Ipset.destroy(Tag.getTagDeviceIPSetName(this.o.uid, 6));
+    // a tag created again with this uid (HA config sync keeps uids) must get its ipsets back
+    delete envCreatedMap[this.o.uid];
     // delete related dnsmasq config files
     // tag_<uid>_<policyKey>.conf are the group-group entries written in tags(), the rest are feature and member files
     await exec(`sudo rm -f ${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}_*`).catch((err) => {}); // delete files in global effective directory
