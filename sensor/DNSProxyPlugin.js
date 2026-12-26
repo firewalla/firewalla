@@ -342,6 +342,8 @@ class DNSProxyPlugin extends Sensor {
       });
     } else {
       log.info('not strict mode, disable dnsmasq config');
+      // stop refreshing the parts strict mode loaded, as globalOff does
+      await this.disableCaches();
       this.disableDnsmasqConfig();
     }
     // always reschedule dnsmasq restarts when bf data is updated. A reload is not enough when the
@@ -390,17 +392,23 @@ class DNSProxyPlugin extends Sensor {
     await this.applyDnsProxy();
   }
 
-  async globalOff() {
-    this.state = false;
-    // this channel is also used by CategoryExaminerPlugin.js, unsubscribe here will break functions there
-    // sclient.unsubscribe(BF_SERVER_MATCH);
-
-    for (const [key, bfInfo] of this.bfInfoMap) {
+  // every part strict mode registered, including one whose first download failed and so never loaded
+  async disableCaches() {
+    const parts = new Set([ ...this.bfInfoMap.keys(), ...(categoryUpdater.getCategoryBfParts(this.targetListKey) || []) ]);
+    for (const key of parts) {
       const hashsetName = `bf:app.${key}`;
       await cc.disableCache(hashsetName).catch((err) => {
         log.error("Failed to disable cache for", key, "err:", err);
       });
     }
+  }
+
+  async globalOff() {
+    this.state = false;
+    // this channel is also used by CategoryExaminerPlugin.js, unsubscribe here will break functions there
+    // sclient.unsubscribe(BF_SERVER_MATCH);
+
+    await this.disableCaches();
 
     await this.disableDnsmasqConfig();
     dnsmasq.scheduleRestartDNSService();
