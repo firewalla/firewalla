@@ -48,6 +48,9 @@ module.exports = {
 
   REDIS_KEY_EID_REVOKE_SET: "sys:ept:members:revoked",
   REDIS_KEY_EPT_MEMBER_EMAILS: "sys:ept:memberEmails",
+  REDIS_KEY_EPT_MEMBERS_SIGNED: "sys:ept:members:signed", // eids that have signed a message
+  REDIS_KEY_EPT_MSG_ID_PREFIX: "sys:ept:msgid:", // ids of signed messages, against repeats
+  REDIS_KEY_EPT_UNSIGNED_COUNT: "sys:ept:unsignedCommands",
   REDIS_KEY_EPT_PAIRED_PENDING: "sys:ept:pairedPending",
   REDIS_KEY_GROUP_NAME: "groupName",
   REDIS_KEY_DDNS_UPDATE: "ddns:update",

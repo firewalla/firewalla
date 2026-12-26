@@ -1293,6 +1293,7 @@ module.exports = class HostManager extends Monitorable {
       this.addMsp2CheckIn(json),
       this.basicDataForInit(json, {}),
       this.kernelCrashInfoForInit(json),
+      rclient.hgetallAsync(Constants.REDIS_KEY_EPT_UNSIGNED_COUNT).then(res => json.unsignedCommands = res || {}),
     ]
 
     await Promise.all(requiredPromises);
