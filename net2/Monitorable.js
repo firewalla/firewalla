@@ -298,7 +298,13 @@ class Monitorable {
       doh: { state: false },
       isolation: { external: false, internal: false },
       extraTimeLimit: { mode: 'off', autoApproveLimit: 0 },
-      monitor: true
+      monitor: true,
+      qos: { state: true }, // qos false leaves the target out of QoS, HostManager overrides it
+      ssidTags: [],
+      qosTimer: {}, // {} clears a pending timer
+      aclTimer: {},
+      network_monitor: { state: false }, // a missing state means on
+      newDeviceTag: { state: false },
     }
   }
 

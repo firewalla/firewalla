@@ -52,6 +52,7 @@ class Identity extends Monitorable {
 
   static metaFieldsJson = [ 'activities' ]
 
+
   static isAddressInRedis() {
     // set this to false if address will not change dynamically, this can save CPU usage on redis
     return true;

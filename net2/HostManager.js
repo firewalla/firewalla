@@ -2655,10 +2655,21 @@ module.exports = class HostManager extends Monitorable {
   _getPolicyKey() { return 'policy:system' }
 
   static defaultPolicy() {
-    return Object.assign(super.defaultPolicy(), {
+    const policy = Object.assign(super.defaultPolicy(), {
       qos: {state: false},
       ntp_redirect: { state: false },
+      basic_suricata: { ruleSets: [] },
+      msp_suricata: { ruleSets: [] },
+      dns_proxy: {},
+      ddns: {},
+      nse_scan: { state: false },
+      internet_speedtest: {},
+      apiInterface: { state: false }, // FireApi listens on the monitoring interfaces
+      device_service_scan: true, // DeviceServiceScanSensor scans when the system key is missing
     })
+    // no value stops a scheduled scan: any valid cron starts a job, and InternalScanSensor rolls back one without
+    delete policy.weak_password_scan;
+    return policy;
   }
 
   async setPolicyAsync(name, policy, syncToMsp = false) {

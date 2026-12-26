@@ -63,6 +63,12 @@ const RESET_POLICY_KEYS = [
 
 
 class Tag extends Monitorable {
+  static defaultPolicy() {
+    return Object.assign(super.defaultPolicy(), {
+      [Constants.POLICY_KEY_SSID_PSK]: {}, // any value clears the group's ssid config in fwapc
+    })
+  }
+
   static metaFieldsNumber = ["createTs"];
 
   constructor(o) {
