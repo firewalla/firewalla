@@ -165,7 +165,18 @@ class VirtWanGroup {
     });
   }
 
+  // one refresh at a time per group: refreshes started by events close together (two members stopped by one
+  // policy apply) could otherwise finish out of order and leave the state an earlier one read
   async refreshRT() {
+    await lock.acquire(`VWG_REFRESH_RT_${this.uuid}`, () => this._refreshRT());
+  }
+
+  async _refreshRT() {
+    // queued behind the teardown of this group, it would create its routing table and dnsmasq config again
+    if (this._destroyed) {
+      log.info(`Virtual wan group ${this.uuid} is removed, skip refreshing its routing table`);
+      return;
+    }
     await routing.flushRoutingTable(this._getRTName()).catch((err) => { });
     // Unreachable default (lowest priority) drops VWG-marked traffic when no member is up. Added regardless of
     // strictVPN so a hard (Static) PBR rule keeps blocking on disconnect instead of leaking to the default WAN.
@@ -671,8 +682,14 @@ class VirtWanGroup {
     await routing.createPolicyRoutingRule("all", null, this._getRTName(), 6000, `${rtId}/${routing.MASK_VC}`, 6);
   }
 
-  // this function is invoked when the virtual wan group is removed
+  // this function is invoked when the virtual wan group is removed. under the refresh lock, after a refresh that is
+  // running, and every refresh queued for this instance then finds it destroyed
   async destroyEnv() {
+    this._destroyed = true;
+    await lock.acquire(`VWG_REFRESH_RT_${this.uuid}`, () => this._destroyEnv());
+  }
+
+  async _destroyEnv() {
     await VirtWanGroup.ensureCreateEnforcementEnv(this.uuid);
     const rtId = await routing.createCustomizedRoutingTable(this._getRTName(), routing.RT_TYPE_VC);
     if (!rtId)

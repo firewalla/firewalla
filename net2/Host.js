@@ -1167,6 +1167,11 @@ class Host extends Monitorable {
       else
         policy[key] = this.policy[key];
     }
+    // a key still applied and gone from redis (removed before the debounced apply ran) is reset too
+    for (const key of Object.keys(this.oper || {})) {
+      if (!this.policy.hasOwnProperty(key) && defaultPolicy.hasOwnProperty(key))
+        policy[key] = defaultPolicy[key];
+    }
     const policyManager = require('./PolicyManager.js');
     await policyManager.execute(this, this.o.ipv4Addr, policy);
 

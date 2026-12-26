@@ -264,13 +264,11 @@ class PolicyManager {
     }
     let needUpdate = false;
     let needRestart = false;
-    if (config.secondaryDnsServers && Array.isArray(config.secondaryDnsServers)) {
-      dnsmasq.setInterfaceNameServers("secondary", config.secondaryDnsServers);
-      needUpdate = true;
-    }
-    if (config.alternativeDnsServers && Array.isArray(config.alternativeDnsServers)) {
-      dnsmasq.setInterfaceNameServers("alternative", config.alternativeDnsServers);
-      needUpdate = true;
+    for (const [field, servers] of Object.entries(host.constructor.dnsServerFields())) {
+      if (Array.isArray(config[field])) {
+        dnsmasq.setInterfaceNameServers(servers, config[field]);
+        needUpdate = true;
+      }
     }
     if (config.secondaryDhcpRange) {
       dnsmasq.setDhcpRange("secondary", config.secondaryDhcpRange.begin, config.secondaryDhcpRange.end);
@@ -368,12 +366,17 @@ class PolicyManager {
 
   }
 
-  async execute(target, ip, policy) {
+  // full: policy is the target's whole policy, so a key applied before and missing now was removed
+  async execute(target, ip, policy, { full = false } = {}) {
     // `target.oper` is this function's own cache of what it last applied, keyed by policy name, so an
     // unchanged policy is not re-applied on every round.
     if (target.oper == null) {
       target.oper = {};
     }
+    // a key reconciledPolicy extended is recorded as the policy holds it, the addition is applied once
+    const heldKeys = new Set(Object.keys(policy || {}));
+    const recordAs = full && policy ? this._resetRemovedPolicies(target, policy) : new Map();
+    const removedKeys = new Set(Object.keys(policy || {}).filter(k => !heldKeys.has(k)));
 
     if (policy == null || Object.keys(policy).length == 0) {
       log.debug("Execute:NoPolicy", target.constructor.name, ip, policy);
@@ -398,7 +401,10 @@ class PolicyManager {
     const policyKeys = Object.keys(policy);
 
     const invalidPolicyKeys = new Set();
-    const tagPolicyKeys = Object.keys(Constants.TAG_TYPE_MAP).map(type => Constants.TAG_TYPE_MAP[type].policyKey);
+    // a removed tag type key is undone before the others: a parent uid moved to another key (a group retyped as
+    // a user) would otherwise lose the uid-keyed membership the new key just added
+    const tagPolicyKeys = _.sortBy(Object.keys(Constants.TAG_TYPE_MAP).map(type => Constants.TAG_TYPE_MAP[type].policyKey),
+      key => removedKeys.has(key) ? 0 : 1);
     // vpnClient and tag policy enforcement may affect OSI verification, so they should be applied first, check OSIPlugin.js for more details.
     const prioritizedPolicyKeys = ["vpnClient", ...tagPolicyKeys, "dnsmasq", "acl", "aclTimer"].filter(p => policyKeys.includes(p));
     const otherPolicyKeys = policyKeys.filter(p => !prioritizedPolicyKeys.includes(p));
@@ -487,7 +493,7 @@ class PolicyManager {
       // reached only when the handler above did not throw. dnsmasq is excluded because it has not
       // run yet -- it is applied after this loop and records its own entry there
       if (p !== "dnsmasq") {
-        target.oper[p] = policy[p]; // use original policy data instead of the possible-changed clone
+        target.oper[p] = recordAs.has(p) ? recordAs.get(p) : policy[p]; // use original policy data instead of the possible-changed clone
       }
 
     } catch (err) {
@@ -505,7 +511,7 @@ class PolicyManager {
         // do nothing
       } else {
         await this.dnsmasq(target, policy["dnsmasq"]);
-        target.oper["dnsmasq"] = policy["dnsmasq"];
+        target.oper["dnsmasq"] = recordAs.has("dnsmasq") ? recordAs.get("dnsmasq") : policy["dnsmasq"];
       }
     }
 
@@ -524,6 +530,42 @@ class PolicyManager {
         message: ""
       });
     }
+  }
+
+  // applying a policy acts only on the keys it holds, so a removed key would stay in effect, and a handler that
+  // acts only on what its value names (system vpnClient) would leave the rest; reconciledPolicy adds that. a key in oper and
+  // missing from the policy gets the value that undoes it (removedPolicy, the default); one with none is
+  // forgotten and stays in effect, as before. keys execute fills in itself are left to it. oper is cleared to
+  // force a re-apply (network rebuild, spoof mode), a key removed in that window is not reset
+  // returns the policy value of each key it extended
+  _resetRemovedPolicies(target, policy) {
+    const recordAs = new Map();
+    const cls = target.constructor;
+    const selfFilled = ['monitor', 'ipAllocation'];
+    if (cls.name === 'HostManager')
+      selfFilled.push('qos');
+    for (const key of Object.keys(target.oper)) {
+      if (selfFilled.includes(key))
+        continue;
+      if (key in policy) {
+        const value = typeof cls.reconciledPolicy === 'function' ? cls.reconciledPolicy(key, policy[key], target.oper[key]) : policy[key];
+        if (value !== policy[key]) {
+          log.info(`Policy ${key} of ${cls.name} ${target.getUniqueId()} no longer holds part of what was applied, undoing it`);
+          recordAs.set(key, policy[key]);
+          policy[key] = value;
+        }
+        continue;
+      }
+      const value = typeof cls.removedPolicy === 'function' ? cls.removedPolicy(key, target.oper[key]) : undefined;
+      if (value === undefined) {
+        log.info(`Policy ${key} is removed from ${cls.name} ${target.getUniqueId()}, it has no default to apply`);
+        delete target.oper[key];
+      } else if (!_.isEqual(target.oper[key], value)) { // equal: reset in an earlier round
+        log.info(`Policy ${key} is removed from ${cls.name} ${target.getUniqueId()}, applying its default`);
+        policy[key] = value;
+      }
+    }
+    return recordAs;
   }
 
   async prepareOsiIpset() {

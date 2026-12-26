@@ -281,6 +281,18 @@ class Monitorable {
     return obj
   }
 
+  // the value that undoes a key applied before and removed from the policy since, undefined when none does.
+  // applied is the value applied last
+  static removedPolicy(key, applied) {
+    return this.defaultPolicy()[key];
+  }
+
+  // the value to apply for a key the policy holds, given the value applied last: value itself unless applying
+  // it alone would leave part of the last one in effect
+  static reconciledPolicy(key, value, applied) {
+    return value;
+  }
+
   static defaultPolicy() {
     return {
       tags: [],
@@ -383,7 +395,7 @@ class Monitorable {
       await this.loadPolicyAsync();
       const policy = JSON.parse(JSON.stringify(this.policy));
       const pm = require('./PolicyManager.js');
-      await pm.execute(this, this.getUniqueId(), policy);
+      await pm.execute(this, this.getUniqueId(), policy, { full: true });
       this.init = true
     }).catch((err) => {
       log.error('Failed to apply policy', this.getGUID(), this.policy, err);
