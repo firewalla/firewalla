@@ -32,6 +32,9 @@ const fc = require('../net2/config.js')
 const pairedMaxHistoryEntry = fc.getConfig().pairedDeviceMaxHistory || 100;
 // event types whose notification is on until the app explicitly turns it off, same as alarms
 const DEFAULT_ON_EVENT_TYPES = ["phone_paired", "weak_password_scan_start", "weak_password_scan_complete"];
+// These are sent as "get" but change something (or let a new phone pair),
+// so they need a signature like "set" and "cmd" do. Add any new one here.
+const GETS_THAT_NEED_SIGNATURE = ["vpnreset", "shadowsocksResetConfig", "generateRSAPublicKey", "pairingPayload"];
 const URL = require("url");
 const bone = require("../lib/Bone");
 
@@ -4314,6 +4317,39 @@ class netBot extends ControllerBot {
     return result;
   }
 
+  // whether a request changes something, reads stay open to apps that don't sign
+  isChange({ mtype, data }) {
+    const { item, value, embeddedOps } = data || {};
+    switch (mtype) {
+      case "init": return _.some(embeddedOps, op => this.isChange({ mtype: "get", data: op }));
+      case "get": return GETS_THAT_NEED_SIGNATURE.includes(String(item)); // extensions are looked up by it as a string
+      case "cmd":
+        if (item === "batchAction") return _.some(value, op => this.isChange(op));
+        return item !== "ping" && !this.ignoreRecordTracelog(data);
+      default: return true;
+    }
+  }
+
+  // The error to refuse a command with, or null. Only messages that came in encrypted have
+  // a signature, callers on the box itself don't.
+  async checkSignature(rawmsg) {
+    const { signature } = rawmsg;
+    if (!signature || signature.checked) return null;
+    if (signature.eid) return this.eptcloud.refuseOldOrRepeated(signature);
+    if (signature.err) return signature.err;
+
+    const eid = _.get(rawmsg, 'message.appInfo.eid');
+    const signedBefore = Boolean(eid && await rclient.sismemberAsync(Constants.REDIS_KEY_EPT_MEMBERS_SIGNED, eid));
+    await rclient.hincrbyAsync(Constants.REDIS_KEY_EPT_UNSIGNED_COUNT, signedBefore ? "signedBefore" : "neverSigned", 1);
+
+    // 1: refuse those of members that have signed before, 2: refuse all.
+    // only the cloud sets this, so not from the merged config
+    const mode = _.get(await fc.getCloudConfig(), 'signedCommandMode', 0);
+    if (mode >= 2 || mode == 1 && signedBefore)
+      return { code: 403, errID: "ERR_SIGNATURE_REQUIRED", msg: "Please update the Firewalla app to continue." };
+    return null;
+  }
+
   async msgHandlerAsync(gid, rawmsg, from = 'app') {
     // msgHandlerAsync is direct callback mode
     // will return value directly, not send to cloud
@@ -4394,6 +4430,19 @@ class netBot extends ControllerBot {
 
         msg.appInfo = appInfo;
         if (rawmsg.message.obj.type === "jsonmsg") {
+          const isChange = this.isChange(msg);
+          if (isChange) {
+            const refused = await this.checkSignature(rawmsg);
+            if (refused) {
+              log.warn('refused', mtype, item, 'from eid', eid, refused.errID);
+              // the cloud can deliver a message twice, and this must not overtake the answer to the first
+              if (cloudOptions && refused.errID === "ERR_REQUEST_REPEATED") return;
+              // not proven to be from this member, so keep it out of the member's action history
+              msg.appInfo = _.omit(appInfo, 'eid');
+              return this.simpleTxData(msg, null, refused, cloudOptions);
+            }
+          }
+
           let wltargets = await rclient.smembersAsync("sys:eid:whitelist:item") || [];
 
           // check app version, block requests if too old
@@ -4407,9 +4456,11 @@ class netBot extends ControllerBot {
           }
 
           // check blacklist, deny set/cmd from readonly eids, e.g. msp readonly access
+          // the platform is what the sender says, so it doesn't count once the eid is verified
+          const verified = Boolean(rawmsg.signature && rawmsg.signature.eid);
           const forbid = (await rclient.typeAsync(Constants.REDIS_KEY_EID_BLACKLIST)) == "set" &&
-            await rclient.sismemberAsync(Constants.REDIS_KEY_EID_BLACKLIST, eid || "") && aplt != "web" && aplt != "msp";
-          if (eid && ["set","cmd"].includes(rawmsg.message.obj.mtype) && !wltargets.includes(msg.data.item) && forbid){
+            await rclient.sismemberAsync(Constants.REDIS_KEY_EID_BLACKLIST, eid || "") && (verified || aplt != "web" && aplt != "msp");
+          if (eid && (["set","cmd"].includes(mtype) || verified && isChange) && !wltargets.includes(msg.data.item) && forbid){
             log.warn('deny access from eid', eid, msg.data.item);
             return this.simpleTxData(msg, null, { code: 403, msg: "Access Denied. Contact Administrator." }, cloudOptions);
           }
@@ -4589,6 +4640,11 @@ class netBot extends ControllerBot {
         return this.simpleTxData(msg, {}, err, cloudOptions);
       }
     } else {
+      // no app signs these, so a signature doesn't help them
+      if (await this.checkSignature(Object.assign({}, rawmsg, { signature: rawmsg.signature && {} }))) {
+        log.warn('refused text message');
+        return;
+      }
       const msg = await util.promisify(this.bot.processMessage).bind(this.bot)({
         text: rawmsg.message.msg,
         from: {
@@ -4624,6 +4680,7 @@ class netBot extends ControllerBot {
     const exitOnError = rawmsg.message.obj.data.exitOnError || false;
     const id = rawmsg.message.obj.id;
     const copyRawmsg = JSON.parse(JSON.stringify(rawmsg));
+    if (copyRawmsg.signature) copyRawmsg.signature.checked = true; // for the whole batch
     const results = [];
     for (const obj of batchActionObjArr) {
       obj.type = "jsonmsg"
