@@ -99,6 +99,20 @@ describe('Monitorable tags of every type', function () {
     expect(t.oper).to.eql({ tags: ['16'] });
   });
 
+  it('lists the joined tags, not the ones the policy lists before the apply', async () => {
+    const t = fakeTarget({ _tags: ['16'] });
+    t.policy = { tags: [], userTags: ['18'] };
+    expect(t.getAppliedTags('group')).to.eql(['16']);
+    expect(t.getAllAppliedTags()).to.eql(['16']);
+    await t.tags({ group: [], user: ['18'] });
+    expect(t.getAppliedTags('group')).to.eql([]);
+    expect(t.getAllAppliedTags()).to.eql(['18']);
+  });
+
+  it('lists no tags before the first apply', () => {
+    expect(fakeTarget({}).getAllAppliedTags()).to.eql([]);
+  });
+
   it('ignores an unknown tag type', async () => {
     const t = fakeTarget({ _tags: ['16'] });
     await t.tags({ nosuch: ['1'] });

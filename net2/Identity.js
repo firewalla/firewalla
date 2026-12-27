@@ -115,11 +115,8 @@ class Identity extends Monitorable {
   async removeIPsFromTagIPSets() {
     if (!_.isArray(this._ips) || this._ips.length === 0)
       return;
-    const tags = [];
-    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-      const typeTags = await this.getTags(type) || [];
-      Array.prototype.push.apply(tags, typeTags);
-    }
+    // the tags joined, not the ones the policy lists: see getAppliedTags
+    const tags = this.getAllAppliedTags();
     for (const ip of this._ips) {
       const family = new Address4(ip).isValid() ? 4 : (new Address6(ip).isValid() ? 6 : null);
       if (!family)
@@ -154,11 +151,8 @@ class Identity extends Monitorable {
       return;
     }
     log.info(`IP addresses of identity ${this.getUniqueId()} is changed`, this._ips, ips);
-    const tags = [];
-    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-      const typeTags = await this.getTags(type) || [];
-      Array.prototype.push.apply(tags, typeTags);
-    }
+    // the tags joined, not the ones the policy lists: see getAppliedTags
+    const tags = this.getAllAppliedTags();
     if (_.isArray(this._ips)) {
       for (const ip of this._ips) {
         // remove old ips from tag ipset

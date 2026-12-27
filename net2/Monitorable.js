@@ -686,6 +686,19 @@ class Monitorable {
     }
   }
 
+  // the tags of a type this target has joined, as tags() last applied them. the policy may already list others
+  // that a debounced apply has yet to join or leave: code outside that apply which moves the target's addresses
+  // between tag ipsets follows what is joined, so the leave or join that follows finds the addresses it expects
+  getAppliedTags(type = Constants.TAG_TYPE_GROUP) {
+    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
+    return policyKey && _.isArray(this[`_${policyKey}`]) ? this[`_${policyKey}`].map(String) : [];
+  }
+
+  // the tags of every type this target has joined, see getAppliedTags
+  getAllAppliedTags() {
+    return _.uniq(Object.keys(Constants.TAG_TYPE_MAP).flatMap(type => this.getAppliedTags(type)));
+  }
+
   async getTags(type = Constants.TAG_TYPE_GROUP) {
     if (!this.policy) await this.loadPolicyAsync()
 

@@ -922,11 +922,8 @@ class Host extends Monitorable {
       try {
         // update tracking ipset
         const ipv4Addr = this.o.ipv4Addr;
-        const tags = [];
-        for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-          const typeTags = await this.getTags(type) || [];
-          Array.prototype.push.apply(tags, typeTags);
-        }
+        // the tags joined, not the ones the policy lists: see getAppliedTags
+        const tags = this.getAllAppliedTags();
         const ipv6Addr = this.o.ipv6Addr;
         // flatten device IP addresses into tag's ipset
         // in practice, this ipset will be added to another tag's list:set if the device group belongs to a user group
