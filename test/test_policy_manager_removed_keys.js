@@ -30,6 +30,7 @@ class FakeTarget {
 }
 
 describe('PolicyManager removed policy keys', function () {
+
   it('applies the default of a key applied before and removed now', () => {
     const target = new FakeTarget({ adblock: true, tags: ['3'], family: true });
     const policy = { family: true };

@@ -334,48 +334,78 @@ class Monitorable {
     }
   }
 
-  // joins the tags of one type and leaves the ones no longer listed. the target class supplies how it joins
-  // and leaves a tag (_tagMembership, _joinTag, _leaveTag), and what follows a type or the whole update
-  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
-    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
-    if (!policyKey) {
-      log.error(`Unknown tag type ${type}, ignore tags`, tags);
-      return;
-    }
+  // tagsByType: { [tag type]: [uid] }, a type left out keeps what is applied for it. joins the listed tags and
+  // leaves the ones no longer listed by any type: the membership sets are keyed by uid alone, so a uid moved
+  // between types (a group retyped as a user) stays joined. the target class supplies how it joins and leaves a
+  // tag (_tagMembership, _joinTag, _leaveTag), and what follows a type or the whole update
+  async tags(tagsByType) {
     const TagManager = require('./TagManager.js');
     const Tag = require('./Tag.js');
-    tags = (tags || []).map(String);
-    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
+    const keyOf = type => _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
+    // an unknown type or a value that is not a list is left out, the other types still apply
+    const given = Object.keys(tagsByType || {}).filter(type => {
+      if (!keyOf(type))
+        log.error(`Unknown tag type ${type}, ignore tags`, tagsByType[type]);
+      else if (tagsByType[type] && !_.isArray(tagsByType[type])) // a falsy value clears the type, as it always did
+        log.error(`Invalid ${keyOf(type)} of ${this.getGUID()}, ignore it`, tagsByType[type]);
+      else
+        return true;
+      return false;
+    });
+    if (given.length === 0)
+      return;
+    const applied = {};
+    const desired = {};
+    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
+      applied[type] = (this[`_${keyOf(type)}`] || []).map(String);
+      desired[type] = given.includes(type) ? (tagsByType[type] || []).map(String) : applied[type];
+    }
     const ctx = await this._tagMembership();
     if (!ctx)
       return;
-    // remove old tags that are not in updated tags
-    const removedTags = this[`_${policyKey}`].map(String).filter(uid => !tags.includes(uid));
-    for (const removedTag of removedTags) {
-      if (await TagManager.tagUidExists(removedTag, type)) {
-        await Tag.ensureCreateEnforcementEnv(removedTag);
-        await this._leaveTag(removedTag, ctx);
-      } else {
-        log.warn(`Tag ${removedTag} not found`);
+    const held = new Set(_.flatten(Object.values(desired)));
+    // each type on its own, here and below, so a failure in one leaves the others applied, as when each was a
+    // call of its own
+    for (const type of given) try {
+      // remove old tags that are not in updated tags
+      for (const removedTag of applied[type].filter(uid => !desired[type].includes(uid))) {
+        if (held.has(removedTag)) {
+          log.info(`Tag ${removedTag} is no longer a ${type} of ${this.getGUID()}, it stays joined as another type`);
+        } else if (await TagManager.tagUidExists(removedTag, type)) {
+          await Tag.ensureCreateEnforcementEnv(removedTag);
+          await this._leaveTag(removedTag, ctx);
+        } else {
+          log.warn(`Tag ${removedTag} not found`);
+        }
+        this._tagMembershipChanged(removedTag, type);
       }
-      this._tagMembershipChanged(removedTag, type);
+    } catch (err) {
+      log.error(`Failed to leave the ${keyOf(type)} no longer listed by ${this.getGUID()}`, err);
     }
-    // filter updated tags in case some tag is already deleted from system
-    const updatedTags = [];
-    for (const uid of tags) {
-      if (await TagManager.tagUidExists(uid, type)) {
-        await Tag.ensureCreateEnforcementEnv(uid);
-        await this._joinTag(uid, ctx);
-        updatedTags.push(uid);
-        this._tagMembershipChanged(uid, type);
-      } else {
-        log.warn(`Tag ${uid} not found`);
+    for (const type of given) try {
+      // filter updated tags in case some tag is already deleted from system
+      const updatedTags = [];
+      for (const uid of desired[type]) {
+        if (await TagManager.tagUidExists(uid, type)) {
+          await Tag.ensureCreateEnforcementEnv(uid);
+          await this._joinTag(uid, ctx);
+          updatedTags.push(uid);
+          this._tagMembershipChanged(uid, type);
+        } else {
+          log.warn(`Tag ${uid} not found`);
+        }
       }
+      await this._tagsOfTypeApplied(keyOf(type), updatedTags);
+      this[`_${keyOf(type)}`] = updatedTags;
+      // recorded here as given, as execute() records it, so a call from outside execute (NewDeviceTagSensor) is
+      // in oper too and a later removal or clear of the key is not skipped as already applied
+      this.oper = this.oper || {};
+      this.oper[keyOf(type)] = tagsByType[type];
+      await this.setPolicyAsync(keyOf(type), updatedTags); // keep tags in policy data up-to-date
+    } catch (err) {
+      log.error(`Failed to apply ${keyOf(type)} of ${this.getGUID()}`, err);
     }
-    await this._tagsOfTypeApplied(policyKey, updatedTags);
     this._tagsApplied();
-    this[`_${policyKey}`] = updatedTags;
-    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
   }
 
   // what joining and leaving a tag needs, null if this target cannot be a member now

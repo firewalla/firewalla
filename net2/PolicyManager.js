@@ -336,7 +336,8 @@ class PolicyManager {
     await pclient.publishAsync(Message.MSG_SYS_API_INTERFACE_CHANGED, JSON.stringify(config))
   }
 
-  async tags(target, config, type = Constants.TAG_TYPE_GROUP) {
+  // tagsByType: { [tag type]: [uid] }, see Monitorable.tags()
+  async tags(target, tagsByType) {
     if (!target)
       return;
     if (target.constructor.name === 'HostManager') {
@@ -345,23 +346,25 @@ class PolicyManager {
     }
 
     try {
-      await target.tags(config, type);
+      await target.tags(tagsByType);
     } catch (err) {
       log.error("Got error when applying tags for ", target, err);
     }
     // established connections skip the block chains via the connmark fast path, clear it so the new group's rules apply to them
     blockControl.scheduleRefreshConnmark();
 
-    const tags = (config || []).map(String);
-
-    if (!_.isEmpty(tags)) { // ignore if no tags added to this target
-      sem.sendEventToFireMain({
-        type: Message.MSG_OSI_TARGET_TAGS_APPLIED,
-        message: "",
-        tags: config,
-        uid: target.getUniqueId(),
-        targetType: target.constructor.name
-      });
+    // one event per type, as OSIPlugin takes one already applied tag of an event as enough
+    for (const config of Object.values(tagsByType || {})) {
+      const tags = (_.isArray(config) ? config : []).map(String);
+      if (!_.isEmpty(tags)) { // ignore if no tags added to this target
+        sem.sendEventToFireMain({
+          type: Message.MSG_OSI_TARGET_TAGS_APPLIED,
+          message: "",
+          tags,
+          uid: target.getUniqueId(),
+          targetType: target.constructor.name
+        });
+      }
     }
 
   }
@@ -374,9 +377,7 @@ class PolicyManager {
       target.oper = {};
     }
     // a key reconciledPolicy extended is recorded as the policy holds it, the addition is applied once
-    const heldKeys = new Set(Object.keys(policy || {}));
     const recordAs = full && policy ? this._resetRemovedPolicies(target, policy) : new Map();
-    const removedKeys = new Set(Object.keys(policy || {}).filter(k => !heldKeys.has(k)));
 
     if (policy == null || Object.keys(policy).length == 0) {
       log.debug("Execute:NoPolicy", target.constructor.name, ip, policy);
@@ -401,10 +402,17 @@ class PolicyManager {
     const policyKeys = Object.keys(policy);
 
     const invalidPolicyKeys = new Set();
-    // a removed tag type key is undone before the others: a parent uid moved to another key (a group retyped as
-    // a user) would otherwise lose the uid-keyed membership the new key just added
-    const tagPolicyKeys = _.sortBy(Object.keys(Constants.TAG_TYPE_MAP).map(type => Constants.TAG_TYPE_MAP[type].policyKey),
-      key => removedKeys.has(key) ? 0 : 1);
+    const tagPolicyKeys = Object.keys(Constants.TAG_TYPE_MAP).map(type => Constants.TAG_TYPE_MAP[type].policyKey);
+    const tagTypeOf = _.invert(_.mapValues(Constants.TAG_TYPE_MAP, 'policyKey'));
+    // the changed tag type keys are collected as the loop meets them and applied together right after the last
+    // of them, which are next to each other in the order, so tags() sees every type's membership
+    let pendingTags = {};
+    const applyPendingTags = async () => {
+      if (_.isEmpty(pendingTags)) return;
+      const tagsByType = pendingTags;
+      pendingTags = {};
+      await this.tags(target, tagsByType);
+    };
     // vpnClient and tag policy enforcement may affect OSI verification, so they should be applied first, check OSIPlugin.js for more details.
     const prioritizedPolicyKeys = ["vpnClient", ...tagPolicyKeys, "dnsmasq", "acl", "aclTimer"].filter(p => policyKeys.includes(p));
     const otherPolicyKeys = policyKeys.filter(p => !prioritizedPolicyKeys.includes(p));
@@ -413,6 +421,8 @@ class PolicyManager {
     let t1;
     // apply policy in prioritized order
     for (const p of sortedPolicyKeys) try {
+      if (!tagPolicyKeys.includes(p))
+        await applyPendingTags();
       // keep a clone of the policy object to make sure the original policy data is not changed
       // the original data will be used for comparison to know if configured policy is updated,
       // if not updated, the applyPolicy below will not be changed
@@ -482,12 +492,8 @@ class PolicyManager {
       } else if (p === "app") {
         await target.app(policyDataClone);
       } else {
-        for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-          const config = Constants.TAG_TYPE_MAP[type];
-          if (config.policyKey === p) {
-            await this.tags(target, policyDataClone, type);
-          }
-        }
+        if (tagTypeOf[p])
+          pendingTags[tagTypeOf[p]] = policyDataClone;
       }
 
       // reached only when the handler above did not throw. dnsmasq is excluded because it has not
@@ -502,6 +508,8 @@ class PolicyManager {
       const t2 = Date.now() / 1000;
       log.verbose(`Time taken to apply policy ${p} on ${target.getReadableName()}: ${(t2 - t1).toFixed(2)}s`);
     }
+
+    await applyPendingTags(); // tag type keys were the last ones
 
     // put dnsmasq logic at the end, as it is foundation feature
 
