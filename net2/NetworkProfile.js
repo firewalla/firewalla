@@ -803,62 +803,30 @@ class NetworkProfile extends Monitorable {
     await this.setULALocalOnlyRule(true);
   }
 
-  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
-    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
-    if (!policyKey) {
-      log.error(`Unknown tag type ${type}, ignore tags`, tags);
-      return;
-    }
-    tags = (tags || []).map(String);
-    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
-    const netIpsetName = NetworkProfile.getNetIpsetName(this.o.uuid);
-    const netIpsetName6 = NetworkProfile.getNetIpsetName(this.o.uuid, 6);
-    const netLinklocalIpsetName6 = NetworkProfile.getNetLinklocalIpsetName(this.o.uuid);
-    if (!netIpsetName || !netIpsetName6 || !netLinklocalIpsetName6) {
+  async _tagMembership() {
+    const sets = [NetworkProfile.getNetIpsetName(this.o.uuid), NetworkProfile.getNetIpsetName(this.o.uuid, 6), NetworkProfile.getNetLinklocalIpsetName(this.o.uuid)];
+    if (sets.some(s => !s)) {
       log.error(`Failed to get ipset name for network profile ${this.o.uuid}`);
-      return;
+      return null;
     }
-    // remove old tags that are not in updated tags
-    const removedTags = this[`_${policyKey}`].filter(uid => !(tags.includes(Number(uid)) || tags.includes(String(uid))));
-    for (let removedTag of removedTags) {
-      const tagExists = await TagManager.tagUidExists(removedTag, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(removedTag);
-        await Ipset.del(Tag.getTagSetName(removedTag), netIpsetName);
-        await Ipset.del(Tag.getTagSetName(removedTag), netIpsetName6);
-        await Ipset.del(Tag.getTagSetName(removedTag), netLinklocalIpsetName6);
-        await Ipset.del(Tag.getTagNetSetName(removedTag), netIpsetName);
-        await Ipset.del(Tag.getTagNetSetName(removedTag), netIpsetName6);
-        await Ipset.del(Tag.getTagNetSetName(removedTag), netLinklocalIpsetName6);
-        await fsp.unlink(`${NetworkProfile.getDnsmasqConfigDirectory(this.o.uuid)}/tag_${removedTag}_${this.o.uuid}.conf`).catch((err) => {});
-      } else {
-        log.warn(`Tag ${removedTag} not found`);
-      }
-    }
-    // filter updated tags in case some tag is already deleted from system
-    const updatedTags = [];
-    for (let uid of tags) {
-      const tagExists = await TagManager.tagUidExists(uid, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(uid);
-        await Ipset.add(Tag.getTagSetName(uid), netIpsetName);
-        await Ipset.add(Tag.getTagSetName(uid), netIpsetName6);
-        await Ipset.add(Tag.getTagSetName(uid), netLinklocalIpsetName6);
-        await Ipset.add(Tag.getTagNetSetName(uid), netIpsetName);
-        await Ipset.add(Tag.getTagNetSetName(uid), netIpsetName6);
-        await Ipset.add(Tag.getTagNetSetName(uid), netLinklocalIpsetName6);
-        const dnsmasqEntry = `mac-address-group=%00:00:00:00:00:00@${uid}`;
-        await dnsmasq.writeConfig(`${NetworkProfile.getDnsmasqConfigDirectory(this.o.uuid)}/tag_${uid}_${this.o.uuid}.conf`, dnsmasqEntry).catch((err) => {
-          log.error(`Failed to write dnsmasq tag ${uid} on network ${this.o.uuid} ${this.o.intf}`, err);
-        })
-        updatedTags.push(uid);
-      } else {
-        log.warn(`Tag ${uid} not found`);
-      }
-    }
-    this[`_${policyKey}`] = updatedTags;
-    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
-    dnsmasq.scheduleRestartDNSService();
+    return { sets };
+  }
+
+  async _leaveTag(uid, { sets }) {
+    for (const tagSet of [Tag.getTagSetName(uid), Tag.getTagNetSetName(uid)])
+      for (const netSet of sets)
+        await Ipset.del(tagSet, netSet);
+    await fsp.unlink(`${NetworkProfile.getDnsmasqConfigDirectory(this.o.uuid)}/tag_${uid}_${this.o.uuid}.conf`).catch((err) => {});
+  }
+
+  async _joinTag(uid, { sets }) {
+    for (const tagSet of [Tag.getTagSetName(uid), Tag.getTagNetSetName(uid)])
+      for (const netSet of sets)
+        await Ipset.add(tagSet, netSet);
+    const dnsmasqEntry = `mac-address-group=%00:00:00:00:00:00@${uid}`;
+    await dnsmasq.writeConfig(`${NetworkProfile.getDnsmasqConfigDirectory(this.o.uuid)}/tag_${uid}_${this.o.uuid}.conf`, dnsmasqEntry).catch((err) => {
+      log.error(`Failed to write dnsmasq tag ${uid} on network ${this.o.uuid} ${this.o.intf}`, err);
+    })
   }
 
   _getDnsmasqRouteConfigPath(routeType = "hard") {

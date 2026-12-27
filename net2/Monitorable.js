@@ -334,6 +334,60 @@ class Monitorable {
     }
   }
 
+  // joins the tags of one type and leaves the ones no longer listed. the target class supplies how it joins
+  // and leaves a tag (_tagMembership, _joinTag, _leaveTag), and what follows a type or the whole update
+  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
+    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
+    if (!policyKey) {
+      log.error(`Unknown tag type ${type}, ignore tags`, tags);
+      return;
+    }
+    const TagManager = require('./TagManager.js');
+    const Tag = require('./Tag.js');
+    tags = (tags || []).map(String);
+    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
+    const ctx = await this._tagMembership();
+    if (!ctx)
+      return;
+    // remove old tags that are not in updated tags
+    const removedTags = this[`_${policyKey}`].map(String).filter(uid => !tags.includes(uid));
+    for (const removedTag of removedTags) {
+      if (await TagManager.tagUidExists(removedTag, type)) {
+        await Tag.ensureCreateEnforcementEnv(removedTag);
+        await this._leaveTag(removedTag, ctx);
+      } else {
+        log.warn(`Tag ${removedTag} not found`);
+      }
+      this._tagMembershipChanged(removedTag, type);
+    }
+    // filter updated tags in case some tag is already deleted from system
+    const updatedTags = [];
+    for (const uid of tags) {
+      if (await TagManager.tagUidExists(uid, type)) {
+        await Tag.ensureCreateEnforcementEnv(uid);
+        await this._joinTag(uid, ctx);
+        updatedTags.push(uid);
+        this._tagMembershipChanged(uid, type);
+      } else {
+        log.warn(`Tag ${uid} not found`);
+      }
+    }
+    await this._tagsOfTypeApplied(policyKey, updatedTags);
+    this._tagsApplied();
+    this[`_${policyKey}`] = updatedTags;
+    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
+  }
+
+  // what joining and leaving a tag needs, null if this target cannot be a member now
+  async _tagMembership() { return null; }
+  async _joinTag(uid, ctx) {}
+  async _leaveTag(uid, ctx) {}
+  _tagMembershipChanged(uid, type) {}
+  async _tagsOfTypeApplied(policyKey, uids) {}
+  _tagsApplied() {
+    dnsmasq.scheduleRestartDNSService();
+  }
+
   async loadPolicyAsync() {
     const key = this._getPolicyKey();
     const policyData = await rclient.hgetallAsync(key);

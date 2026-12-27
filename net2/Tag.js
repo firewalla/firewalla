@@ -311,43 +311,25 @@ class Tag extends Monitorable {
     return `vc_tag_${this.getUniqueId()}`;
   }
 
-  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
-    // a tag can belong to another tag, in real practice, a group can belong to a user
-    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
-    if (!policyKey) {
-      log.error(`Unknown tag type ${type}, ignore tags`, tags);
-      return;
-    }
-    const TagManager = require('./TagManager.js');
-    tags = (tags || []).map(String);
-    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
-    // remove old tags that are not in updated tags
-    const removedTags = this[`_${policyKey}`].filter(uid => !tags.includes(uid));
-    for (let removedTag of removedTags) {
-      const tagExists = await TagManager.tagUidExists(removedTag, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(removedTag);
-        await Tag.removeDeviceMember(removedTag, Tag.getDeviceMemberSets(this.o.uid));
-      }
-    }
-    // one file per tag type, so applying one type leaves the membership of the others in place
+  // a tag can belong to another tag, in real practice, a group can belong to a user
+  async _tagMembership() {
+    return {};
+  }
+
+  async _leaveTag(uid) {
+    await Tag.removeDeviceMember(uid, Tag.getDeviceMemberSets(this.o.uid));
+  }
+
+  async _joinTag(uid) {
+    await Tag.addDeviceMember(uid, Tag.getDeviceMemberSets(this.o.uid));
+  }
+
+  // one file per tag type, so applying one type leaves the membership of the others in place
+  async _tagsOfTypeApplied(policyKey, uids) {
     const groupFile = `${f.getUserConfigFolder()}/dnsmasq/tag_${this.o.uid}_${policyKey}.conf`;
     await fs.unlinkAsync(groupFile).catch((err) => {});
-    // filter updated tags in case some tag is already deleted from system
-    const updatedTags = [];
-    for (let uid of tags) {
-      const tagExists = await TagManager.tagUidExists(uid, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(uid);
-        await Tag.addDeviceMember(uid, Tag.getDeviceMemberSets(this.o.uid));
-        updatedTags.push(uid);
-      }
-    }
-    if (!_.isEmpty(updatedTags))
-      await dnsmasq.writeConfig(groupFile, updatedTags.map(t => `group-group=@${this.o.uid}@${t}`));
-    dnsmasq.scheduleRestartDNSService();
-    this[`_${policyKey}`] = updatedTags;
-    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
+    if (!_.isEmpty(uids))
+      await dnsmasq.writeConfig(groupFile, uids.map(t => `group-group=@${this.o.uid}@${t}`));
   }
 
   static async scheduleFwapcSetGroupMACs(uid, type) {
