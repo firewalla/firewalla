@@ -109,6 +109,26 @@ describe('Monitorable tags of every type', function () {
     expect(t.getAllAppliedTags()).to.eql(['18']);
   });
 
+  it('runs an address move and a membership change of one target one at a time', async () => {
+    const t = fakeTarget({ _tags: ['16'] });
+    const order = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    // an address move that read the joined tags and is still writing them
+    const move = t.withTagMembershipLock(async () => {
+      order.push(`move reads ${t.getAllAppliedTags().join(',')}`);
+      await gate;
+      order.push('move done');
+    });
+    const leave = t.tags({ group: [] }).then(() => order.push('leave done'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(t.calls).to.eql([]); // the leave waits for the move
+    release();
+    await Promise.all([move, leave]);
+    expect(order).to.eql(['move reads 16', 'move done', 'leave done']);
+    expect(t.calls).to.eql(['leave 16']);
+  });
+
   it('lists no tags before the first apply', () => {
     expect(fakeTarget({}).getAllAppliedTags()).to.eql([]);
   });

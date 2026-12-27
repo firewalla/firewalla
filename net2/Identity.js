@@ -113,6 +113,10 @@ class Identity extends Monitorable {
   }
 
   async removeIPsFromTagIPSets() {
+    return this.withTagMembershipLock(() => this._removeIPsFromTagIPSets());
+  }
+
+  async _removeIPsFromTagIPSets() {
     if (!_.isArray(this._ips) || this._ips.length === 0)
       return;
     // the tags joined, not the ones the policy lists: see getAppliedTags
@@ -145,6 +149,10 @@ class Identity extends Monitorable {
   }
 
   async updateIPs(ips) {
+    return this.withTagMembershipLock(() => this._updateIPs(ips));
+  }
+
+  async _updateIPs(ips) {
     const redisKey = this.constructor.getRedisSetName(this.getUniqueId());
     if (this._ips && _.isEqual(ips.sort(), this._ips.sort())) {
       log.debug(`IP addresses of identity ${this.getUniqueId()} is not changed`, ips);

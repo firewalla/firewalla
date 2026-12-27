@@ -920,36 +920,39 @@ class Host extends Monitorable {
       clearTimeout(this.updateHostDataTask);
     this.updateHostDataTask = setTimeout(async () => {
       try {
-        // update tracking ipset
-        const ipv4Addr = this.o.ipv4Addr;
-        // the tags joined, not the ones the policy lists: see getAppliedTags
-        const tags = this.getAllAppliedTags();
-        const ipv6Addr = this.o.ipv6Addr;
-        // flatten device IP addresses into tag's ipset
-        // in practice, this ipset will be added to another tag's list:set if the device group belongs to a user group
-        const ops = [];
-        if (ipv4Addr) {
-          const recentlyAdded = this.ipCache.peek(ipv4Addr);
-          if (!recentlyAdded) {
-            ops.push(`add ${Host.getIpSetName(this.o.mac, 4)} ${ipv4Addr}`);
-            for (const tag of tags)
-              ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 4)} ${ipv4Addr}`);
-            this.ipCache.set(ipv4Addr, 1);
-          }
-        }
-        if (Array.isArray(ipv6Addr)) {
-          for (const addr of ipv6Addr) {
-            const recentlyAdded = this.ipCache.peek(addr);
+        // update tracking ipset, under the tag membership lock (see Monitorable.withTagMembershipLock). the
+        // addresses are read once it is held, DHCP may have moved one to another device while this waited
+        await this.withTagMembershipLock(async () => {
+          // the tags joined, not the ones the policy lists: see getAppliedTags
+          const tags = this.getAllAppliedTags();
+          const ipv4Addr = this.o.ipv4Addr;
+          const ipv6Addr = this.o.ipv6Addr;
+          // flatten device IP addresses into tag's ipset
+          // in practice, this ipset will be added to another tag's list:set if the device group belongs to a user group
+          const ops = [];
+          if (ipv4Addr) {
+            const recentlyAdded = this.ipCache.peek(ipv4Addr);
             if (!recentlyAdded) {
-              ops.push(`add ${Host.getIpSetName(this.o.mac, 6)} ${addr}`);
+              ops.push(`add ${Host.getIpSetName(this.o.mac, 4)} ${ipv4Addr}`);
               for (const tag of tags)
-                ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 6)} ${addr}`);
-              this.ipCache.set(addr, 1);
+                ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 4)} ${ipv4Addr}`);
+              this.ipCache.set(ipv4Addr, 1);
             }
           }
-        }
-        if (ops.length)
-          await Ipset.restore(ops, true);
+          if (Array.isArray(ipv6Addr)) {
+            for (const addr of ipv6Addr) {
+              const recentlyAdded = this.ipCache.peek(addr);
+              if (!recentlyAdded) {
+                ops.push(`add ${Host.getIpSetName(this.o.mac, 6)} ${addr}`);
+                for (const tag of tags)
+                  ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 6)} ${addr}`);
+                this.ipCache.set(addr, 1);
+              }
+            }
+          }
+          if (ops.length)
+            await Ipset.restore(ops, true);
+        });
 
         // hosts file is derived from the same host object as the ipsets above.
         // own catch + placed before identifyDevice() so neither can skip the other

@@ -338,7 +338,17 @@ class Monitorable {
   // leaves the ones no longer listed by any type: the membership sets are keyed by uid alone, so a uid moved
   // between types (a group retyped as a user) stays joined. the target class supplies how it joins and leaves a
   // tag (_tagMembership, _joinTag, _leaveTag), and what follows a type or the whole update
+  // tag membership and the addresses in a tag's ipsets change under one lock per target: an address move that
+  // read the joined tags before a leave would otherwise add the new address to the tag the leave just left
+  async withTagMembershipLock(fn) {
+    return lock.acquire(`TAG_MEMBERSHIP_${this.getGUID()}`, fn);
+  }
+
   async tags(tagsByType) {
+    return this.withTagMembershipLock(() => this._applyTags(tagsByType));
+  }
+
+  async _applyTags(tagsByType) {
     const TagManager = require('./TagManager.js');
     const Tag = require('./Tag.js');
     const keyOf = type => _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
