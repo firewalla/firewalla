@@ -2659,10 +2659,76 @@ module.exports = class HostManager extends Monitorable {
   _getPolicyKey() { return 'policy:system' }
 
   static defaultPolicy() {
-    return Object.assign(super.defaultPolicy(), {
+    const policy = Object.assign(super.defaultPolicy(), {
       qos: {state: false},
       ntp_redirect: { state: false },
+      basic_suricata: { ruleSets: [] },
+      msp_suricata: { ruleSets: [] },
+      dns_proxy: {},
+      ddns: {},
+      nse_scan: { state: false },
+      internet_speedtest: {},
+      apiInterface: { state: false }, // FireApi listens on the monitoring interfaces
+      device_service_scan: true, // DeviceServiceScanSensor scans when the system key is missing
     })
+    // no value stops a scheduled scan: any valid cron starts a job, and InternalScanSensor rolls back one without
+    delete policy.weak_password_scan;
+    return policy;
+  }
+
+  // the clients a system vpnClient policy names: multiClients, or the policy itself in the single client form
+  static vpnClientsOf(policy) {
+    if (!_.isObject(policy)) return [];
+    return (_.isArray(policy.multiClients) ? policy.multiClients : [ policy ]).filter(c => _.isObject(c));
+  }
+
+  static vpnClientProfileId(client) {
+    return client.type && client[client.type] && client[client.type].profileId || null;
+  }
+
+  // stops a client: only the identity goes in, vpnClient() saves any settings it is given
+  static _vpnClientStop(client) {
+    return { type: client.type, state: false, [client.type]: { profileId: HostManager.vpnClientProfileId(client) } };
+  }
+
+  // the name server fields of the system dnsmasq policy and the dnsmasq.js server list each sets. a field sets
+  // its servers only when it holds an array, PolicyManager.dnsmasq() and _dnsmasqClearing() both go by this
+  static dnsServerFields() {
+    return { secondaryDnsServers: 'secondary', alternativeDnsServers: 'alternative' };
+  }
+
+  // PolicyManager.dnsmasq() sets only the name servers a value holds, so one applied and gone since is cleared
+  // with [], as never set. an already cleared one is left out, so the next round settles on value
+  static _dnsmasqClearing(value, applied) {
+    if (!_.isObject(applied)) return value;
+    const gone = Object.keys(HostManager.dnsServerFields())
+      .filter(k => Array.isArray(applied[k]) && applied[k].length > 0 && !Array.isArray(_.get(value, k)));
+    if (gone.length === 0) return value;
+    return Object.assign({}, value, ...gone.map(k => ({ [k]: [] })));
+  }
+
+  // a removed vpnClient stops each client it started, its default names none
+  static removedPolicy(key, applied) {
+    if (key === 'vpnClient' && _.isObject(applied)) {
+      return { multiClients: HostManager.vpnClientsOf(applied).filter(c => HostManager.vpnClientProfileId(c))
+        .map(c => HostManager._vpnClientStop(c)) };
+    }
+    if (key === 'dnsmasq')
+      return HostManager._dnsmasqClearing(super.removedPolicy(key, applied), applied);
+    return super.removedPolicy(key, applied);
+  }
+
+  // vpnClient() acts only on the clients the policy names, so one running client the policy no longer names
+  // is stopped by adding it with state false, ahead of the retained clients so a slow or failing start can't hold it up
+  static reconciledPolicy(key, value, applied) {
+    if (key === 'dnsmasq') return HostManager._dnsmasqClearing(value, applied);
+    if (key !== 'vpnClient') return value;
+    // a value that is not an object names no client, vpnClientsOf gives none
+    const named = new Set(HostManager.vpnClientsOf(value).map(c => HostManager.vpnClientProfileId(c)));
+    const dropped = HostManager.vpnClientsOf(applied)
+      .filter(c => c.state === true && HostManager.vpnClientProfileId(c) && !named.has(HostManager.vpnClientProfileId(c)));
+    if (dropped.length === 0) return value;
+    return { multiClients: [ ...dropped.map(c => HostManager._vpnClientStop(c)), ...HostManager.vpnClientsOf(value) ] };
   }
 
   async setPolicyAsync(name, policy, syncToMsp = false) {
@@ -3084,7 +3150,7 @@ module.exports = class HostManager extends Monitorable {
 
   async getVPNClientInstance(profile, fast = true) {
     const type = profile.type
-    const profileId = profile[type] && profile[type].profileId;
+    const profileId = HostManager.vpnClientProfileId(profile);
     if (!profileId) {
       throw new Error("VPN client profileId is not specified");
     }
@@ -3123,8 +3189,7 @@ module.exports = class HostManager extends Monitorable {
       for (const client of multiClients) {
         if (!client.state)
           continue;
-        const type = client.type;
-        const profileId = client[type] && client[type].profileId;
+        const profileId = HostManager.vpnClientProfileId(client);
         if (profileId)
           list.push(profileId);
       }
@@ -3143,9 +3208,7 @@ module.exports = class HostManager extends Monitorable {
         if (state) {
           const result = await this._isStrictVPN(client);
           if (result) {
-            const type = client.type;
-            const profileId = client[type] && client[type].profileId;
-            list.push(profileId);
+            list.push(HostManager.vpnClientProfileId(client));
           }
         }
       }
@@ -3177,15 +3240,14 @@ module.exports = class HostManager extends Monitorable {
       }
     */
 
-    const updatedClients = (_.isArray(policy.multiClients) ? policy.multiClients : [ policy ])
-      .map(p => Object.assign({}, p))
+    const updatedClients = HostManager.vpnClientsOf(policy).map(p => Object.assign({}, p))
 
     // reads every profile into memory
     await VPNClient.getVPNProfilesForInit()
 
     for (const policy of updatedClients) {
       const { type, state } = policy
-      const profileId = policy[type] && policy[type].profileId;
+      const profileId = HostManager.vpnClientProfileId(policy);
       if (!profileId) continue
       let settings = policy[type] && policy[type].settings || {};
       let vpnClient
@@ -3219,7 +3281,10 @@ module.exports = class HostManager extends Monitorable {
         await vpnClient.setup().catch((err) => {
           log.error(`Failed to setup ${type} client for ${profileId}`, err);
         });
-        await vpnClient.stop();
+        // a failed stop does not keep the other clients from stopping
+        await vpnClient.stop().catch((err) => {
+          log.error(`Failed to stop ${type} client ${profileId}`, err);
+        });
       }
     }
 

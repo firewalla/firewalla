@@ -761,7 +761,8 @@ class VPNClient {
       }
       // use _stop instead of stop() here, this will only re-establish connection, but will not remove other settings, e.g., kill-switch
       this._restarting = true;
-      this.setup().then(() => this._stop()).then(() => this.start()).catch((err) => {
+      // a stop() while this restart waited or ran ends it here, the client stays stopped
+      this.setup().then(() => this._stop()).then(() => this._started ? this.start() : undefined).catch((err) => {
         log.error(`Failed to restart ${this.constructor.getProtocol()} vpn client ${this.profileId}`, err.message);
         // a failure before _start would leave a deferred start's flag set and its connectivity check off
         this._startDeferred = false;
@@ -1307,6 +1308,8 @@ class VPNClient {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    if (this.restartTask)
+      clearTimeout(this.restartTask);
     this._startDeferred = false;
     this._currentState = null;
     await this._resetRouteMarkInRedis();
@@ -1347,13 +1350,8 @@ class VPNClient {
     await this._setCachedState(false);
     await this._setCachedInternetState(null);
 
-    if (!f.isMain()) {
-      sem.emitEvent({
-        type: "VPNClient:Stopped",
-        profileId: this.profileId,
-        toProcess: "FireMain"
-      });
-    }
+    // FireMain's own listeners (virtual WAN groups) need it whichever process stopped the client
+    sem.sendEventToFireMain({ type: "VPNClient:Stopped", profileId: this.profileId });
   }
 
   isStarted() {

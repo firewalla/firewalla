@@ -281,6 +281,18 @@ class Monitorable {
     return obj
   }
 
+  // the value that undoes a key applied before and removed from the policy since, undefined when none does.
+  // applied is the value applied last
+  static removedPolicy(key, applied) {
+    return this.defaultPolicy()[key];
+  }
+
+  // the value to apply for a key the policy holds, given the value applied last: value itself unless applying
+  // it alone would leave part of the last one in effect
+  static reconciledPolicy(key, value, applied) {
+    return value;
+  }
+
   static defaultPolicy() {
     return {
       tags: [],
@@ -298,7 +310,13 @@ class Monitorable {
       doh: { state: false },
       isolation: { external: false, internal: false },
       extraTimeLimit: { mode: 'off', autoApproveLimit: 0 },
-      monitor: true
+      monitor: true,
+      qos: { state: true }, // qos false leaves the target out of QoS, HostManager overrides it
+      ssidTags: [],
+      qosTimer: {}, // {} clears a pending timer
+      aclTimer: {},
+      network_monitor: { state: false }, // a missing state means on
+      newDeviceTag: { state: false },
     }
   }
 
@@ -314,6 +332,100 @@ class Monitorable {
       for (name in defaultPolicy)
         await this.setPolicyAsync(name, defaultPolicy[name])
     }
+  }
+
+  // tagsByType: { [tag type]: [uid] }, a type left out keeps what is applied for it. joins the listed tags and
+  // leaves the ones no longer listed by any type: the membership sets are keyed by uid alone, so a uid moved
+  // between types (a group retyped as a user) stays joined. the target class supplies how it joins and leaves a
+  // tag (_tagMembership, _joinTag, _leaveTag), and what follows a type or the whole update
+  // tag membership and the addresses in a tag's ipsets change under one lock per target: an address move that
+  // read the joined tags before a leave would otherwise add the new address to the tag the leave just left
+  async withTagMembershipLock(fn) {
+    return lock.acquire(`TAG_MEMBERSHIP_${this.getGUID()}`, fn);
+  }
+
+  async tags(tagsByType) {
+    return this.withTagMembershipLock(() => this._applyTags(tagsByType));
+  }
+
+  async _applyTags(tagsByType) {
+    const TagManager = require('./TagManager.js');
+    const Tag = require('./Tag.js');
+    const keyOf = type => _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
+    // an unknown type or a value that is not a list is left out, the other types still apply
+    const given = Object.keys(tagsByType || {}).filter(type => {
+      if (!keyOf(type))
+        log.error(`Unknown tag type ${type}, ignore tags`, tagsByType[type]);
+      else if (tagsByType[type] && !_.isArray(tagsByType[type])) // a falsy value clears the type, as it always did
+        log.error(`Invalid ${keyOf(type)} of ${this.getGUID()}, ignore it`, tagsByType[type]);
+      else
+        return true;
+      return false;
+    });
+    if (given.length === 0)
+      return;
+    const applied = {};
+    const desired = {};
+    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
+      applied[type] = (this[`_${keyOf(type)}`] || []).map(String);
+      desired[type] = given.includes(type) ? (tagsByType[type] || []).map(String) : applied[type];
+    }
+    const ctx = await this._tagMembership();
+    if (!ctx)
+      return;
+    const held = new Set(_.flatten(Object.values(desired)));
+    // each type on its own, here and below, so a failure in one leaves the others applied, as when each was a
+    // call of its own
+    for (const type of given) try {
+      // remove old tags that are not in updated tags
+      for (const removedTag of applied[type].filter(uid => !desired[type].includes(uid))) {
+        if (held.has(removedTag)) {
+          log.info(`Tag ${removedTag} is no longer a ${type} of ${this.getGUID()}, it stays joined as another type`);
+        } else if (await TagManager.tagUidExists(removedTag, type)) {
+          await Tag.ensureCreateEnforcementEnv(removedTag);
+          await this._leaveTag(removedTag, ctx);
+        } else {
+          log.warn(`Tag ${removedTag} not found`);
+        }
+        this._tagMembershipChanged(removedTag, type);
+      }
+    } catch (err) {
+      log.error(`Failed to leave the ${keyOf(type)} no longer listed by ${this.getGUID()}`, err);
+    }
+    for (const type of given) try {
+      // filter updated tags in case some tag is already deleted from system
+      const updatedTags = [];
+      for (const uid of desired[type]) {
+        if (await TagManager.tagUidExists(uid, type)) {
+          await Tag.ensureCreateEnforcementEnv(uid);
+          await this._joinTag(uid, ctx);
+          updatedTags.push(uid);
+          this._tagMembershipChanged(uid, type);
+        } else {
+          log.warn(`Tag ${uid} not found`);
+        }
+      }
+      await this._tagsOfTypeApplied(keyOf(type), updatedTags);
+      this[`_${keyOf(type)}`] = updatedTags;
+      // recorded here as given, as execute() records it, so a call from outside execute (NewDeviceTagSensor) is
+      // in oper too and a later removal or clear of the key is not skipped as already applied
+      this.oper = this.oper || {};
+      this.oper[keyOf(type)] = tagsByType[type];
+      await this.setPolicyAsync(keyOf(type), updatedTags); // keep tags in policy data up-to-date
+    } catch (err) {
+      log.error(`Failed to apply ${keyOf(type)} of ${this.getGUID()}`, err);
+    }
+    this._tagsApplied();
+  }
+
+  // what joining and leaving a tag needs, null if this target cannot be a member now
+  async _tagMembership() { return null; }
+  async _joinTag(uid, ctx) {}
+  async _leaveTag(uid, ctx) {}
+  _tagMembershipChanged(uid, type) {}
+  async _tagsOfTypeApplied(policyKey, uids) {}
+  _tagsApplied() {
+    dnsmasq.scheduleRestartDNSService();
   }
 
   async loadPolicyAsync() {
@@ -377,7 +489,7 @@ class Monitorable {
       await this.loadPolicyAsync();
       const policy = JSON.parse(JSON.stringify(this.policy));
       const pm = require('./PolicyManager.js');
-      await pm.execute(this, this.getUniqueId(), policy);
+      await pm.execute(this, this.getUniqueId(), policy, { full: true });
       this.init = true
     }).catch((err) => {
       log.error('Failed to apply policy', this.getGUID(), this.policy, err);
@@ -582,6 +694,19 @@ class Monitorable {
         this.setPolicy("qosTimer", {});
       }
     }
+  }
+
+  // the tags of a type this target has joined, as tags() last applied them. the policy may already list others
+  // that a debounced apply has yet to join or leave: code outside that apply which moves the target's addresses
+  // between tag ipsets follows what is joined, so the leave or join that follows finds the addresses it expects
+  getAppliedTags(type = Constants.TAG_TYPE_GROUP) {
+    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
+    return policyKey && _.isArray(this[`_${policyKey}`]) ? this[`_${policyKey}`].map(String) : [];
+  }
+
+  // the tags of every type this target has joined, see getAppliedTags
+  getAllAppliedTags() {
+    return _.uniq(Object.keys(Constants.TAG_TYPE_MAP).flatMap(type => this.getAppliedTags(type)));
   }
 
   async getTags(type = Constants.TAG_TYPE_GROUP) {

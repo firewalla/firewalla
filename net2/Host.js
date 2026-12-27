@@ -920,39 +920,39 @@ class Host extends Monitorable {
       clearTimeout(this.updateHostDataTask);
     this.updateHostDataTask = setTimeout(async () => {
       try {
-        // update tracking ipset
-        const ipv4Addr = this.o.ipv4Addr;
-        const tags = [];
-        for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-          const typeTags = await this.getTags(type) || [];
-          Array.prototype.push.apply(tags, typeTags);
-        }
-        const ipv6Addr = this.o.ipv6Addr;
-        // flatten device IP addresses into tag's ipset
-        // in practice, this ipset will be added to another tag's list:set if the device group belongs to a user group
-        const ops = [];
-        if (ipv4Addr) {
-          const recentlyAdded = this.ipCache.peek(ipv4Addr);
-          if (!recentlyAdded) {
-            ops.push(`add ${Host.getIpSetName(this.o.mac, 4)} ${ipv4Addr}`);
-            for (const tag of tags)
-              ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 4)} ${ipv4Addr}`);
-            this.ipCache.set(ipv4Addr, 1);
-          }
-        }
-        if (Array.isArray(ipv6Addr)) {
-          for (const addr of ipv6Addr) {
-            const recentlyAdded = this.ipCache.peek(addr);
+        // update tracking ipset, under the tag membership lock (see Monitorable.withTagMembershipLock). the
+        // addresses are read once it is held, DHCP may have moved one to another device while this waited
+        await this.withTagMembershipLock(async () => {
+          // the tags joined, not the ones the policy lists: see getAppliedTags
+          const tags = this.getAllAppliedTags();
+          const ipv4Addr = this.o.ipv4Addr;
+          const ipv6Addr = this.o.ipv6Addr;
+          // flatten device IP addresses into tag's ipset
+          // in practice, this ipset will be added to another tag's list:set if the device group belongs to a user group
+          const ops = [];
+          if (ipv4Addr) {
+            const recentlyAdded = this.ipCache.peek(ipv4Addr);
             if (!recentlyAdded) {
-              ops.push(`add ${Host.getIpSetName(this.o.mac, 6)} ${addr}`);
+              ops.push(`add ${Host.getIpSetName(this.o.mac, 4)} ${ipv4Addr}`);
               for (const tag of tags)
-                ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 6)} ${addr}`);
-              this.ipCache.set(addr, 1);
+                ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 4)} ${ipv4Addr}`);
+              this.ipCache.set(ipv4Addr, 1);
             }
           }
-        }
-        if (ops.length)
-          await Ipset.restore(ops, true);
+          if (Array.isArray(ipv6Addr)) {
+            for (const addr of ipv6Addr) {
+              const recentlyAdded = this.ipCache.peek(addr);
+              if (!recentlyAdded) {
+                ops.push(`add ${Host.getIpSetName(this.o.mac, 6)} ${addr}`);
+                for (const tag of tags)
+                  ops.push(`add ${Tag.getTagDeviceIPSetName(tag, 6)} ${addr}`);
+                this.ipCache.set(addr, 1);
+              }
+            }
+          }
+          if (ops.length)
+            await Ipset.restore(ops, true);
+        });
 
         // hosts file is derived from the same host object as the ipsets above.
         // own catch + placed before identifyDevice() so neither can skip the other
@@ -1166,6 +1166,11 @@ class Host extends Monitorable {
         policy[key] = defaultPolicy[key];
       else
         policy[key] = this.policy[key];
+    }
+    // a key still applied and gone from redis (removed before the debounced apply ran) is reset too
+    for (const key of Object.keys(this.oper || {})) {
+      if (!this.policy.hasOwnProperty(key) && defaultPolicy.hasOwnProperty(key))
+        policy[key] = defaultPolicy[key];
     }
     const policyManager = require('./PolicyManager.js');
     await policyManager.execute(this, this.o.ipv4Addr, policy);
@@ -1558,69 +1563,51 @@ class Host extends Monitorable {
     return null;
   }
 
-  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
-    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
-    if (!policyKey) {
-      log.error(`Unknown tag type ${type}, ignore tags`, tags);
-      return;
-    }
-    tags = (tags || []).map(String);
-    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
+  async _tagMembership() {
     if (!this.o || !this.o.mac) {
       log.error(`Mac address is not defined`);
-      return;
+      return null;
     }
     const macEntry = await hostTool.getMACEntry(this.o.mac);
     const ipv4Addr = macEntry && macEntry.ipv4Addr;
     const ipv6Addrs = macEntry && macEntry.ipv6Addr && JSON.parse(macEntry.ipv6Addr);
-    // remove old tags that are not in updated tags
-    const removedTags = this[`_${policyKey}`].filter(uid => !tags.includes(uid));
-    for (let removedTag of removedTags) {
-      const tagExists = await TagManager.tagUidExists(removedTag, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(removedTag);
-        await Ipset.del(Tag.getTagDeviceMacSetName(removedTag), this.o.mac);
-        if (ipv4Addr)
-          await Ipset.del(Tag.getTagDeviceIPSetName(removedTag, 4), ipv4Addr);
-        if (_.isArray(ipv6Addrs)) {
-          for (const ipv6Addr of ipv6Addrs)
-            await Ipset.del(Tag.getTagDeviceIPSetName(removedTag, 6), ipv6Addr);
-        }
-        await Tag.removeDeviceMember(removedTag, [Host.getIpSetName(this.o.mac, 4), Host.getIpSetName(this.o.mac, 6)]);
-        await fs.unlinkAsync(`${f.getUserConfigFolder()}/dnsmasq/tag_${removedTag}_${this.o.mac.toUpperCase()}.conf`).catch((err) => {});
-      } else {
-        log.warn(`Tag ${removedTag} not found`);
-      }
-      Tag.scheduleFwapcSetGroupMACs(removedTag, type);
+    return { ipv4Addr, ipv6Addrs };
+  }
+
+  async _leaveTag(uid, { ipv4Addr, ipv6Addrs }) {
+    await Ipset.del(Tag.getTagDeviceMacSetName(uid), this.o.mac);
+    if (ipv4Addr)
+      await Ipset.del(Tag.getTagDeviceIPSetName(uid, 4), ipv4Addr);
+    if (_.isArray(ipv6Addrs)) {
+      for (const ipv6Addr of ipv6Addrs)
+        await Ipset.del(Tag.getTagDeviceIPSetName(uid, 6), ipv6Addr);
     }
-    // filter updated tags in case some tag is already deleted from system
-    const updatedTags = [];
-    for (let uid of tags) {
-      const tagExists = await TagManager.tagUidExists(uid, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(uid);
-        await Ipset.add(Tag.getTagDeviceMacSetName(uid), this.o.mac);
-        if (ipv4Addr)
-          await Ipset.add(Tag.getTagDeviceIPSetName(uid, 4), ipv4Addr);
-        if (_.isArray(ipv6Addrs)) {
-          for (const ipv6Addr of ipv6Addrs)
-            await Ipset.add(Tag.getTagDeviceIPSetName(uid, 6), ipv6Addr);
-        }
-        await Tag.addDeviceMember(uid, [Host.getIpSetName(this.o.mac, 4), Host.getIpSetName(this.o.mac, 6)]);
-        const dnsmasqEntry = `mac-address-group=%${this.o.mac.toUpperCase()}@${uid}`;
-        await dnsmasq.writeConfig(`${f.getUserConfigFolder()}/dnsmasq/tag_${uid}_${this.o.mac.toUpperCase()}.conf`, dnsmasqEntry).catch((err) => {
-          log.error(`Failed to write dnsmasq tag ${uid} on mac ${this.o.mac}`, err);
-        })
-        updatedTags.push(uid);
-        Tag.scheduleFwapcSetGroupMACs(uid, type);
-      } else {
-        log.warn(`Tag ${uid} not found`);
-      }
+    await Tag.removeDeviceMember(uid, [Host.getIpSetName(this.o.mac, 4), Host.getIpSetName(this.o.mac, 6)]);
+    await fs.unlinkAsync(`${f.getUserConfigFolder()}/dnsmasq/tag_${uid}_${this.o.mac.toUpperCase()}.conf`).catch((err) => {});
+  }
+
+  async _joinTag(uid, { ipv4Addr, ipv6Addrs }) {
+    await Ipset.add(Tag.getTagDeviceMacSetName(uid), this.o.mac);
+    if (ipv4Addr)
+      await Ipset.add(Tag.getTagDeviceIPSetName(uid, 4), ipv4Addr);
+    if (_.isArray(ipv6Addrs)) {
+      for (const ipv6Addr of ipv6Addrs)
+        await Ipset.add(Tag.getTagDeviceIPSetName(uid, 6), ipv6Addr);
     }
+    await Tag.addDeviceMember(uid, [Host.getIpSetName(this.o.mac, 4), Host.getIpSetName(this.o.mac, 6)]);
+    const dnsmasqEntry = `mac-address-group=%${this.o.mac.toUpperCase()}@${uid}`;
+    await dnsmasq.writeConfig(`${f.getUserConfigFolder()}/dnsmasq/tag_${uid}_${this.o.mac.toUpperCase()}.conf`, dnsmasqEntry).catch((err) => {
+      log.error(`Failed to write dnsmasq tag ${uid} on mac ${this.o.mac}`, err);
+    })
+  }
+
+  _tagMembershipChanged(uid, type) {
+    Tag.scheduleFwapcSetGroupMACs(uid, type);
+  }
+
+  _tagsApplied() {
     dnsmasq.scheduleRestartDNSService();
     dnsmasq.onDHCPReservationChanged(this)
-    this[`_${policyKey}`] = updatedTags;
-    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
   }
 
   getNicUUID() {

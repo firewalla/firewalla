@@ -52,6 +52,7 @@ class Identity extends Monitorable {
 
   static metaFieldsJson = [ 'activities' ]
 
+
   static isAddressInRedis() {
     // set this to false if address will not change dynamically, this can save CPU usage on redis
     return true;
@@ -112,13 +113,14 @@ class Identity extends Monitorable {
   }
 
   async removeIPsFromTagIPSets() {
+    return this.withTagMembershipLock(() => this._removeIPsFromTagIPSets());
+  }
+
+  async _removeIPsFromTagIPSets() {
     if (!_.isArray(this._ips) || this._ips.length === 0)
       return;
-    const tags = [];
-    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-      const typeTags = await this.getTags(type) || [];
-      Array.prototype.push.apply(tags, typeTags);
-    }
+    // the tags joined, not the ones the policy lists: see getAppliedTags
+    const tags = this.getAllAppliedTags();
     for (const ip of this._ips) {
       const family = new Address4(ip).isValid() ? 4 : (new Address6(ip).isValid() ? 6 : null);
       if (!family)
@@ -147,17 +149,18 @@ class Identity extends Monitorable {
   }
 
   async updateIPs(ips) {
+    return this.withTagMembershipLock(() => this._updateIPs(ips));
+  }
+
+  async _updateIPs(ips) {
     const redisKey = this.constructor.getRedisSetName(this.getUniqueId());
     if (this._ips && _.isEqual(ips.sort(), this._ips.sort())) {
       log.debug(`IP addresses of identity ${this.getUniqueId()} is not changed`, ips);
       return;
     }
     log.info(`IP addresses of identity ${this.getUniqueId()} is changed`, this._ips, ips);
-    const tags = [];
-    for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-      const typeTags = await this.getTags(type) || [];
-      Array.prototype.push.apply(tags, typeTags);
-    }
+    // the tags joined, not the ones the policy lists: see getAppliedTags
+    const tags = this.getAllAppliedTags();
     if (_.isArray(this._ips)) {
       for (const ip of this._ips) {
         // remove old ips from tag ipset
@@ -293,63 +296,39 @@ class Identity extends Monitorable {
     return null;
   }
 
-  async tags(tags, type = Constants.TAG_TYPE_GROUP) {
-    const policyKey = _.get(Constants.TAG_TYPE_MAP, [type, "policyKey"]);
-    if (!policyKey) {
-      log.error(`Unknown tag type ${type}, ignore tags`, tags);
-      return;
-    }
-    tags = (tags || []).map(String);
-    this[`_${policyKey}`] = this[`_${policyKey}`] || [];
-    const ips = this.getIPs();
-    // remove old tags that are not in updated tags
-    const removedUids = this[`_${policyKey}`].filter(uid => !tags.includes(uid));
-    for (let removedUid of removedUids) {
-      const tagExists = await TagManager.tagUidExists(removedUid, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(removedUid);
-        for (const ip of ips) {
-          if (new Address4(ip).isValid()) {
-            await Ipset.del(Tag.getTagDeviceIPSetName(removedUid, 4), ip);
-          } else {
-            if (new Address6(ip).isValid()) {
-              await Ipset.del(Tag.getTagDeviceIPSetName(removedUid, 6), ip);
-            }
-          }
-        }
-        await Tag.removeDeviceMember(removedUid, [this.constructor.getEnforcementIPsetName(this.getUniqueId()), this.constructor.getEnforcementIPsetName(this.getUniqueId(), 6)]);
-        await fs.promises.unlink(`${this.getDnsmasqConfigDirectory()}/tag_${removedUid}_${this.constructor.getDnsmasqConfigFilenamePrefix(this.getUniqueId())}.conf`).catch((err) => {});
+  async _tagMembership() {
+    return { ips: this.getIPs() };
+  }
+
+  async _leaveTag(uid, { ips }) {
+    for (const ip of ips) {
+      if (new Address4(ip).isValid()) {
+        await Ipset.del(Tag.getTagDeviceIPSetName(uid, 4), ip);
       } else {
-        log.warn(`Tag ${removedUid} not found`);
+        if (new Address6(ip).isValid()) {
+          await Ipset.del(Tag.getTagDeviceIPSetName(uid, 6), ip);
+        }
       }
     }
-    const updatedTags = [];
-    for (const tagUid of tags) {
-      const tagExists = await TagManager.tagUidExists(tagUid, type);
-      if (tagExists) {
-        await Tag.ensureCreateEnforcementEnv(tagUid);
-        for (const ip of ips) {
-          if (new Address4(ip).isValid()) {
-            await Ipset.add(Tag.getTagDeviceIPSetName(tagUid, 4), ip, { timeout: 0 });
-          } else {
-            if (new Address6(ip).isValid()) {
-              await Ipset.add(Tag.getTagDeviceIPSetName(tagUid, 6), ip, { timeout: 0 });
-            }
-          }
-        }
-        await Tag.addDeviceMember(tagUid, [this.constructor.getEnforcementIPsetName(this.getUniqueId()), this.constructor.getEnforcementIPsetName(this.getUniqueId(), 6)]);
-        const dnsmasqEntry = `group-group=@${this.constructor.getEnforcementDnsmasqGroupId(this.getUniqueId())}@${tagUid}`;
-        await dnsmasq.writeConfig(`${this.getDnsmasqConfigDirectory()}/tag_${tagUid}_${this.constructor.getDnsmasqConfigFilenamePrefix(this.getUniqueId())}.conf`, dnsmasqEntry).catch((err) => {
-          log.error(`Failed to write dnsmasq tag ${tagUid} on ${this.getGUID()}`, err);
-        });
-        updatedTags.push(tagUid);
+    await Tag.removeDeviceMember(uid, [this.constructor.getEnforcementIPsetName(this.getUniqueId()), this.constructor.getEnforcementIPsetName(this.getUniqueId(), 6)]);
+    await fs.promises.unlink(`${this.getDnsmasqConfigDirectory()}/tag_${uid}_${this.constructor.getDnsmasqConfigFilenamePrefix(this.getUniqueId())}.conf`).catch((err) => {});
+  }
+
+  async _joinTag(uid, { ips }) {
+    for (const ip of ips) {
+      if (new Address4(ip).isValid()) {
+        await Ipset.add(Tag.getTagDeviceIPSetName(uid, 4), ip, { timeout: 0 });
       } else {
-        log.warn(`Tag ${tagUid} not found`);
+        if (new Address6(ip).isValid()) {
+          await Ipset.add(Tag.getTagDeviceIPSetName(uid, 6), ip, { timeout: 0 });
+        }
       }
     }
-    this[`_${policyKey}`] = updatedTags;
-    await this.setPolicyAsync(policyKey, this[`_${policyKey}`]); // keep tags in policy data up-to-date
-    dnsmasq.scheduleRestartDNSService();
+    await Tag.addDeviceMember(uid, [this.constructor.getEnforcementIPsetName(this.getUniqueId()), this.constructor.getEnforcementIPsetName(this.getUniqueId(), 6)]);
+    const dnsmasqEntry = `group-group=@${this.constructor.getEnforcementDnsmasqGroupId(this.getUniqueId())}@${uid}`;
+    await dnsmasq.writeConfig(`${this.getDnsmasqConfigDirectory()}/tag_${uid}_${this.constructor.getDnsmasqConfigFilenamePrefix(this.getUniqueId())}.conf`, dnsmasqEntry).catch((err) => {
+      log.error(`Failed to write dnsmasq tag ${uid} on ${this.getGUID()}`, err);
+    });
   }
 
   async spoof(state) {

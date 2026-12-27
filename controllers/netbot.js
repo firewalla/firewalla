@@ -1112,9 +1112,10 @@ class netBot extends ControllerBot {
 
           log.verbose(o, target, policyData)
 
-          // following policies only supported at system level
-          if (o in ['vpn', 'shadowsocks', 'enhancedSpoof', 'vulScan', 'externalAccess', 'ssh', 'notify', 'upstreamDns']) {
-            if (target != '0.0.0.0') continue
+          // following policies only supported at system level, one written on another target before this
+          // check worked can still be changed or turned off
+          if (['vpn', 'shadowsocks', 'enhancedSpoof', 'vulScan', 'externalAccess', 'ssh', 'notify', 'upstreamDns'].includes(o)) {
+            if (target != '0.0.0.0' && !_.has(monitorable.policy, o)) continue
           }
 
           for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
