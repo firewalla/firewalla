@@ -29,16 +29,18 @@ const rclient = {
   hsetAsync: async () => {},
 };
 const events = [];
+const wan = { name: 'eth0', uuid: 'wan1', rtid: 1 };
+const probes = [];
 
 const NetworkMonitorSensor = proxyquire('../sensor/NetworkMonitorSensor.js', {
   '../net2/logger.js': () => ({ debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }),
   './Sensor.js': { Sensor: class { constructor(config) { this.config = config; } } },
-  'child-process-promise': { exec: async () => ({ stdout: '' }) },
+  'child-process-promise': { execFile: async (cmd, args) => { probes.push(args); return { stdout: '' }; } },
   '../net2/Firewalla.js': {},
   '../net2/config.js': {},
   './ExtensionManager.js': {},
   '../util/redis_manager.js': { getRedisClient: () => rclient },
-  '../net2/SysManager.js': {},
+  '../net2/SysManager.js': { getInterface: () => wan, myIp: () => '192.0.2.10' },
   './SensorEventManager.js': { getInstance: () => ({ on: () => {}, emit: () => {} }) },
   '../net2/Message.js': {},
   '../event/EventRequestApi.js': { addActionEvent: async (type, value, labels) => { events.push({ type, labels }); } },
@@ -140,4 +142,53 @@ describe('NetworkMonitorSensor bad sample runs', () => {
     await loss(0, true);
     expect(redis).to.have.all.keys(`${KEY}:lossrate`);
   });
+});
+
+describe('NetworkMonitorSensor on a WAN that is down', () => {
+  const targets = { ping: '192.0.2.1', dns: '192.0.2.53', http: 'https://check.example.com' };
+  const single = { sampleInterval: 300, sampleTick: 1, sampleCount: 2, lossrateLimit: 0.5, alarmDelayLossrate: 60, expirePeriod: 86400 };
+  let sensor;
+
+  // all probes fail, so a sample that is taken counts as a loss
+  const sample = (type, cfg) => {
+    const fn = { ping: 'samplePing', dns: 'sampleDNS', http: 'sampleHTTP' }[type];
+    return sensor[fn](targets[type], Object.assign({}, single, cfg), { manual: false, saveResult: true, intf: 'eth0' });
+  };
+
+  beforeEach(() => {
+    for (const key of Object.keys(redis)) delete redis[key];
+    events.length = 0;
+    probes.length = 0;
+    sensor = new NetworkMonitorSensor({});
+    sensor.isCarrierOn = async () => true;
+  });
+
+  afterEach(() => Object.values(sensor.alerts).forEach(clearTimeout));
+
+  for (const type of Object.keys(targets)) {
+    for (const [name, cfg] of [['a target', {}], ['a group', { groupTargets: [targets[type], targets[type]] }]]) {
+      it(`skips ${type} of ${name} until the WAN is ready`, async () => {
+        wan.ready = false;
+        expect(await sample(type, cfg)).to.deep.equal({ status: 'ERROR: interface eth0 is not ready', data: {} });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(probes).to.be.empty;
+        expect(events).to.be.empty;
+        expect(redis).to.deep.equal({});
+
+        wan.ready = true;
+        const result = await sample(type, cfg);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(result.status).to.equal('OK');
+        expect(result.data.stat.lossrate).to.equal(1);
+        expect(events.map(e => e.type)).to.deep.equal([`${type}_lossrate`]);
+      });
+    }
+
+    it(`skips ${type} without a carrier`, async () => {
+      wan.ready = true;
+      sensor.isCarrierOn = async () => false;
+      expect(await sample(type)).to.deep.equal({ status: 'ERROR: carrier of interface eth0 is not on', data: {} });
+      expect(probes).to.be.empty;
+    });
+  }
 });

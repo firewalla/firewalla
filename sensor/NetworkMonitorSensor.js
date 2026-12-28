@@ -344,6 +344,19 @@ class NetworkMonitorSensor extends Sensor {
     return cfgValue;
   }
 
+  // resolves to the error result of a test on an interface without carrier or internet, otherwise null
+  async checkIntfReady(monitorType, name) {
+    if (!await this.isCarrierOn(name)) {
+      log.error(`Carrier of interface ${name} is not on, skip ${monitorType} test on it`);
+      return {status: `ERROR: carrier of interface ${name} is not on`, data: {}};
+    }
+    if (!_.get(sysManager.getInterface(name), "ready")) {
+      log.error(`Interface ${name} is not ready, skip ${monitorType} test on it`);
+      return {status: `ERROR: interface ${name} is not ready`, data: {}};
+    }
+    return null;
+  }
+
   async samplePing(target, cfg, opts) {
     log.debug(`sample PING to ${target}`, opts);
     log.debug("config: ", cfg);
@@ -366,14 +379,8 @@ class NetworkMonitorSensor extends Sensor {
           log.error(`Cannot find rtid of interface ${opts.intf}, skip ping test on it`);
           return {status: `ERROR: interface ${opts.intf} is not found`, data: {}};
         }
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
-        if (!_.has(intf, "ready") || !intf.ready) {
-          log.error(`Interface ${opts.intf} is not ready, skip ping test on it`);
-          return {status: `ERROR: interface ${opts.intf} is not ready`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_PING, opts.intf);
+        if (notReady) return notReady;
 
         rtid = intf.rtid;
       }
@@ -410,10 +417,8 @@ class NetworkMonitorSensor extends Sensor {
       cfg.sampleCount = this.getCfgNumber(cfg,'sampleCount',5,1);
       let bindIP = null;
       if (opts.intf) {
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_DNS, opts.intf);
+        if (notReady) return notReady;
         bindIP = sysManager.myIp(opts.intf);
         if (!bindIP) {
           log.error(`Cannot find IP address to bind on interface ${opts.intf}, skip dns test on it`);
@@ -452,6 +457,9 @@ class NetworkMonitorSensor extends Sensor {
         }
       };
       const results = await Promise.all(cfg.groupTargets.map(sampleFn));
+      // no target could be tested, e.g. the WAN is down, that is not a loss
+      if (results.every(result => result.status !== "OK"))
+        return results[0];
 
       let combinedLossrate = 1;
       let bestData = [];
@@ -494,10 +502,8 @@ class NetworkMonitorSensor extends Sensor {
       cfg.sampleCount = this.getCfgNumber(cfg,'sampleCount',5,1);
       let bindIP = null;
       if (opts.intf) {
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_HTTP, opts.intf);
+        if (notReady) return notReady;
         bindIP = sysManager.myIp(opts.intf);
         if (!bindIP) {
           log.error(`Cannot find IP address to bind on interface ${opts.intf}, skip http test on it`);
