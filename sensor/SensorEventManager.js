@@ -71,7 +71,8 @@ class SensorEventManager extends EventEmitter {
   subscribeEvent() {
     sclient.on("message", (channel, message) => {
       if(channel === this.getRemoteChannel(process.title) || channel === "TO.*") {
-        log.debug(`Got a remote message for channel ${channel}: ${message}`)
+        // the parsed event is logged by emitLocalEvent, where field redaction applies
+        log.debug(`Got a remote message for channel ${channel}, length ${message.length}`)
         try {
           let m = JSON.parse(message)
 
@@ -130,7 +131,8 @@ class SensorEventManager extends EventEmitter {
     (event.suppressEventLogging || event.type === "DeviceUpdate" ? log.verbose : log.info)(
       `New Event: ${event.type}${event.message ? ' -- '+event.message : ''}${from ? ' -- from ' + from : ""}`
     )
-    log.debug(JSON.stringify(event));
+    // log the object, not a string, so redactLog masks secrets (e.g. RecordAction carries request data)
+    log.debug(event);
 
     log.debug(event.type, "subscribers: ", this.listenerCount(event.type));
     let count = this.listenerCount(event.type);

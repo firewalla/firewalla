@@ -85,6 +85,9 @@ class NewDeviceHook extends Hook {
           }
           const skey = `${from}Name`;
           if (name) hostObj[skey] = name;
+          // a device whose DHCP is ignored gets no address on the network it moved to, so this
+          // request is the only thing that reports it there
+          if (event.intf_uuid) hostObj.intf = event.intf_uuid;
 
           const host = await hostManager.getHostAsync(mac)
           await host.update(hostObj, true, true)

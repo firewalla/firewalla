@@ -24,7 +24,6 @@ const l2 = require('../util/Layer2.js');
 const IntelTool = require('../net2/IntelTool');
 const intelTool = new IntelTool();
 const Hashes = require('../util/Hashes.js');
-const f = require('./Firewalla.js');
 const Constants = require('./Constants.js');
 const fc = require('./config.js');
 
@@ -61,10 +60,6 @@ class HostTool {
           this.macEntryCache.del(mac)
         }
       })
-
-      if (f.isMain()) {
-        this.nmap = require('../net2/Nmap.js');
-      }
     }
     return instance;
   }
@@ -265,6 +260,23 @@ class HostTool {
     }
   }
 
+  // the stored address of a device can be stale once DHCP has leased it to another device,
+  // so only the owner's mapping is removed, atomically against a concurrent takeover
+  deleteIPEntryIfOwner(ip, mac) {
+    return rclient.evalAsync(
+      'if redis.call("hget", KEYS[1], "mac") == ARGV[1] then return redis.call("unlink", KEYS[1]) end return 0',
+      1, this.getIPEntryKey(ip), mac
+    )
+  }
+
+  getIPOwner(ip) {
+    return rclient.hgetAsync(this.getIPEntryKey(ip), 'mac')
+  }
+
+  getIPEntryKey(ip) {
+    return net.isIPv4(ip) ? this.getHostKey(ip) : this.getIPv6HostKey(ip)
+  }
+
   getMacKey(mac) {
     return "host:mac:" + mac;
   }
@@ -327,10 +339,11 @@ class HostTool {
         return l2.getMACAsync(ip)
       } else if (fam == 6) {
         let mac = await rclient.hgetAsync(this.getIPv6HostKey(ip), 'mac');
-        if (mac || sysManager.isLinkLocal(ip, 6)) { // nmap neighbor solicit is not accurate for link-local addresses
+        // probe only an address on a monitored LAN; a link-local one needs an interface, which is not known here
+        if (mac || sysManager.isLinkLocal(ip, 6) || !sysManager.inMySubnet6(ip)) {
           return mac;
         } else {
-          mac = await this.nmap.neighborSolicit(ip)
+          mac = await l2.getMAC6Async(ip)
           if (mac && sysManager.isMyMac(mac))
             // should not get neighbor advertisement of Firewalla itself, this is mainly caused by IPv6 spoof
             return null;
@@ -368,6 +381,16 @@ class HostTool {
     return this.getMACEntry(mac)
   }
 
+  // resolves only through host:ip4/host:ip6 records, with no ARP or neighbor probe, so an address
+  // outside the box's subnets (e.g. one left over from an old prefix) maps to the device it was seen on
+  async getMacEntryByIPRecord(ip) {
+    const fam = net.isIP(ip)
+    if (!fam) return null
+    const entry = fam == 4 ? await this.getIPv4Entry(ip) : await this.getIPv6Entry(ip)
+    if (!entry || !entry.mac) return null
+    return this.getMACEntry(entry.mac)
+  }
+
   async getAllMACs() {
     const keys = await rclient.scanResults("host:mac:*");
     return keys.map(key => key.substring(9)).filter(Boolean);
@@ -379,7 +402,8 @@ class HostTool {
   }
 
   async getAllMACEntries() {
-    let macKeys = await this.getAllMACs();
+    // every writer of a host:mac record also indexes it, so this avoids a scan of the whole keyspace
+    let macKeys = await this.getMACsByTime(0);
     let entries = [];
     for (const mac of macKeys) {
       let entry = await this.getMACEntry(mac);
@@ -697,6 +721,50 @@ class HostTool {
     return result
   }
 
+  // system, device and network monitor state, a missing monitorable or network is not checked
+  isMonitoring(monitorable, intfUUID) {
+    const HostManager = require('./HostManager.js');
+    if (!new HostManager().isMonitoring())
+      return false;
+    if (monitorable && !monitorable.isMonitoring())
+      return false;
+    const networkProfile = intfUUID && require('./NetworkProfileManager.js').getNetworkProfile(intfUUID);
+    if (networkProfile && !networkProfile.isMonitoring())
+      return false;
+    return true;
+  }
+
+  // isMonitoring, plus no group of the device or of its network has monitor off.
+  // tags is the getTags() result, when the caller already has it
+  async isRecordingOn(monitorable, intfUUID, tags) {
+    if (!this.isMonitoring(monitorable, intfUUID))
+      return false;
+    if (!tags)
+      tags = await this.getTags(monitorable, intfUUID);
+    const uids = _.flatten(Object.values(tags));
+    // getTags only adds network tags of the types the device has, so read the network's own
+    const networkProfile = intfUUID && require('./NetworkProfileManager.js').getNetworkProfile(intfUUID);
+    if (networkProfile) {
+      const networkTags = await networkProfile.getTransitiveTags();
+      for (const type in networkTags)
+        uids.push(...Object.keys(networkTags[type]));
+    }
+    const TagManager = require('./TagManager.js');
+    return !uids.some(uid => {
+      const tag = TagManager.getTagByUid(uid);
+      return tag && !tag.isMonitoring();
+    });
+  }
+
+  // identity by GUID, else host by MAC; an interface key (if:<uuid>) has no monitorable
+  getMonitorableFast(uid) {
+    const identity = require('./IdentityManager.js').getIdentityByGUID(uid);
+    if (identity || uid.startsWith(Constants.NS_INTERFACE + ':'))
+      return identity;
+    const HostManager = require('./HostManager.js');
+    return new HostManager().getHostFastByMAC(uid);
+  }
+
   async setWlanVendorToCache(mac, wlanVendors) {
     const key = `wlanVendor:${mac.toUpperCase()}`;
     let value = wlanVendors;
@@ -727,11 +795,21 @@ class HostTool {
     }
   }
 
+  // the cached auto group object, null if none or unparsable
   async getWirelessAutoGroup(mac) {
     if (_.isEmpty(mac))
       return null;
     const key = `${Constants.REDIS_KEY_WIRELESS_AUTO_GROUP}${mac}`;
-    return rclient.getAsync(key);
+    const cached = await rclient.getAsync(key);
+    if (!cached)
+      return null;
+    try {
+      const parsed = JSON.parse(cached);
+      return _.isObject(parsed) ? parsed : null;
+    } catch (err) {
+      log.warn(`Invalid wireless auto group cache for ${mac}`, err.message);
+      return null;
+    }
   }
 
   async setWirelessAutoGroup(mac, tagUid, ssid, options = {}) {
