@@ -51,6 +51,23 @@ describe('Test event api', async () => {
   });
 });
 
+describe('Test event id', () => {
+  it('should give events of the same ts different ids', async () => {
+    const ts = Date.now();
+    await eventapi.addEvent({"event_type":"action", "action_type":"test"}, ts);
+    await eventapi.addEvent({"event_type":"action", "action_type":"test"}, ts);
+
+    const ids = (await eventapi.listEvents(ts, ts)).map(e => e.id);
+    await rclient.zremrangebyscoreAsync("event:log", ts, ts);
+    await rclient.hdelAsync("event:last:cache", 'action::["test"]');
+
+    expect(ids).to.have.length(2);
+    expect(ids[0]).to.match(/^[0-9a-f]{8}$/);
+    expect(ids[1]).to.match(/^[0-9a-f]{8}$/);
+    expect(ids[0]).to.not.equal(ids[1]);
+  });
+});
+
 describe('Test event handler state event', function() {
   this.timeout(10000);
 
