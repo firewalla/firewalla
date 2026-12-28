@@ -232,6 +232,10 @@ class CategoryUpdaterBase {
     return Block.getDstSet6(this.shortString(category) + (isStatic ? "_ip" : "_dm"));
   }
 
+  getDomainIPSetNames(category) {
+    return [this.getIPSetName(category), this.getIPSetNameForIPV6(category)];
+  }
+
   getConnectionIPSetName(category) {
     return Block.getConnSet(`${this.shortString(category)}`);
   }
@@ -462,7 +466,7 @@ class CategoryUpdaterBase {
 
     await Block.setupCategoryEnv(category, type, 4096, needComment);
 
-    await dnsmasq.createCategoryMappingFile(category, [this.getIPSetName(category), `${this.getIPSetNameForIPV6(category)}`]);
+    await dnsmasq.createCategoryMappingFile(category, this.getDomainIPSetNames(category));
     dnsmasq.scheduleRestartDNSService();
     this.activeCategories[category] = type
   }

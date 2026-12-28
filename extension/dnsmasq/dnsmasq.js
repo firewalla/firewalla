@@ -823,6 +823,11 @@ module.exports = class DNSMASQ {
     return `redis_${hash ? "hash_" : ""}match:${uid}`;
   }
 
+  // tag conditions use $ separator (not comma); comma would make parse_labels() treat "allow," as the tag name and never match
+  _getCategoryRedisIpsetLine(category, ipsets, labels = []) {
+    return `redis-ipset=/${this._getRedisMatchKey(category, false)}/${ipsets.join(',')}${labels.map(l => `$${l}`).join('')}`;
+  }
+
   async addPolicyCategoryFilterEntry(options) {
     await lock.acquire(LOCK_OPS, async () => {
       options = options || {};
@@ -1275,7 +1280,7 @@ module.exports = class DNSMASQ {
       `redis-hash-match=/${this._getRedisMatchKey(category, true)}/#$${category}_allow`,
       `redis-match-high=/${this._getRedisMatchKey(category, false)}/#$${category}_allow_high`,
       `redis-hash-match-high=/${this._getRedisMatchKey(category, true)}/#$${category}_allow_high`,
-      `redis-ipset=/${this._getRedisMatchKey(category, false)}/${ipsets.join(',')}$${category}_allow$${category}_allow_high` // tag conditions use $ separator (not comma); comma would make parse_labels() treat "allow," as the tag name and never match
+      this._getCategoryRedisIpsetLine(category, ipsets, [`${category}_allow`, `${category}_allow_high`])
     ];
 
     // Append regex members of the target list as dnsmasq re-match directives.
