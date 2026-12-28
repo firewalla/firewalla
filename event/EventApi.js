@@ -98,9 +98,8 @@ class EventApi {
         return (t) => !exclude.includes(t);
     }
 
-    // returns the raw hash and its newest entries that pass the filter, parsed
-    async _listLatestStateEvents(redisKey, filter) {
-        const match = this._stateTypeMatcher(filter);
+    // returns the raw hash and its entries whose state type matches, parsed
+    async _readStateEvents(redisKey, match) {
         const raw = await rclient.hgetallAsync(redisKey) || {};
         const events = {};
         for (const k of Object.keys(raw)) {
@@ -108,6 +107,17 @@ class EventApi {
             if (match(k.split(":", 1)[0]))
                 events[k] = JSON.parse(raw[k]);
         }
+        return { raw, events };
+    }
+
+    // every saved state event of the given types, not capped like the latest state maps below
+    async listStateEvents(types) {
+        return (await this._readStateEvents(KEY_EVENT_STATE_CACHE, t => types.includes(t))).events;
+    }
+
+    // returns the raw hash and its newest entries that pass the filter, parsed
+    async _listLatestStateEvents(redisKey, filter) {
+        const { raw, events } = await this._readStateEvents(redisKey, this._stateTypeMatcher(filter));
         const latest = Object.keys(events)
           .sort( (a,b) => events[b].ts - events[a].ts )
           .slice(0, STATE_CACHE_MAX_KEYS_RETURN)

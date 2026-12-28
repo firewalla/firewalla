@@ -272,6 +272,14 @@ describe('Test latest state events', function() {
     expect(types(all).has("dap_state")).to.be.true;
   });
 
+  it('should list every state event of the given types without the cap', async () => {
+    for (let i = 50; i < 300; i++)
+      hashes["event:state:cache"][`switch_port_state:20:6D:31:A0:01:5F_${i}`] = entry("switch_port_state", `x_${i}`, Date.now() - 1000 * i)[1];
+    const events = await eventapi.listStateEvents(["switch_port_state", "bridge_port_stp_state"]);
+    expect(Object.keys(events).length).to.equal(310);
+    expect([...types(events)]).to.have.members(["switch_port_state", "bridge_port_stp_state"]);
+  });
+
   it('should fall back to default when filter is malformed', async () => {
     const all = await eventapi.listLatestStateEventsAll(true, {include: "ping"});
     expect(Object.keys(all).length).to.equal(151);
