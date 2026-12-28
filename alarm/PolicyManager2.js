@@ -33,6 +33,7 @@ const policyIDKey = "policy:id";
 const policyPrefix = "policy:";
 const initID = 1;
 const POLICY_MAX_ID = 65535; // iptables log use last 16 bit MARK as rule id
+const MAX_IPSET_TESTS = 100000; // in one acl or route check, many more would not finish before batchTest() times out
 // check and write atomically, so a policy deleted by another process is never written back
 const HMSET_IF_EXISTS_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
@@ -3858,7 +3859,73 @@ class PolicyManager2 {
     return sortedRules;
   }
 
-  async getBestMatchRule(rules, localMac, localPort, remoteType, remoteVal = "", remotePort, protocol, direction = "outbound", bypassRules = []) {
+  // returns the members _matchRemote() can match this remote against, by set name. A large set has no
+  // members in the cache, so the kernel is asked, and what it finds there is listed as the set's members
+  async getIpsetsForRemote(ipsetCache, remoteIps, protocol, remotePort) {
+    const tests = [];
+    const members = [];
+    const hasPort = ["tcp", "udp"].includes(protocol) && /^[0-9]{1,5}$/.test(remotePort) && Number(remotePort) <= 65535;
+    // each address becomes part of a line in the input of ipset. net.isIP() accepts any zone after a %
+    const ips = remoteIps.filter(ip => /^[0-9a-fA-F:.]+$/.test(ip) && net.isIP(ip));
+    const largeSets = ipsetCache.largeSets.filter(({ type }) => type === "hash:net,port" ? hasPort : ["hash:ip", "hash:net"].includes(type));
+    // checked before the list is built, a domain can have any number of addresses
+    const ipv6Count = ips.filter(ip => net.isIPv6(ip)).length;
+    const testCount = _.sumBy(largeSets, ({ family }) => family === "inet6" ? ipv6Count : ips.length - ipv6Count);
+    if (testCount > MAX_IPSET_TESTS) {
+      const reason = `Too many ipset tests in one check: ${testCount}, limit ${MAX_IPSET_TESTS}, ${ips.length} addresses, ${largeSets.length} sets`;
+      log.error(reason);
+      throw new Error(reason);
+    }
+    for (const { name, type, family } of largeSets) {
+      const isPortSet = type === "hash:net,port";
+      for (const ip of ips) {
+        if (net.isIP(ip) !== (family === "inet6" ? 6 : 4))
+          continue;
+        // a leading 0 makes ipset read the port as octal
+        tests.push({ set: name, entry: isPortSet ? `${ip},${protocol}:${Number(remotePort)}` : ip });
+        members.push(isPortSet ? `${ip},${protocol}:${remotePort}` : ip);
+      }
+    }
+    if (!tests.length)
+      return ipsetCache.sets;
+
+    const sets = Object.assign({}, ipsetCache.sets);
+    const results = await ipset.batchTest(tests);
+    results.forEach((found, i) => {
+      if (found)
+        (sets[tests[i].set] = sets[tests[i].set] || []).push(members[i]);
+    });
+    return sets;
+  }
+
+  // every ipset _matchRemote() can read for this rule. A large set that is missing here is never tested,
+  // so the rule would not match on it
+  getRemoteIpsetNames(rule) {
+    const targets = _.isEmpty(rule.targets) ? [rule.target] : rule.targets;
+    switch (rule.type) {
+      case "domain":
+      case "dns": {
+        // the rule has either its own sets or the common ones, _matchRemote() decides which
+        const commonSet = (rule.isSecurityBlockPolicy() ? 'sec_' : '') + (rule.action === "allow" ? 'allow_' : 'block_') + (rule.direction === "inbound" ? "ib_" : (rule.direction === "outbound" ? "ob_" : "")) + simpleRuleSetMap[rule.type];
+        return [Block.getDstSet(rule.pid), Block.getDstSet6(rule.pid), commonSet, commonSet + "6"];
+      }
+      case "category":
+        return _.flatMap(targets, target => [
+          categoryUpdater.getIPSetName(target, true), categoryUpdater.getIPSetNameForIPV6(target, true),
+          categoryUpdater.getIPSetName(target, false), categoryUpdater.getIPSetNameForIPV6(target, false),
+          categoryUpdater.getNetPortIPSetName(target), categoryUpdater.getNetPortIPSetNameForIPV6(target),
+          categoryUpdater.getDomainPortIPSetName(target), categoryUpdater.getDomainPortIPSetNameForIPV6(target)
+        ]);
+      case "country":
+        return _.flatMap(targets.map(target => countryUpdater.getCategory(target)), category => [
+          categoryUpdater.getIPSetName(category), categoryUpdater.getIPSetNameForIPV6(category)
+        ]);
+      default:
+        return [];
+    }
+  }
+
+  async getBestMatchRule(rules, localMac, localPort, remoteType, remoteVal = "", remotePort, protocol, direction = "outbound", bypassRules = [], ipsetCache) {
     let remoteIpsToCheck = [];
     switch (remoteType) {
       case "ip":
@@ -3877,10 +3944,9 @@ class PolicyManager2 {
     let matchedRules = [];
     let lastMatchedRuleRank = -1;
 
+    // rules that apply to this device, port, direction and protocol, only the remote is left to match
+    const candidates = [];
     for (const rule of rules) {
-      if (lastMatchedRuleRank > -1 && rule.rank > lastMatchedRuleRank) {
-        break; // no need to check rules with higher rank
-      }
       // rules in rule group will be checked in match_group rule
       if (rule.parentRgId)
         continue;
@@ -3947,6 +4013,19 @@ class PolicyManager2 {
       if (await this._isBypassedFor(rule, localMac, bypassRules)) {
         continue;
       }
+      candidates.push(rule);
+    }
+
+    // the time of the kernel tests grows with sets x addresses, so leave out the sets no candidate reads
+    const groups = candidates.filter(r => r.action === "match_group" || r.type === "match_group").map(r => r.targetRgId);
+    const setNames = new Set(_.flatMap(candidates.concat(rules.filter(r => r.parentRgId && groups.includes(r.parentRgId))), r => this.getRemoteIpsetNames(r)));
+    const largeSets = ipsetCache.largeSets.filter(set => setNames.has(set.name));
+    const ipsets = await this.getIpsetsForRemote({ sets: ipsetCache.sets, largeSets }, remoteIpsToCheck, protocol, remotePort);
+
+    for (const rule of candidates) {
+      if (lastMatchedRuleRank > -1 && rule.rank > lastMatchedRuleRank) {
+        break; // no need to check rules with higher rank
+      }
 
       if (rule.action === "match_group" || rule.type === "match_group") {
         // check rules in the rule group against remote target
@@ -3957,13 +4036,13 @@ class PolicyManager2 {
         for (const subRule of subRules) {
           if (await this._isBypassedFor(subRule, localMac, bypassRules))
             continue;
-          if (await this._matchRemote(subRule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, this.ipsetCache)) {
+          if (await this._matchRemote(subRule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, ipsets)) {
             return subRule;
           }
         }
         continue;
       } else {
-        if (!await this._matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, this.ipsetCache))
+        if (!await this._matchRemote(rule, remoteType, remoteVal, remoteIpsToCheck, protocol, remotePort, ipsets))
           continue;
       }
       // reach here if the rule matches the criteria
@@ -4170,11 +4249,15 @@ class PolicyManager2 {
     return bestMatchPolicy;
   }
 
+  // callers keep the returned cache, a policy update can set this.ipsetCache to null at any time
   async initIpsetCache() {
-    if (!this.ipsetCache || (this.ipsetCacheUpdateTime && Date.now() / 1000 - this.ipsetCacheUpdateTime > 60)) { // ipset cache becomes invalid after 60 seconds
-      this.ipsetCache = await ipset.readAllIpsets() || {};
+    let ipsetCache = this.ipsetCache;
+    if (!ipsetCache || (this.ipsetCacheUpdateTime && Date.now() / 1000 - this.ipsetCacheUpdateTime > 60)) { // ipset cache becomes invalid after 60 seconds
+      ipsetCache = await ipset.readAllIpsets();
+      this.ipsetCache = ipsetCache;
       this.ipsetCacheUpdateTime = Date.now() / 1000
     }
+    return ipsetCache;
   }
 
   /**
@@ -4188,7 +4271,7 @@ class PolicyManager2 {
    * }
    */
   async checkRoute(localMac, localPort, remoteType, remoteVal = "", remotePort, protocol, direction = "outbound") {
-    await this.initIpsetCache();
+    const ipsetCache = await this.initIpsetCache();
 
     if (!this.sortedRoutesCache) {
       let routes = await this.loadActivePoliciesAsync() || [];
@@ -4238,7 +4321,7 @@ class PolicyManager2 {
       activeRules.push(rule);
     }
     let result = null;
-    const bestMatchRoute = await this.getBestMatchRule(activeRules, localMac, localPort, remoteType, remoteVal, remotePort, protocol, direction);
+    const bestMatchRoute = await this.getBestMatchRule(activeRules, localMac, localPort, remoteType, remoteVal, remotePort, protocol, direction, [], ipsetCache);
     if (bestMatchRoute) {
       const matchedTarget = Policy.getMathcedTarget(bestMatchRoute);
       result = {
@@ -4264,7 +4347,7 @@ class PolicyManager2 {
   }
 
   async checkACL(localMac, localPort, remoteType, remoteVal = "", remotePort, protocol, direction = "outbound") {
-    await this.initIpsetCache();
+    const ipsetCache = await this.initIpsetCache();
 
     if (!this.sortedActiveRulesCache) {
       let activeRules = await this.loadActivePoliciesAsync() || [];
@@ -4277,7 +4360,7 @@ class PolicyManager2 {
       this.activeBypassRulesCache = await this.loadActiveBypassPoliciesAsync({includingDisabled: false}) || [];
     }
 
-    return await this.getBestMatchRule(this.sortedActiveRulesCache, localMac, localPort, remoteType, remoteVal, remotePort, protocol, direction, this.activeBypassRulesCache);
+    return await this.getBestMatchRule(this.sortedActiveRulesCache, localMac, localPort, remoteType, remoteVal, remotePort, protocol, direction, this.activeBypassRulesCache, ipsetCache);
   }
 
   async batchPolicy(actions) {
