@@ -140,10 +140,10 @@ class EventNotificationSensor extends Sensor {
     let wanStatus = null;
     for (const type of types) {
       const items = type in MONITOR_METRICS ? await this.monitorItems(MONITOR_METRICS[type]) : this.stateItems(STATE_RULES[type], states, now);
-      for (const { object, start, event } of this.problems(items, this.config[type].lastingSecs * 1000)) {
+      for (const { object, start, event } of this.problems(items, this.config[type].lastingSecs * 1000, now)) {
         const key = `event:notif:${type}:${object}`;
         const lastPush = Number(await rclient.getAsync(key));
-        if (now - start >= NOTIF_EXPIRE * 1000 || start <= lastPush || now - lastPush < this.config[type].cooldown * 1000)
+        if (start <= lastPush || now - lastPush < this.config[type].cooldown * 1000)
           continue;
         if (this.isMuted(type, object, event, _.get(policy, 'app.eventMute'))) {
           log.verbose(`${type} is muted`);
@@ -232,9 +232,11 @@ class EventNotificationSensor extends Sensor {
   }
 
   // One problem per object that has an item lasting long enough. A WAN may have several, e.g. one per
-  // nameserver: the problem starts with the earliest of them, so a later one is not a new problem
-  problems(items, lasting) {
-    return _.values(_.groupBy(items.filter(item => item.object), 'object')).map(group => ({
+  // nameserver: the problem starts with the earliest of them, so a later one is not a new problem.
+  // Items too old to be pushed are left out first, or a target that never answers would hide all others
+  problems(items, lasting, now) {
+    const recent = items.filter(item => item.object && now - item.start < NOTIF_EXPIRE * 1000);
+    return _.values(_.groupBy(recent, 'object')).map(group => ({
       object: group[0].object,
       start: _.min(group.map(item => item.start)),
       event: _.get(_.minBy(group.filter(item => item.duration >= lasting), 'start'), 'event')
