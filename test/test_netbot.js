@@ -735,6 +735,18 @@ describe('test netbot', function(){
     expect(result).to.be.equal('{"origin":{"kkk":111}}');
   });
 
+  it('should record only the changed fields as origin by default', async() => {
+    await netbot._precedeRecord("FFFF056-5ECD-4F93-9201-AFFF7ED", {pid: "1300", action: "qos", disabled: "0"}, {pid: "1300", disabled: "1"});
+    const result = JSON.parse(await rclient.getAsync("_hx:msg:FFFF056-5ECD-4F93-9201-AFFF7ED"));
+    expect(result).to.be.eql({origin: {pid: "1300", disabled: "0"}, diff: ["disabled"]});
+  });
+
+  it('should record the whole rule as origin of a policy update', async() => {
+    await netbot._precedeRecord("FFFF056-5ECD-4F93-9201-AFFF7EE", {pid: "1300", action: "qos", disabled: "0", lastHitFlow: {kind: "flow"}}, {pid: "1300", disabled: "1", lastHitFlow: {kind: "flow"}}, {pid: "1300", action: "qos", disabled: "0"});
+    const result = JSON.parse(await rclient.getAsync("_hx:msg:FFFF056-5ECD-4F93-9201-AFFF7EE"));
+    expect(result).to.be.eql({origin: {pid: "1300", action: "qos", disabled: "0"}, diff: ["disabled"]});
+  });
+
   it('should get event message', async() => {
     expect(await netbot.getNotifEvent("phone_paired", 1, {"eid": "7wZYL2pk6hkzF313f8FkIA", "name": "my1@firewalla.com", "dName": "Device-abc", "ts": 1743556883664})).to.be.eql({
       "msg": "A new phone (Device-abc) is paired with your Firewalla box.",

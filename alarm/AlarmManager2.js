@@ -1573,7 +1573,8 @@ module.exports = class {
     return alarm
   }
 
-  async idsToAlarmsAsync(ids, withDetails = false) {
+  // cleanStale false reads only, for a caller that must not change alarm state
+  async idsToAlarmsAsync(ids, withDetails = false, cleanStale = true) {
     if (!Array.isArray(ids)) throw new Error('Non-array ID input')
 
     const multi = rclient.multi();
@@ -1590,7 +1591,7 @@ module.exports = class {
 
     const results = await multi.execAsync()
 
-    await this.removeStaleResults(results.slice(0, ids.length))
+    if (cleanStale) await this.removeStaleResults(results.slice(0, ids.length))
 
     if (withDetails) {
       for (let i = 0; i < ids.length; i++) {
