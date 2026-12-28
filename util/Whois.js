@@ -6,6 +6,23 @@ const {isIP, isFQDN} = require('validator');
 const whoisClient = require('../lib/whois');
 const camelCase = require("camel-case");
 const psl = require('psl');
+const rclient = require('./redis_manager.js').getRedisClient();
+const Constants = require('../net2/Constants.js');
+
+const RECENT_SERVERS_TTL = 86400;
+
+// keeps the whois servers the box asks for a day, so the box egress sensor knows these port 43 connections are the box's own
+async function rememberServers(servers) {
+  const now = Date.now() / 1000;
+  const key = Constants.REDIS_KEY_WHOIS_RECENT_SERVERS;
+  for (const server of servers) {
+    if (server) {
+      await rclient.zaddAsync(key, now, String(server).toLowerCase());
+    }
+  }
+  await rclient.zremrangebyscoreAsync(key, 0, now - RECENT_SERVERS_TTL);
+  await rclient.expireAsync(key, RECENT_SERVERS_TTL);
+}
 
 const nomatchSignals = [
   'no match',
@@ -100,6 +117,13 @@ class Whois {
     async function _whois(_target, opts) {
       let newOpts = Object.assign({}, opts, {raw: true});
       log.debug("target: ", target, ", opts:", opts, ", newOpts:", newOpts);
+
+      // recorded before connecting, so the record is there when the connection shows up; ip is where the client goes when the name does not resolve
+      try {
+        await rememberServers([opts.host, opts.ip]);
+      } catch (err) {
+        log.warn(`Failed to remember whois server ${opts.host}`, err.message);
+      }
 
       let info = await whoisClient.lookup(_target, newOpts);
       let _info = info;
