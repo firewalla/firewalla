@@ -28,6 +28,9 @@ module.exports = {
   RULE_SEQ_HI: 1,
   RULE_SEQ_REG: 2,
   RULE_SEQ_LO: 3,
+  // rule purposes whose device allow/block rules are enforced in chains and a dnsmasq directory of their
+  // own, switched on and off with the feature of the same name (PurposeRulePlugin)
+  SWITCHED_RULE_PURPOSES: ["dap"],
   // policy ids reserved for synthetic (non-user) iptables rules.
   RESERVED_PID_ADBLOCK_TLS: 65500,
   DEFAULT_VPN_PROFILE_CN: "fishboneVPN1",

@@ -389,10 +389,13 @@ $(acl_off_return_rules FW_SEC_TLS_DROP)
 # device high priority block/allow chains
 -A FW_FIREWALL_HI -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW_HI
+# dap rules of this tier, jumped to from the chain above only while the dap feature is on
+-N FW_DAP_DEV_ALLOW_HI
 -A FW_FIREWALL_HI -j FW_FIREWALL_DEV_ALLOW_HI
 -A FW_FIREWALL_HI -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL_HI -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK_HI
+-N FW_DAP_DEV_BLOCK_HI
 -A FW_FIREWALL_HI -j FW_FIREWALL_DEV_BLOCK_HI
 -A FW_FIREWALL_HI -m mark ! --mark 0x0/0xffff -j FW_DROP
 # device group high priority block/allow chains
@@ -447,10 +450,12 @@ $(acl_off_return_rules FW_SEC_TLS_DROP)
 # device block/allow chains
 -A FW_FIREWALL -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW
+-N FW_DAP_DEV_ALLOW
 -A FW_FIREWALL -j FW_FIREWALL_DEV_ALLOW
 -A FW_FIREWALL -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK
+-N FW_DAP_DEV_BLOCK
 -A FW_FIREWALL -j FW_FIREWALL_DEV_BLOCK
 -A FW_FIREWALL -m mark ! --mark 0x0/0xffff -j FW_DROP
 # initialize device isolation chain
@@ -587,10 +592,12 @@ $(acl_off_return_rules FW_SEC_TLS_DROP)
 # device low priority block/allow chains
 -A FW_FIREWALL_LO -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW_LO
+-N FW_DAP_DEV_ALLOW_LO
 -A FW_FIREWALL_LO -j FW_FIREWALL_DEV_ALLOW_LO
 -A FW_FIREWALL_LO -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL_LO -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK_LO
+-N FW_DAP_DEV_BLOCK_LO
 -A FW_FIREWALL_LO -j FW_FIREWALL_DEV_BLOCK_LO
 -A FW_FIREWALL_LO -m mark ! --mark 0x0/0xffff -j FW_DROP
 # device group low priority block/allow chains

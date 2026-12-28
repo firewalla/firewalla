@@ -177,6 +177,19 @@ class Policy {
     return hostTool.isMacAddress(this.target) ? [this.target] : this.scope;
   }
 
+  // the purpose whose own iptables chains and dnsmasq directory the rule is enforced in, so that the purpose's
+  // feature switches it (Constants.SWITCHED_RULE_PURPOSES). only device allow and block rules have them, any other
+  // rule of the purpose is enforced as if it had none
+  getSwitchedPurpose() {
+    if (!Constants.SWITCHED_RULE_PURPOSES.includes(this.purpose))
+      return undefined;
+    const onDevices = !(_.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids)) && _.isEmpty(this.tag) && !this.parentRgId;
+    if (onDevices && ["allow", "block", "app_block"].includes(this.action || "block"))
+      return this.purpose;
+    log.warn(`Policy ${this.pid} of purpose ${this.purpose} is enforced outside the ${this.purpose} chains, its feature does not switch it`);
+    return undefined;
+  }
+
   // a resolve rule for devices only: no group, network or rule group, and not all devices
   isDeviceScopedResolveRule() {
     return this.action === "resolve" && !(_.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids)) &&
