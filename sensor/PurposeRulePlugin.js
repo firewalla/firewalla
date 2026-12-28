@@ -125,19 +125,20 @@ class PurposeRulePlugin extends Sensor {
   }
 
   async _reenforceRule(rule, disabled) {
-    let rulePauseData = { "idleTs": "", "disabled": disabled, "updatedTime": Date.now() / 1000 };
-    const newRule = new Policy(Object.assign({}, rule, rulePauseData));
-    const oldRule = new Policy(rule);
     const PolicyManager2 = require('../alarm/PolicyManager2.js');
     const pm2 = new PolicyManager2();
-    try {
-      await pm2.updatePolicyAsync(newRule);
-    } catch (err) {
+    // write only the pause fields: the rule was read before this, and writing all of it back would
+    // revert a change made to it since (by fwdap or the app)
+    const pauseData = { idleTs: "", disabled, updatedTime: Date.now() / 1000 };
+    // read with the write, so the teardown targets what is enforced even if the rule is edited or deleted
+    // right after: either sees it paused and leaves the teardown to this reenforce
+    const oldRule = await pm2.updateFieldsIfExistsGetOld(rule.pid, pauseData);
+    if (!oldRule) {
       // deleted meanwhile (e.g. by fwdap), don't write it back or enforce it
-      if (err.message !== "Policy not exist") throw err;
       log.info(`Purpose rule ${rule.pid} no longer exists, skip`);
       return;
     }
+    const newRule = new Policy(Object.assign({}, oldRule, pauseData));
     pm2.tryPolicyEnforcement(newRule, "reenforce", oldRule);
   }
 

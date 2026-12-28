@@ -38,6 +38,12 @@ const HMSET_IF_EXISTS_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 redis.call('HMSET', KEYS[1], unpack(ARGV))
 return 1`;
+// same, and returns the fields as they were before the write, empty if the policy is gone
+const HMSET_IF_EXISTS_GET_OLD_LUA = `
+local old = redis.call('HGETALL', KEYS[1])
+if #old == 0 then return old end
+redis.call('HMSET', KEYS[1], unpack(ARGV))
+return old`;
 // hit count and the latest hit time of a policy, only while it exists; lastHitTs never goes back
 const ADD_HIT_STATS_IF_EXISTS_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
@@ -489,6 +495,12 @@ class PolicyManager2 {
   // writes the fields only while the policy exists, so a deleted policy is never recreated, not even in part
   async updateFieldsIfExists(pid, fields) {
     return await rclient.evalAsync(HMSET_IF_EXISTS_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields))) == 1;
+  }
+
+  // same as updateFieldsIfExists, and returns the policy as it was right before the write, null if it is gone
+  async updateFieldsIfExistsGetOld(pid, fields) {
+    const old = await rclient.evalAsync(HMSET_IF_EXISTS_GET_OLD_LUA, 1, policyPrefix + pid, ..._.flatten(Object.entries(fields)));
+    return _.isEmpty(old) ? null : new Policy(_.fromPairs(_.chunk(old, 2)));
   }
 
   // same as updateFieldsIfExists, queued on a batch; its result is 1 if written, 0 if the policy is gone
