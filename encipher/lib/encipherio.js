@@ -17,6 +17,7 @@
 let ursa = null
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const request = require('../../vendor_lib/requestretry');
 const uuid = require("uuid");
 const io2 = require('socket.io-client');
@@ -33,6 +34,7 @@ const config = require('../../net2/config.js');
 const fConfig = require('../../net2/config.js').getConfig();
 const { delay } = require('../../util/util.js')
 const { rrWithErrHandling } = require('../../util/requestWrapper.js')
+const { encodeFields, verifyMessage } = require('../../util/signedMessage.js')
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 // const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const era = require('../../event/EventRequestApi.js')
@@ -44,6 +46,9 @@ const rp = require('request-promise');
 
 const NODE_VERSION_SUPPORTS_RSA = 12
 const LOGIN_SIG_VERSION = 1
+const MSG_MAX_AGE = 300 // seconds
+const MSG_MAX_AHEAD = 30 // of the box's clock
+const refusal = (errID, msg, data) => ({ code: 403, errID, msg, data })
 // const NOTIF_ONLINE_INTERVAL = fConfig.timing['notification.box_onlin.cooldown'] || 900
 const NOTIF_OFFLINE_THRESHOLD = fConfig.timing['notification.box_offline.threshold'] || 900
 const NOTIF_WAN_DOWN_THRESHOLD = fConfig.timing['notification.wan_down.threshold'] || 15
@@ -266,26 +271,18 @@ let legoEptCloud = class {
   // the assertion fields that prove possession of the private key
   async signLogin() {
     const { nonce } = await this.loginRequest('/login/challenge', {})
-    const version = Buffer.alloc(8)
-    version[7] = LOGIN_SIG_VERSION
     // not from the file: early node 12 releases saved it as pkcs1
     const publicKeyDer = this.myPublicKey.export({type:'spki', format:'der'})
 
     const sign = crypto.createSign('RSA-SHA256')
-    for (const field of [
+    sign.update(encodeFields([
       'fw-ept-login',
-      version,
+      LOGIN_SIG_VERSION,
       this.endpoint.split('/').pop(),
       this.appId,
       crypto.createHash('sha256').update(publicKeyDer).digest(),
       Buffer.from(nonce, 'base64'),
-    ]) {
-      const bytes = Buffer.from(field)
-      const length = Buffer.alloc(4)
-      length.writeUInt32BE(bytes.length, 0)
-      sign.update(length)
-      sign.update(bytes)
-    }
+    ]))
     return { sigVersion: LOGIN_SIG_VERSION, nonce, signature: sign.sign(this.myprivkeyfile, 'base64') }
   }
 
@@ -986,13 +983,67 @@ let legoEptCloud = class {
           reject(new Error("decrypt_error"));
           return;
         }
-        const msgJson = this._parseJsonSafe(decrypted);
-        if (msgJson != null)
-          resolve({ decrypted: msgJson, scheme: this._schemeOf(env) });
-        else
-          reject(new Error("Malformed JSON"));
+        this._parseAppMessage(decrypted).then(msgJson => {
+          if (msgJson != null)
+            resolve({ decrypted: msgJson, scheme: this._schemeOf(env) });
+          else
+            reject(new Error("Malformed JSON"));
+        }, reject);
       });
     });
+  }
+
+  // Every message that comes in encrypted is parsed here. `signature` holds the eid of a verified
+  // sender with the time and id of the message, or the error to refuse its commands with.
+  // It is empty when unsigned.
+  async _parseAppMessage(text) {
+    const msg = this._parseJsonSafe(text);
+    if (!_.isObject(msg)) return null;
+    msg.signature = msg.sig ? await this._checkSignature(text, msg) : {};
+    return msg;
+  }
+
+  async _checkSignature(text, msg) {
+    const claimedEid = _.get(msg, 'message.appInfo.eid');
+    try {
+      const { eid, ts, id } = verifyMessage(text, this._localGid());
+      if (eid !== claimedEid) throw new Error(`signed by ${eid}`);
+      if (!await this._isMember(eid)) throw new Error('not a member');
+
+      await rclient.saddAsync(Constants.REDIS_KEY_EPT_MEMBERS_SIGNED, eid);
+      return { eid, ts, id };
+    } catch (err) {
+      log.error('Failed to verify message from', claimedEid, err.message);
+      return { err: refusal("ERR_SIGNATURE_INVALID", "This request could not be verified.") };
+    }
+  }
+
+  // Call right before a command runs. The error to refuse it with, or null for a new message.
+  async refuseOldOrRepeated({ eid, ts, id }) {
+    const now = Math.floor(Date.now() / 1000);
+    // ids may be lost in a reboot, so nothing that can be from before it is accepted
+    if (ts < Math.max(now - MSG_MAX_AGE, now - os.uptime() + MSG_MAX_AHEAD) || ts > now + MSG_MAX_AHEAD)
+      return refusal("ERR_REQUEST_EXPIRED", "The time on this phone or on the box is wrong.", { ts: now });
+
+    const key = `${Constants.REDIS_KEY_EPT_MSG_ID_PREFIX}${eid}:${id}`;
+    const first = await rclient.setAsync(key, 1, 'NX', 'EX', MSG_MAX_AGE + MSG_MAX_AHEAD + 60);
+    return first ? null : refusal("ERR_REQUEST_REPEATED", "This request was already received.");
+  }
+
+  async _isMember(eid) {
+    const found = () => {
+      const cache = this.groupCache[this.gid];
+      return Boolean(cache && cache.group.symmetricKeys.some(k => k.eid === eid));
+    }
+    if (found()) return true;
+    // may be paired just now, ask the cloud at most once a minute
+    if (!this.disconnectCloud && !this.membersAsked)
+      this.membersAsked = this.groupFind(this.gid)
+        .catch(err => log.error('Failed to refresh group members', err.message))
+        .then(() => { setTimeout(() => this.membersAsked = null, 60 * 1000) });
+    // other messages wait behind this one
+    await Promise.race([this.membersAsked, delay(5000)]);
+    return found();
   }
 
   // IV-aware response encryption for the netbot req/response path. Encrypts body
@@ -1204,7 +1255,7 @@ let legoEptCloud = class {
   receiveMessage(gid, msg, callback) {
     log.debug("Got encrypted message from group", gid);
 
-    this.getKey(gid, false, (err, key) => {
+    this.getKey(gid, false, async (err, key) => {
       if (err != null && key == null) {
         log.error("Got error when fetching key:", err);
         callback(err, null);
@@ -1228,7 +1279,7 @@ let legoEptCloud = class {
         return;
       }
 
-      let msgJson = this._parseJsonSafe(decryptedMsg);
+      const msgJson = await this._parseAppMessage(decryptedMsg);
       if (msgJson != null) {
         callback(null, msgJson);
       } else {
@@ -1256,7 +1307,7 @@ let legoEptCloud = class {
 
       //log('getmsg from group ',gid,' url ',options.uri);
 
-      request(options, (err2, httpResponse, body) => {
+      request(options, async (err2, httpResponse, body) => {
         if (err2 != null) {
           let stack = new Error().stack;
           log.error("Error while requesting ", err2, stack);
@@ -1299,7 +1350,7 @@ let legoEptCloud = class {
             continue;
           }
 
-          const message = this._parseJsonSafe(decrypted);
+          const message = await this._parseAppMessage(decrypted);
           if (message == null) {
             continue;
           }
@@ -1312,6 +1363,7 @@ let legoEptCloud = class {
             'message': message.message, // text message within the message
             'obj': message, // decoded message
             'fromEid': obj.fromUid,
+            'signature': message.signature,
           });
         }
         callback(err, messages);
