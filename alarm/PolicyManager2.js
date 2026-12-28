@@ -143,6 +143,7 @@ const simpleRuleSetMap = {
 }
 
 const validActions = ["block", "allow", "qos", "route", "match_group", "alarm", "resolve", "address", "snat", "bypass"];
+const DEVICE_RESOLVER_ERROR = "Resolver must be an IP address, optionally #port";
 
 // the cloud counts every policy feedback as a block, so only blocking policies report
 const intelFeedbackActions = ["block", "app_block"];
@@ -539,6 +540,11 @@ class PolicyManager2 {
       }
     }
 
+    // a stored rule with a bad resolver can still be disabled and enabled
+    const bad = p => p.isDeviceResolveRule() && !p.isDeviceUpstreamRule();
+    if (bad(merged) && (!bad(existing) || merged.resolver !== existing.resolver || merged.action !== existing.action))
+      throw new Error(DEVICE_RESOLVER_ERROR);
+
     await this._hmsetIfExists(merged);
 
     const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
@@ -589,6 +595,10 @@ class PolicyManager2 {
     try {
       if (this.isFirewallaOrCloud(policy) && (policy.action || "block") === "block") {
         callback(new Error("To keep Firewalla Box running normally, Firewalla Box or Firewalla Cloud can't be blocked."));
+        return
+      }
+      if (policy.isDeviceResolveRule() && !policy.isDeviceUpstreamRule()) {
+        callback(new Error(DEVICE_RESOLVER_ERROR));
         return
       }
       let policies = await this.getSamePolicies(policy)
@@ -1553,9 +1563,7 @@ class PolicyManager2 {
         break;
       case "mac":
       case "internet":
-        if (target && ht.isMacAddress(target)) {
-          commonOptions.scope = [target];
-        }
+        commonOptions.scope = bypassPolicy.getDeviceScope();
         needBypassIptables = true;
         break;
       case "dns":
@@ -1817,6 +1825,7 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const deviceUpstream = policy.isDeviceScopedUpstreamRule();
 
     let remoteSet4 = null;
     let remoteSet6 = null;
@@ -1920,17 +1929,13 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        // target: "TAG" is a placeholder for various rules from App
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
             if (action != "block" || policy.dnsmasq_only) { // dnsmasq_only + block indicates if DNS block should be applied on internet block
               // empty string matches all domains
-              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
               dnsmasq.scheduleRestartDNSService();
             }
           }
@@ -1966,7 +1971,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) { // always implement allow rule in dnsmasq, but implement block rule only in iptables
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -2069,7 +2074,7 @@ class PolicyManager2 {
         const matchType = "re";
 
         const flag = await dnsmasq.addPolicyFilterEntry([target], {
-          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType
+          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, deviceUpstream
         }).catch((err) => {
           log.error("Failed to add dnsmasq policy entry", err);
         });
@@ -2692,10 +2697,7 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
@@ -3800,7 +3802,7 @@ class PolicyManager2 {
         case "mac":
         case "internet":
           if (ht.isMacAddress(target)) {
-            rule.scope = [target];
+            rule.scope = rule.getDeviceScope();
             rule.rank = 0;
           }
           break;

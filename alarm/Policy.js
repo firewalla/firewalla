@@ -30,7 +30,7 @@ const _ = require('lodash');
 const flat = require('flat');
 const Constants = require('../net2/Constants.js');
 const { hasControlChar, isRuleIdValid, isRuleMatchValueValid, isRuleProtocolValid,
-  isDscpClassValid, isIpInSubnet } = require('../util/util.js');
+  isDscpClassValid, isIpInSubnet, isDnsServer } = require('../util/util.js');
 const POLICY_MIN_EXPIRE_TIME = 60 // if policy is going to expire in 60 seconds, don't bother to enforce it.
 
 function arraysEqual(a, b) {
@@ -170,6 +170,31 @@ class Policy {
     }
 
     this.timestamp = this.timestamp || new Date() / 1000;
+  }
+
+  // legacy mac rules from the app carry the device in target, "TAG" there is a placeholder
+  getDeviceScope() {
+    return hostTool.isMacAddress(this.target) ? [this.target] : this.scope;
+  }
+
+  // a resolve rule for devices only: no group, network or rule group, and not all devices
+  isDeviceScopedResolveRule() {
+    return this.action === "resolve" && !(_.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids)) &&
+      _.isEmpty(this.tag) && !this.parentRgId && !this.localPort && !this.remotePort && this.direction !== "inbound";
+  }
+
+  // the upstream of all of a device's queries
+  isDeviceResolveRule() {
+    return (this.type === "mac" || this.type === "internet") && this.isDeviceScopedResolveRule();
+  }
+
+  // "#" and non-IP resolvers stay at regular priority: a high "server=/domain/#" is an allow that beats blocks
+  isDeviceScopedUpstreamRule() {
+    return this.isDeviceScopedResolveRule() && isDnsServer(this.resolver);
+  }
+
+  isDeviceUpstreamRule() {
+    return this.isDeviceResolveRule() && isDnsServer(this.resolver);
   }
 
   isSchedulingPolicy() {
