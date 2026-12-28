@@ -1825,6 +1825,7 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const purpose = policy.getSwitchedPurpose();
     const deviceUpstream = policy.isDeviceScopedUpstreamRule();
 
     let remoteSet4 = null;
@@ -1935,7 +1936,7 @@ class PolicyManager2 {
             const scheduling = policy.isSchedulingPolicy();
             if (action != "block" || policy.dnsmasq_only) { // dnsmasq_only + block indicates if DNS block should be applied on internet block
               // empty string matches all domains
-              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
+              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType, deviceUpstream, purpose }).catch(() => { });
               dnsmasq.scheduleRestartDNSService();
             }
           }
@@ -1971,7 +1972,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) { // always implement allow rule in dnsmasq, but implement block rule only in iptables
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType, deviceUpstream }).catch(() => { });
+            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType, deviceUpstream, purpose }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -1995,7 +1996,7 @@ class PolicyManager2 {
             await ipset.create(remoteSet4, "hash:ip", false, { timeout: ipttl });
             await ipset.create(remoteSet6, "hash:ip", true, { timeout: ipttl });
             // register ipset update in dnsmasq config so that it will immediately take effect in ip level
-            await dnsmasq.addIpsetUpdateEntry([target], [remoteSet4, remoteSet6], pid);
+            await dnsmasq.addIpsetUpdateEntry([target], [remoteSet4, remoteSet6], pid, purpose);
             dnsmasq.scheduleRestartDNSService();
           } else { //dnsmasq_only
               if (isBlockOrdisturb) {
@@ -2034,7 +2035,7 @@ class PolicyManager2 {
               tlsHostSet: tlsHostSet
             });
             if (!policy.dnsmasq_only) {
-              await dnsmasq.addIpsetUpdateEntry([target], [set, `${set}6`], pid);
+              await dnsmasq.addIpsetUpdateEntry([target], [set, `${set}6`], pid, purpose);
               dnsmasq.scheduleRestartDNSService();
             }
             if (policy.blockby == 'fastdns') {
@@ -2074,7 +2075,7 @@ class PolicyManager2 {
         const matchType = "re";
 
         const flag = await dnsmasq.addPolicyFilterEntry([target], {
-          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, deviceUpstream
+          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, deviceUpstream, purpose
         }).catch((err) => {
           log.error("Failed to add dnsmasq policy entry", err);
         });
@@ -2144,7 +2145,8 @@ class PolicyManager2 {
               parentRgId,
               seq,
               wanUUID,
-              routeType
+              routeType,
+              purpose
             });
             if (policy.useBf) {
               // useBf only applies to original categories, not TLX-fw-* derived targets
@@ -2153,7 +2155,7 @@ class PolicyManager2 {
                 await domainBlock.blockCategory({
                   pid,
                   scope: scope, categories: bfTargets.map(t => categoryUpdater.getBfCategoryName(t)), intfs, guids,
-                  action: action, tags, parentRgId, seq, wanUUID, routeType, append: true
+                  action: action, tags, parentRgId, seq, wanUUID, routeType, purpose, append: true
                 });
               }
             }
@@ -2270,7 +2272,7 @@ class PolicyManager2 {
       localPortSet, /*remoteSet4, remoteSet6,*/ remoteTupleCount, remoteNegate, remotePortSet, proto: protocol,
       action, direction, createOrDestroy: "create", ctstate,
       trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
-      wanUUID, security, targetRgId, seq, // tlsHostSet, tlsHost,
+      wanUUID, security, targetRgId, seq, purpose, // tlsHostSet, tlsHost,
       subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate,
       qosSubKey: policy.qosSubKey
     }
@@ -2606,6 +2608,7 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const purpose = policy.getSwitchedPurpose();
 
     let remoteSet4 = null;
     let remoteSet6 = null;
@@ -2702,7 +2705,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
             // empty string matches all domains
-            await dnsmasq.removePolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, wanUUID, routeType }).catch(() => { });
+            await dnsmasq.removePolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, wanUUID, routeType, purpose }).catch(() => { });
             dnsmasq.scheduleRestartDNSService();
           }
         }
@@ -2731,7 +2734,7 @@ class PolicyManager2 {
         }
 
         if (!policy.dnsmasq_only) {
-          await dnsmasq.removeIpsetUpdateEntry(pid);
+          await dnsmasq.removeIpsetUpdateEntry(pid, purpose);
           dnsmasq.scheduleRestartDNSService();
         }
 
@@ -2739,7 +2742,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) {
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, wanUUID, routeType }).catch(() => { });
+            const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, wanUUID, routeType, purpose }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -2793,7 +2796,7 @@ class PolicyManager2 {
             if (this.checkValidDomainRE(target)) {
               const scheduling = policy.isSchedulingPolicy();
               const matchType = "re";
-              const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType }).catch(() => { });
+              const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, purpose }).catch(() => { });
               if (flag !== "skip_restart") {
                 dnsmasq.scheduleRestartDNSService();
               }
@@ -2872,7 +2875,8 @@ class PolicyManager2 {
               parentRgId,
               seq,
               wanUUID,
-              routeType
+              routeType,
+              purpose
             });
           }
         }
@@ -2976,7 +2980,7 @@ class PolicyManager2 {
       localPortSet, /*remoteSet4, remoteSet6,*/ remoteTupleCount, remoteNegate, remotePortSet, proto: protocol,
       action, direction, createOrDestroy: "destroy", ctstate,
       trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
-      wanUUID, security, targetRgId, seq, // tlsHostSet, tlsHost,
+      wanUUID, security, targetRgId, seq, purpose, // tlsHostSet, tlsHost,
       subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate,
       qosSubKey: policy.qosSubKey
     }
@@ -3213,7 +3217,8 @@ class PolicyManager2 {
     let ipsets = [];
     let ipsetContent = ""; // for string matching
     try {
-      let cmdResult = await exec("sudo iptables -w -S | grep -E 'FW_FIREWALL'");
+      const chainPrefixes = ["FW_FIREWALL", ...Constants.SWITCHED_RULE_PURPOSES.map(p => `FW_${p.toUpperCase()}_`)];
+      let cmdResult = await exec(`sudo iptables -w -S | grep -E '${chainPrefixes.join("|")}'`);
       let iptableFW = cmdResult.stdout.toString().trim(); // iptables content
       cmdResult = await execFile("sudo", ["ipset", "-S"]);
       let cmdResultContent = cmdResult.stdout.toString().trim().split('\n');

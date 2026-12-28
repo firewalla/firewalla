@@ -62,7 +62,7 @@ describe('policy defaults', function () {
   it('clears timers on every class and leaves dapAdmin to fwdap', () => {
     for (const cls of [Host, NetworkProfile, Identity, HostManager]) {
       const d = cls.defaultPolicy();
-      // fwdap resolves an unset dapAdmin from group, network and system, PurposeRulePlugin would resume the rules
+      // fwdap resolves an unset dapAdmin from group, network and system
       expect('dapAdmin' in d).to.eql(false);
       expect(d.qosTimer).to.eql({});
       expect(d.aclTimer).to.eql({});
