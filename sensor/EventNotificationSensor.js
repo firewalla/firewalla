@@ -124,8 +124,9 @@ class EventNotificationSensor extends Sensor {
       const wanBack = await this.check().catch((err) => {
         log.error('Failed to check network problems', err.message);
       });
-      // many boxes may get their WAN back together. At least half a minute, for FireApi to log in to the cloud
-      this.schedule(wanBack ? TICK * (1 + Math.random()) / 2 : TICK);
+      // many boxes may get their WAN back together. At least a minute, so that
+      // FireApi can log in to the cloud and the DNS service check, which runs every minute, can recover
+      this.schedule(wanBack ? TICK * (1 + Math.random() / 2) : TICK);
     }, delay);
   }
 

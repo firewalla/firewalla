@@ -214,6 +214,26 @@ describe('EventNotificationSensor', () => {
       expect(pushes).to.have.length(1);
     });
 
+    it('checks again 60 to 90 s after the WAN came back', async () => {
+      const { setTimeout, Math: { random } } = global;
+      const timers = [];
+      global.setTimeout = (fn, delay) => timers.push({ fn, delay });
+      try {
+        sensor.check = async () => true;
+        for (const value of [0, 1]) {
+          Math.random = () => value;
+          sensor.schedule(0);
+          await timers[timers.length - 1].fn();
+        }
+        sensor.check = async () => false;
+        await timers[timers.length - 1].fn();
+      } finally {
+        global.setTimeout = setTimeout;
+        Math.random = random;
+      }
+      expect(timers.map(t => t.delay)).to.deep.equal([0, MIN, 0, 1.5 * MIN, MIN]);
+    });
+
     it('sends nothing without an event to open', async () => {
       offline(1);
       log = [];
