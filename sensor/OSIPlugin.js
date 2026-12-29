@@ -15,6 +15,7 @@
 'use strict';
 
 const _ = require('lodash');
+const { Address4 } = require('ip-address');
 const { execFile } = require('child-process-promise');
 const log = require('../net2/logger.js')(__filename);
 const sem = require('../sensor/SensorEventManager.js').getInstance();
@@ -49,6 +50,9 @@ const OSI_KEY_TMP = "osi:active:tmp";
 const OSI_RULES_KEY_TMP = "osi:rules:active:tmp";
 const OSI_ADMIN_STOP_KEY = "osi:admin:stop";
 const OSI_ADMIN_TIMEOUT = "osi:admin:timeout";
+
+// peers with static IPs only, an OpenVPN client may come back with another IP after a reboot
+const OSI_PEER_NAMESPACES = [Constants.NS_WG_PEER, Constants.NS_AMNEZIAWG_PEER];
 
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 
@@ -440,10 +444,18 @@ class OSIPlugin extends Sensor {
     }
   }
 
+  // identity only supports ipv4 at this moment. A single address that the ipv4 hash:net set can't take,
+  // ipv6 or /0, makes ipset restore drop the whole batch at boot
+  getIdentitySubnets(identity) {
+    return identity.getIPs().filter(ip => {
+      const addr = new Address4(ip);
+      return addr.isValid() && addr.subnetMask > 0;
+    });
+  }
+
   async processIdentity(identity, key) {
     // identity,I1kq9nSVIMnIwZmtNV17TQshU5+O4JkrrKKy/fl9I00=,10.11.12.13/32
-    for (const ip of identity.getIPs()) {
-      // identity only supports ipv4 at this moment
+    for (const ip of this.getIdentitySubnets(identity)) {
       await rclient.saddAsync(key, `identity,${identity.getUniqueId()},${ip}`);
     }
   }
@@ -475,7 +487,7 @@ class OSIPlugin extends Sensor {
           tags.push(...uids);
         }
         if (tags.includes(tagId)) {
-          for (const ip of identity.getIPs()) {
+          for (const ip of this.getIdentitySubnets(identity)) {
             // identityTag,1,I1kq9nSVIMnIwZmtNV17TQshU5+O4JkrrKKy/fl9I00=,10.11.12.13/32
             await rclient.saddAsync(key, `identityTag,${tagId},${identity.getUniqueId()},${ip}`);
           }
@@ -510,18 +522,10 @@ class OSIPlugin extends Sensor {
       // identity
     } else if (!_.isEmpty(policy.guids)) {
       for (const guid of policy.guids) {
-        // identity
-        // wireguard vpn device
-        if (guid.startsWith("wg_peer:")) {
-          const matchIdentity = guid.replace("wg_peer:", "");
-
-          for (const identities of Object.values(identityManager.getAllIdentities())) {
-            for (const identity of Object.values(identities)) {
-              if (matchIdentity === identity.getUniqueId()) {
-                await this.processIdentity(identity, key);
-              }
-            }
-          }
+        const identity = identityManager.getIdentityByGUID(guid);
+        // the peer may have been deleted while its rule is still there
+        if (identity && OSI_PEER_NAMESPACES.includes(identity.constructor.getNamespace())) {
+          await this.processIdentity(identity, key);
         }
       }
     } else { // all devices, add all networks in
