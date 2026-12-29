@@ -238,6 +238,22 @@ describe('Bypass', function () {
       expect(addCategoryFilterEntryCalls).to.have.length(2);
     });
 
+    it('enforce category: each entry names only the affected policies that produce its category', async () => {
+      policyMap = {
+        d4: makePolicy({ target: 'social_media', seq: Constants.RULE_SEQ_REG }),
+        d5: makePolicy({ target: 'social_media', seq: Constants.RULE_SEQ_REG }),
+        d6: makePolicy({ target: 'ads', seq: Constants.RULE_SEQ_REG }),
+      };
+      await Bypass.bypassDNSRules({
+        pid: 'bp2', affectedPids: ['d4', 'd5', 'd6'],
+        tags: [], intfs: [], scope: [], guids: [],
+        action: 'enforce', targets: ['social_media', 'ads'], type: 'category',
+      });
+      const byCategory = Object.fromEntries(addCategoryFilterEntryCalls.map(c => [c.categories[0], c.affectedPids]));
+      expect(byCategory.social_media).to.have.members(['d4', 'd5']);
+      expect(byCategory.ads).to.deep.equal(['d6']);
+    });
+
     it('enforce category: hi-seq and normal-seq of the same name are distinct keys', async () => {
       policyMap = {
         d7: makePolicy({ target: 'social_media', seq: Constants.RULE_SEQ_HI }),

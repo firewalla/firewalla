@@ -49,6 +49,7 @@ return 1`;
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_POLICY_ID = "LOCK_POLICY_ID";
+const LOCK_DEVICE_CLEANUP = "LOCK_DEVICE_CLEANUP";
 const { Address4, Address6 } = require('ip-address');
 const Host = require('../net2/Host.js');
 const Constants = require('../net2/Constants.js');
@@ -101,7 +102,7 @@ const ipset = require('../net2/Ipset.js');
 const blockControl = require('../control/BlockControl.js');
 const _ = require('lodash');
 
-const { delay, isSameOrSubDomain, batchKeyExists, isDomainTargetValid } = require('../util/util.js');
+const { delay, isSameOrSubDomain, batchKeyExists, isDomainTargetValid, isIpInSubnet } = require('../util/util.js');
 const validator = require('validator');
 const iptool = require('ip');
 const util = require('util');
@@ -143,6 +144,7 @@ const simpleRuleSetMap = {
 }
 
 const validActions = ["block", "allow", "qos", "route", "match_group", "alarm", "resolve", "address", "snat", "bypass"];
+const DEVICE_RESOLVER_ERROR = "Resolver must be an IP address, optionally #port";
 
 // the cloud counts every policy feedback as a block, so only blocking policies report
 const intelFeedbackActions = ["block", "app_block"];
@@ -539,6 +541,11 @@ class PolicyManager2 {
       }
     }
 
+    // a stored rule with a bad resolver can still be disabled and enabled
+    const bad = p => p.isDeviceResolveRule() && !p.isDeviceUpstreamRule();
+    if (bad(merged) && (!bad(existing) || merged.resolver !== existing.resolver || merged.action !== existing.action))
+      throw new Error(DEVICE_RESOLVER_ERROR);
+
     await this._hmsetIfExists(merged);
 
     const emptyStringCheckKeys = ["expire", "expireTs", "cronTime", "duration", "activatedTime", "idleTs",
@@ -552,13 +559,18 @@ class PolicyManager2 {
         await rclient.hdelAsync(policyKey, key);
     }
 
-    if (!merged.hasOwnProperty('scope') || _.isEmpty(merged.scope)) {
+    // an update that carries no device field must not delete one: the field is already empty in the
+    // snapshot this merged, and a device cleanup may have written it in the meantime. losing it
+    // would leave the rule applied to everything. scope and guids go together, since a rule written
+    // before the guids field existed keeps its identities in scope
+    const devicesGiven = policy.hasOwnProperty('scope') || policy.hasOwnProperty('guids');
+    if (devicesGiven && _.isEmpty(merged.scope)) {
       await rclient.hdelAsync(policyKey, "scope");
     }
-    if (!merged.hasOwnProperty('tag') || _.isEmpty(merged.tag)) {
+    if (policy.hasOwnProperty('tag') && _.isEmpty(merged.tag)) {
       await rclient.hdelAsync(policyKey, "tag");
     }
-    if (!merged.hasOwnProperty('guids') || _.isEmpty(merged.guids)) {
+    if (devicesGiven && _.isEmpty(merged.guids)) {
       await rclient.hdelAsync(policyKey, "guids");
     }
     if (!merged.hasOwnProperty('appTimeUsage') || _.isEmpty(merged.appTimeUsage)) {
@@ -589,6 +601,10 @@ class PolicyManager2 {
     try {
       if (this.isFirewallaOrCloud(policy) && (policy.action || "block") === "block") {
         callback(new Error("To keep Firewalla Box running normally, Firewalla Box or Firewalla Cloud can't be blocked."));
+        return
+      }
+      if (policy.isDeviceResolveRule() && !policy.isDeviceUpstreamRule()) {
+        callback(new Error(DEVICE_RESOLVER_ERROR));
         return
       }
       let policies = await this.getSamePolicies(policy)
@@ -878,7 +894,12 @@ class PolicyManager2 {
   // await all async opertions here to ensure errors are caught
   // macs: a mac or guid, or an array of them
   async deleteMacRelatedPolicies(macs) {
-    macs = [].concat(macs)
+    // identities are removed one call per identity, concurrently. two calls reducing the same
+    // rule would each write the list they read, leaving the other's device on the rule
+    return lock.acquire(LOCK_DEVICE_CLEANUP, () => this._deleteMacRelatedPolicies([].concat(macs)));
+  }
+
+  async _deleteMacRelatedPolicies(macs) {
     const macSet = new Set(macs)
     let rules = await this.loadActivePoliciesAsync({ includingDisabled: 1 })
     let policyIds = [];
@@ -886,43 +907,55 @@ class PolicyManager2 {
     let changed = false;
 
     for (let rule of rules) {
-      if (rule.type == 'mac' && macSet.has(rule.target)) {
+      // a mac rule's target is the device the rule applies to, a device rule's target(s) are the
+      // remote devices of an Allowed Devices or disturb rule. both can be a MAC or an identity guid
+      const targets = rule.type == 'mac' || rule.type == 'device' ? Policy.getTargets(rule) : [];
+      // identity guids are moved from scope to guids when a rule is loaded, so both are checked
+      const reducedTargets = targets.filter(t => !macSet.has(t));
+      const reducedScope = (rule.scope || []).filter(m => !macSet.has(m));
+      const reducedGuids = (rule.guids || []).filter(g => !macSet.has(g));
+      const targetsShrank = reducedTargets.length < targets.length;
+      const scopeShrank = reducedScope.length < (rule.scope || []).length;
+      const guidsShrank = reducedGuids.length < (rule.guids || []).length;
+
+      if (!targetsShrank && !scopeShrank && !guidsShrank)
+        continue;
+
+      // no device left to match, or nothing left to apply the rule to. tags, networks and a rule
+      // group are applied beside scope and guids, so a rule that still has one of them stays
+      const appliedToGone = !reducedScope.length && !reducedGuids.length
+        && _.isEmpty(rule.tag) && _.isEmpty(rule.parentRgId);
+      if (targetsShrank && !reducedTargets.length || (scopeShrank || guidsShrank) && appliedToGone) {
         policyIds.push(rule.pid);
         policyKeys.push('policy:' + rule.pid);
         this.tryPolicyEnforcement(rule, 'unenforce');
-        continue
-      }
-
-      if (!_.isEmpty(rule.scope) && rule.scope.some(m => macSet.has(m))) {
-        let reducedScope = rule.scope.filter(m => !macSet.has(m));
-        // rule targets only deleted devices
-        if (!reducedScope.length) {
-          policyIds.push(rule.pid);
-          policyKeys.push('policy:' + rule.pid);
-
-          this.tryPolicyEnforcement(rule, 'unenforce');
-        }
-        // rule targets NOT only deleted devices
-        else {
-          if (!await this.updateFieldsIfExists(rule.pid, { scope: JSON.stringify(reducedScope) })) {
-            log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing scope`);
-            continue;
-          }
-          changed = true;
-          const newRule = await this.getPolicy(rule.pid)
-
-          this.tryPolicyEnforcement(newRule, 'reenforce', rule);
-
-          log.info('remove scope from policy:' + rule.pid, _.intersection(rule.scope, macs));
-        }
         continue;
       }
 
-      if (rule.type === 'mac' && rule.guids && macSet.has(rule.guids[0])) {
-        policyIds.push(rule.pid);
-        policyKeys.push('policy:' + rule.pid);
-        this.tryPolicyEnforcement(rule, 'unenforce');
+      const fields = {};
+      if (scopeShrank || guidsShrank) {
+        // both are written whenever either shrinks: a rule written before the guids field existed
+        // keeps its guids inside scope, and writing one field alone would drop the other's devices
+        // and leave the rule applied to everything
+        fields.scope = JSON.stringify(reducedScope);
+        fields.guids = JSON.stringify(reducedGuids);
       }
+      if (targetsShrank) {
+        if (macSet.has(rule.target))
+          fields.target = reducedTargets[0];
+        if (!_.isEmpty(rule.targets))
+          fields.targets = JSON.stringify(reducedTargets);
+      }
+      if (!await this.updateFieldsIfExists(rule.pid, fields)) {
+        log.info(`Policy ${rule.pid} was deleted meanwhile, skip removing devices`);
+        continue;
+      }
+      changed = true;
+      const newRule = await this.getPolicy(rule.pid)
+
+      this.tryPolicyEnforcement(newRule, 'reenforce', rule);
+
+      log.info('remove devices from policy:' + rule.pid, _.intersection(_.concat(targets, rule.scope, rule.guids), macs));
     }
 
     if (policyIds.length) { // policyIds & policyKeys should have same length
@@ -1553,9 +1586,7 @@ class PolicyManager2 {
         break;
       case "mac":
       case "internet":
-        if (target && ht.isMacAddress(target)) {
-          commonOptions.scope = [target];
-        }
+        commonOptions.scope = bypassPolicy.getDeviceScope();
         needBypassIptables = true;
         break;
       case "dns":
@@ -1663,28 +1694,20 @@ class PolicyManager2 {
     if (policy.activatedTime) {
       activatedTime = policy.activatedTime;
     }
-    await this.updatePolicyAsync({
-      pid: policy.pid,
-      activatedTime: activatedTime,
-      // this field indicates the last time when the rule is activated and unlike activatedTime, it won't be removed when policy is unenforced
-      lastActivatedTime: activatedTime
-    })
+    // written as two fields, not through a merged copy of the whole rule: enforcement runs beside
+    // device cleanup, and rewriting the rest would undo its reductions. lastActivatedTime stays
+    // when the rule is unenforced, activatedTime does not
+    if (!await this.updateFieldsIfExists(policy.pid, { activatedTime, lastActivatedTime: activatedTime }))
+      throw new Error("Policy not exist");
     policy.activatedTime = activatedTime
     policy.lastActivatedTime = activatedTime;
     return policy
   }
 
   async _removeActivatedTime(policy) {
-    try {
-      await this.updatePolicyAsync({
-        pid: policy.pid,
-        activatedTime: ""
-      })
-    } catch (err) {
-      // already deleted, nothing to update; the caller must still tear the rule down
-      if (err.message !== "Policy not exist") throw err;
-      return;
-    }
+    // dropped on its own for the same reason as in _refreshActivatedTime. an already deleted
+    // policy leaves nothing to update, and the caller must still tear the rule down
+    await rclient.hdelAsync(policyPrefix + policy.pid, "activatedTime");
 
     delete policy.activatedTime;
     return policy;
@@ -1817,6 +1840,8 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const purpose = policy.getSwitchedPurpose();
+    const deviceUpstream = policy.isDeviceScopedUpstreamRule();
 
     let remoteSet4 = null;
     let remoteSet6 = null;
@@ -1920,17 +1945,13 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        // target: "TAG" is a placeholder for various rules from App
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
             if (action != "block" || policy.dnsmasq_only) { // dnsmasq_only + block indicates if DNS block should be applied on internet block
               // empty string matches all domains
-              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+              await dnsmasq.addPolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, ipOnly, wanUUID, routeType, deviceUpstream, purpose }).catch(() => { });
               dnsmasq.scheduleRestartDNSService();
             }
           }
@@ -1966,7 +1987,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) { // always implement allow rule in dnsmasq, but implement block rule only in iptables
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType }).catch(() => { });
+            const flag = await dnsmasq.addPolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, ipOnly, wanUUID, routeType, deviceUpstream, purpose }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -1990,7 +2011,7 @@ class PolicyManager2 {
             await ipset.create(remoteSet4, "hash:ip", false, { timeout: ipttl });
             await ipset.create(remoteSet6, "hash:ip", true, { timeout: ipttl });
             // register ipset update in dnsmasq config so that it will immediately take effect in ip level
-            await dnsmasq.addIpsetUpdateEntry([target], [remoteSet4, remoteSet6], pid);
+            await dnsmasq.addIpsetUpdateEntry([target], [remoteSet4, remoteSet6], pid, purpose);
             dnsmasq.scheduleRestartDNSService();
           } else { //dnsmasq_only
               if (isBlockOrdisturb) {
@@ -2029,7 +2050,7 @@ class PolicyManager2 {
               tlsHostSet: tlsHostSet
             });
             if (!policy.dnsmasq_only) {
-              await dnsmasq.addIpsetUpdateEntry([target], [set, `${set}6`], pid);
+              await dnsmasq.addIpsetUpdateEntry([target], [set, `${set}6`], pid, purpose);
               dnsmasq.scheduleRestartDNSService();
             }
             if (policy.blockby == 'fastdns') {
@@ -2069,7 +2090,7 @@ class PolicyManager2 {
         const matchType = "re";
 
         const flag = await dnsmasq.addPolicyFilterEntry([target], {
-          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType
+          pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, deviceUpstream, purpose
         }).catch((err) => {
           log.error("Failed to add dnsmasq policy entry", err);
         });
@@ -2139,7 +2160,8 @@ class PolicyManager2 {
               parentRgId,
               seq,
               wanUUID,
-              routeType
+              routeType,
+              purpose
             });
             if (policy.useBf) {
               // useBf only applies to original categories, not TLX-fw-* derived targets
@@ -2148,7 +2170,7 @@ class PolicyManager2 {
                 await domainBlock.blockCategory({
                   pid,
                   scope: scope, categories: bfTargets.map(t => categoryUpdater.getBfCategoryName(t)), intfs, guids,
-                  action: action, tags, parentRgId, seq, wanUUID, routeType, append: true
+                  action: action, tags, parentRgId, seq, wanUUID, routeType, purpose, append: true
                 });
               }
             }
@@ -2265,7 +2287,7 @@ class PolicyManager2 {
       localPortSet, /*remoteSet4, remoteSet6,*/ remoteTupleCount, remoteNegate, remotePortSet, proto: protocol,
       action, direction, createOrDestroy: "create", ctstate,
       trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
-      wanUUID, security, targetRgId, seq, // tlsHostSet, tlsHost,
+      wanUUID, security, targetRgId, seq, purpose, // tlsHostSet, tlsHost,
       subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate,
       qosSubKey: policy.qosSubKey
     }
@@ -2601,6 +2623,7 @@ class PolicyManager2 {
     const subPrio = this._getRuleSubPriority(type);
 
     const seq = policy.getSeq()
+    const purpose = policy.getSwitchedPurpose();
 
     let remoteSet4 = null;
     let remoteSet6 = null;
@@ -2692,15 +2715,12 @@ class PolicyManager2 {
         remoteSet6 = ipset.CONSTANTS.IPSET_MONITORED_NET;
         remoteNegate = true;
         remoteTupleCount = 2;
-        // legacy data format
-        if (target && ht.isMacAddress(target)) {
-          scope = [target];
-        }
+        scope = policy.getDeviceScope();
         if (["allow", "block", "resolve", "address", "route"].includes(action)) {
           if (direction !== "inbound" && !localPort && !remotePort) {
             const scheduling = policy.isSchedulingPolicy();
             // empty string matches all domains
-            await dnsmasq.removePolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, wanUUID, routeType }).catch(() => { });
+            await dnsmasq.removePolicyFilterEntry([""], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, wanUUID, routeType, purpose }).catch(() => { });
             dnsmasq.scheduleRestartDNSService();
           }
         }
@@ -2729,7 +2749,7 @@ class PolicyManager2 {
         }
 
         if (!policy.dnsmasq_only) {
-          await dnsmasq.removeIpsetUpdateEntry(pid);
+          await dnsmasq.removeIpsetUpdateEntry(pid, purpose);
           dnsmasq.scheduleRestartDNSService();
         }
 
@@ -2737,7 +2757,7 @@ class PolicyManager2 {
           if (direction !== "inbound" && (action === "allow" || !localPort && !remotePort)) {
             const scheduling = policy.isSchedulingPolicy();
             const exactMatch = policy.domainExactMatch;
-            const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, wanUUID, routeType }).catch(() => { });
+            const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, exactMatch, resolver, wanUUID, routeType, purpose }).catch(() => { });
             if (flag !== "skip_restart") {
               dnsmasq.scheduleRestartDNSService();
             }
@@ -2791,7 +2811,7 @@ class PolicyManager2 {
             if (this.checkValidDomainRE(target)) {
               const scheduling = policy.isSchedulingPolicy();
               const matchType = "re";
-              const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType }).catch(() => { });
+              const flag = await dnsmasq.removePolicyFilterEntry([target], { pid, scope, intfs, tags, guids, action, parentRgId, seq, scheduling, resolver, matchType, purpose }).catch(() => { });
               if (flag !== "skip_restart") {
                 dnsmasq.scheduleRestartDNSService();
               }
@@ -2870,7 +2890,8 @@ class PolicyManager2 {
               parentRgId,
               seq,
               wanUUID,
-              routeType
+              routeType,
+              purpose
             });
           }
         }
@@ -2974,7 +2995,7 @@ class PolicyManager2 {
       localPortSet, /*remoteSet4, remoteSet6,*/ remoteTupleCount, remoteNegate, remotePortSet, proto: protocol,
       action, direction, createOrDestroy: "destroy", ctstate,
       trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
-      wanUUID, security, targetRgId, seq, // tlsHostSet, tlsHost,
+      wanUUID, security, targetRgId, seq, purpose, // tlsHostSet, tlsHost,
       subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate,
       qosSubKey: policy.qosSubKey
     }
@@ -3211,7 +3232,8 @@ class PolicyManager2 {
     let ipsets = [];
     let ipsetContent = ""; // for string matching
     try {
-      let cmdResult = await exec("sudo iptables -w -S | grep -E 'FW_FIREWALL'");
+      const chainPrefixes = ["FW_FIREWALL", ...Constants.SWITCHED_RULE_PURPOSES.map(p => `FW_${p.toUpperCase()}_`)];
+      let cmdResult = await exec(`sudo iptables -w -S | grep -E '${chainPrefixes.join("|")}'`);
       let iptableFW = cmdResult.stdout.toString().trim(); // iptables content
       cmdResult = await execFile("sudo", ["ipset", "-S"]);
       let cmdResultContent = cmdResult.stdout.toString().trim().split('\n');
@@ -3601,17 +3623,10 @@ class PolicyManager2 {
         break;
       }
       case "net": {
-        const net4 = new Address4(rule.target);
-        const net6 = new Address6(rule.target);
-        if (net4.isValid()) {
-          if (!remoteIpsToCheck.some(ip => new Address4(ip).isValid() && new Address4(ip).isInSubnet(net4)))
-            return false;
-        } else {
-          if (net6.isValid()) {
-            if (!remoteIpsToCheck.some(ip => new Address6(ip).isValid() && new Address6(ip).isInSubnet(net6)))
-              return false;
-          }
-        }
+        // a target that is no subnet is left unchecked, as it always was
+        if ((new Address4(rule.target).isValid() || new Address6(rule.target).isValid())
+          && !remoteIpsToCheck.some(ip => isIpInSubnet(ip, rule.target)))
+          return false;
         break;
       }
       case "domain":
@@ -3807,7 +3822,7 @@ class PolicyManager2 {
         case "mac":
         case "internet":
           if (ht.isMacAddress(target)) {
-            rule.scope = [target];
+            rule.scope = rule.getDeviceScope();
             rule.rank = 0;
           }
           break;

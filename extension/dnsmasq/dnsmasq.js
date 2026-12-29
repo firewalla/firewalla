@@ -584,7 +584,9 @@ module.exports = class DNSMASQ {
   }
 
   _policyDirectiveLine(directive, domain, options, tag) {
-    const line = (d, value) => `${directive}${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${d}/${value}$${tag}`;
+    // a device's own upstream goes high to beat doh, unbound and family protect
+    const high = options.seq === Constants.RULE_SEQ_HI || options.deviceUpstream;
+    const line = (d, value) => `${directive}${high ? "-high" : ""}=/${d}/${value}$${tag}`;
     // an empty domain is dnsmasq's no-dots server, which skips block/allow arbitration for single-label names; "#" matches all names
     const filterDomain = domain === "" ? "#" : domain;
     switch (options.action) {
@@ -595,7 +597,7 @@ module.exports = class DNSMASQ {
       case "resolve":
       case "address":
         // reuse "resolver" field to indicate either upstream server for resolve rule or literal address for address rule
-        return line(domain, options.resolver);
+        return line(options.deviceUpstream ? filterDomain : domain, options.resolver);
       default:
         return null;
     }
@@ -609,23 +611,24 @@ module.exports = class DNSMASQ {
     });
   }
 
-  async addIpsetUpdateEntry(domains, ipsets, pid) {
+  // purpose: a switched purpose, whose rules keep the file in its own directory
+  async addIpsetUpdateEntry(domains, ipsets, pid, purpose) {
     await lock.acquire(LOCK_OPS, async () => {
       domains = _.uniq(domains.map(d => d === "" ? "" : formulateHostname(d)).filter(d => d === "" || Boolean(d)).filter(d => d === "" || isDomainValid(d)));
       const entries = [];
       for (const domain of domains) {
         entries.push(`ipset=/${domain}/${ipsets.join(',')}`);
       }
-      const filePath = `${FILTER_DIR}/policy_${pid}_ipset.conf`;
+      const filePath = `${purpose ? await this._ensurePurposeFilterDir(purpose) : FILTER_DIR}/policy_${pid}_ipset.conf`;
       await this.writeConfig(filePath, entries);
     }).catch((err) => {
       log.error("Failed to add ipset update entry into config", err);
     });
   }
 
-  async removeIpsetUpdateEntry(pid) {
+  async removeIpsetUpdateEntry(pid, purpose) {
     await lock.acquire(LOCK_OPS, async() => {
-      const filePath = `${FILTER_DIR}/policy_${pid}_ipset.conf`;
+      const filePath = `${purpose ? this.getPurposeFilterDir(purpose) : FILTER_DIR}/policy_${pid}_ipset.conf`;
       await fileRemove(filePath);
     }).catch((err) => {
       log.error("Failed to remove ipset update entry from config", err);
@@ -686,6 +689,8 @@ module.exports = class DNSMASQ {
       }
       for (const domain of domains) {
         if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
+          // device rules of a switched purpose go to its own directory
+          const deviceDir = options.purpose ? await this._ensurePurposeFilterDir(options.purpose) : FILTER_DIR;
           const commonEntries = [];
           const directiveLine = this._policyDirectiveLine(directive, domain, options, `policy_${options.pid}`);
           if (directiveLine)
@@ -707,7 +712,7 @@ module.exports = class DNSMASQ {
               }
             }
             Array.prototype.push.apply(entries, commonEntries);
-            const filePath = `${FILTER_DIR}/policy_${options.pid}.conf`;
+            const filePath = `${deviceDir}/policy_${options.pid}.conf`;
             await this.writeConfig(filePath, entries, options.append);
           }
 
@@ -758,7 +763,7 @@ module.exports = class DNSMASQ {
               const identityClass = IdentityManager.getIdentityClassByGUID(guid);
               if (identityClass) {
                 const { ns, uid } = IdentityManager.getNSAndUID(guid);
-                const filePath = `${FILTER_DIR}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${options.pid}.conf`;
+                const filePath = `${deviceDir}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${options.pid}.conf`;
                 const entries = [];
                 if (options.action === "route") {
                   if (_.isEmpty(domain))
@@ -825,6 +830,10 @@ module.exports = class DNSMASQ {
       if (!name) {
         name = `policy_${options.pid}`;
       }
+      // $!tag^pid,... lifts the tag only where these policies set it; dnsmasq rejects a bad pid,
+      // and with it the whole config, so only positive integers go in
+      const liftPids = (options.affectedPids || []).map(String).filter(p => /^[1-9]\d*$/.test(p));
+      const liftSuffix = liftPids.length ? `^${liftPids.join(",")}` : "";
       if (options.action === "route") {
         if (!options.wanUUID)
           return;
@@ -848,6 +857,8 @@ module.exports = class DNSMASQ {
         }
       }
       if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
+        // device rules of a switched purpose go to its own directory
+        const deviceDir = options.purpose ? await this._ensurePurposeFilterDir(options.purpose) : FILTER_DIR;
         if (options.scope && options.scope.length > 0) {
           // use single config for all devices configuration
           const entries = [];
@@ -859,7 +870,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`mac-address-tag=%${mac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`mac-address-tag=%${mac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                   break;
                 }
                 case "allow": {
@@ -873,7 +884,7 @@ module.exports = class DNSMASQ {
               }
             }
           }
-          const filePath = `${FILTER_DIR}/${name}.conf`;
+          const filePath = `${deviceDir}/${name}.conf`;
           await this.writeConfig(filePath, entries, options && options.append);
         }
 
@@ -889,7 +900,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`mac-address-tag=%00:00:00:00:00:00$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`mac-address-tag=%00:00:00:00:00:00$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                   break;
                 }
                 case "allow": {
@@ -918,7 +929,7 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "bypass": {
-                  entries.push(`group-tag=@${tag}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                  entries.push(`group-tag=@${tag}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
 
                   break;
                 }
@@ -943,7 +954,7 @@ module.exports = class DNSMASQ {
             const identityClass = IdentityManager.getIdentityClassByGUID(guid);
             if (identityClass) {
               const { ns, uid } = IdentityManager.getNSAndUID(guid);
-              const filePath = `${FILTER_DIR}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${name}.conf`;
+              const filePath = `${deviceDir}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${name}.conf`;
               const entries = [];
               for (const category of options.categories) {
                 switch (options.action) {
@@ -952,7 +963,7 @@ module.exports = class DNSMASQ {
                     break;
                   }
                   case "bypass": {
-                    entries.push(`group-tag=@${identityClass.getEnforcementDnsmasqGroupId(uid)}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+                    entries.push(`group-tag=@${identityClass.getEnforcementDnsmasqGroupId(uid)}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
                     break;
                   }
                   case "allow": {
@@ -990,7 +1001,7 @@ module.exports = class DNSMASQ {
               break;
             }
             case "bypass": {
-              entries.push(`mac-address-tag=%${systemLevelMac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}&${options.pid}`);
+              entries.push(`mac-address-tag=%${systemLevelMac}$!${category}_block${options.seq === Constants.RULE_SEQ_HI ? "_high" : ""}${liftSuffix}&${options.pid}`);
               break;
             }
             case "allow": {
@@ -1009,6 +1020,29 @@ module.exports = class DNSMASQ {
     }).catch((err) => {
       log.error("Failed to add category mac set entry into file:", err);
     });
+  }
+
+  // dnsmasq config directory of a switched rule purpose (Constants.SWITCHED_RULE_PURPOSES). conf-dir does not
+  // descend into it, it is read only while setPurposeConfDir has it on, and FireMain clears its files at start
+  // with the rest of FILTER_DIR
+  getPurposeFilterDir(purpose) {
+    return `${FILTER_DIR}/${purpose}`;
+  }
+
+  async _ensurePurposeFilterDir(purpose) {
+    const dir = this.getPurposeFilterDir(purpose);
+    await fsp.mkdir(dir, { recursive: true });
+    return dir;
+  }
+
+  // has dnsmasq read a switched purpose's directory, or stop reading it, the way VPNClient switches its route config
+  async setPurposeConfDir(purpose, on) {
+    const switchFile = `${FILTER_DIR}/${purpose}.conf`;
+    if (on)
+      await this.writeConfig(switchFile, `conf-dir=${await this._ensurePurposeFilterDir(purpose)}`);
+    else
+      await fsp.unlink(switchFile).catch(err => { if (err.code !== 'ENOENT') throw err; });
+    this.scheduleRestartDNSService();
   }
 
   async writeConfig(filePath, content, append=false) {
@@ -1093,8 +1127,9 @@ module.exports = class DNSMASQ {
         name = `policy_${options.pid}`;
       }
       if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
+        const deviceDir = options.purpose ? this.getPurposeFilterDir(options.purpose) : FILTER_DIR;
         if (options.scope && options.scope.length > 0) {
-          const filePath = `${FILTER_DIR}/${name}.conf`;
+          const filePath = `${deviceDir}/${name}.conf`;
           await fileRemove(filePath).catch((err) => {
             if (options.muteError) {
               return;
@@ -1134,7 +1169,7 @@ module.exports = class DNSMASQ {
             const identityClass = IdentityManager.getIdentityClassByGUID(guid);
             if (identityClass) {
               const { ns, uid } = IdentityManager.getNSAndUID(guid);
-              const filePath = `${FILTER_DIR}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${name}.conf`;
+              const filePath = `${deviceDir}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${name}.conf`;
               await fileRemove(filePath).catch((err) => {
                 if (options.muteError) {
                   return;
@@ -1335,8 +1370,9 @@ module.exports = class DNSMASQ {
         }
       }
       if (!_.isEmpty(options.scope) || !_.isEmpty(options.intfs) || !_.isEmpty(options.tags) || !_.isEmpty(options.guids) || !_.isEmpty(options.parentRgId)) {
+        const deviceDir = options.purpose ? this.getPurposeFilterDir(options.purpose) : FILTER_DIR;
         if (!_.isEmpty(options.scope)) {
-          const filePath = `${FILTER_DIR}/policy_${options.pid}.conf`;
+          const filePath = `${deviceDir}/policy_${options.pid}.conf`;
           await fileRemove(filePath).catch((err) => {
             log.error(`Failed to remove policy config file for ${options.pid}`, err.message);
           });
@@ -1367,7 +1403,7 @@ module.exports = class DNSMASQ {
             const identityClass = IdentityManager.getIdentityClassByGUID(guid);
             if (identityClass) {
               const { ns, uid } = IdentityManager.getNSAndUID(guid);
-              const filePath = `${FILTER_DIR}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${options.pid}.conf`;
+              const filePath = `${deviceDir}/${identityClass.getDnsmasqConfigFilenamePrefix(uid)}_${options.pid}.conf`;
               await fileRemove(filePath).catch((err) => {
                 log.error(`Failed to remove policy config file for ${options.pid}`, err.message);
               });
@@ -2826,7 +2862,7 @@ module.exports = class DNSMASQ {
     }
     const hashedDomains = flowUtil.hashHost(target, { keepOriginal: true });
 
-    const dirs = [FILTER_DIR, LOCAL_FILTER_DIR];
+    const dirs = [FILTER_DIR, ...Constants.SWITCHED_RULE_PURPOSES.map(p => this.getPurposeFilterDir(p)), LOCAL_FILTER_DIR];
     for (let dir of dirs) {
       const dirExists = await fs.accessAsync(dir, fs.constants.F_OK).then(() => true).catch(() => false);
       if (!dirExists)

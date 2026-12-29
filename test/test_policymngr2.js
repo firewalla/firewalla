@@ -206,6 +206,81 @@ describe('Test remotePort policy protocol match', function(){
   });
 });
 
+describe('Test a port or protocol rule against an alarm without one', function(){
+  this.timeout(30000);
+
+  const mac = '98:59:7A:48:46:08';
+  function noticeAlarm(inbound) {
+    const alarm = new Alarm.BroNoticeAlarm(1648018597, '192.168.1.20', 'Scan::Port_Scan', 'scan', {
+      'p.device.mac': mac,
+      'p.device.ip': '192.168.1.20',
+      'p.dest.ip': '8.8.8.8',
+    });
+    if (inbound) alarm['p.local_is_client'] = '0';
+    return alarm;
+  }
+
+  it('does not let a device rule on a remote port cover a notice without a port', () => {
+    expect(new Policy({ type: 'mac', target: mac, action: 'block' }).match(noticeAlarm())).to.be.true;
+    expect(new Policy({ type: 'mac', target: mac, remotePort: '25', action: 'block' }).match(noticeAlarm())).to.be.false;
+  });
+
+  it('does not let an inbound device rule on a local port cover a notice without a port', () => {
+    const sysManager = require('../net2/SysManager.js');
+    const isMyMac = sysManager.isMyMac;
+    sysManager.isMyMac = () => false;
+    try {
+      const rule = { type: 'mac', target: 'TAG', scope: [mac], direction: 'inbound', action: 'block' };
+      expect(new Policy(rule).match(noticeAlarm(true))).to.be.true;
+      expect(new Policy(Object.assign({ localPort: '22' }, rule)).match(noticeAlarm(true))).to.be.false;
+    } finally {
+      sysManager.isMyMac = isMyMac;
+    }
+  });
+
+  it('does not let a protocol rule cover a notice without a protocol', () => {
+    expect(new Policy({ type: 'mac', target: mac, protocol: 'tcp', action: 'block' }).match(noticeAlarm())).to.be.false;
+  });
+
+  it('still covers an alarm on the rule port and protocol', () => {
+    const alarm = noticeAlarm();
+    alarm['p.dest.port'] = '25';
+    alarm['p.protocol'] = 'tcp';
+    expect(new Policy({ type: 'mac', target: mac, remotePort: '25', protocol: 'tcp', action: 'block' }).match(alarm)).to.be.true;
+    alarm['p.dest.port'] = '26';
+    expect(new Policy({ type: 'mac', target: mac, remotePort: '25', protocol: 'tcp', action: 'block' }).match(alarm)).to.be.false;
+  });
+});
+
+describe('Test net rule match', function(){
+  this.timeout(30000);
+
+  function intelAlarm(ip) {
+    return new Alarm.IntelAlarm(1648018597, 'OLIVER1', 1, {
+      'p.device.mac': '98:59:7A:48:46:08',
+      'p.dest.ip': ip,
+      'p.dest.port': '443',
+    });
+  }
+  const covers = (target, ip) => new Policy({ type: 'net', target, action: 'block' }).match(intelAlarm(ip));
+
+  it('covers only addresses inside an IPv6 subnet', () => {
+    expect(covers('2001:db8:1::/48', '2001:db8:1::5')).to.be.true;
+    expect(covers('2001:db8:1::/48', '2001:dead::1')).to.be.false;
+    expect(covers('2001:db8:1::/48', '2a00:1450::1')).to.be.false;
+    expect(covers('2a03:2880::/29', '2a03:2880:f10c:83:face:b00c:0:25de')).to.be.true;
+    expect(covers('2a03:2880::/29', '2607:f8b0:4004:c1b::64')).to.be.false;
+    expect(covers('2606:4700::/32', '2001:4860:4860::8888')).to.be.false;
+  });
+
+  it('keeps IPv4 subnets and never mixes families', () => {
+    expect(covers('10.0.0.0/8', '10.1.2.3')).to.be.true;
+    expect(covers('10.0.0.0/8', '11.1.2.3')).to.be.false;
+    expect(covers('10.0.0.0/8', '2001:db8::1')).to.be.false;
+    expect(covers('2001:db8::/32', '32.1.13.184')).to.be.false;
+  });
+});
+
 describe('Test domain match honours domainExactMatch', function(){
   this.timeout(30000);
 

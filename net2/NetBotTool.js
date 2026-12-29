@@ -36,7 +36,6 @@ const Message = require('./Message.js');
 
 const TimeUsageTool = require('../flow/TimeUsageTool.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
-const Constants = require('./Constants.js');
 
 let instance = null;
 
@@ -382,11 +381,7 @@ class NetBotTool {
       throw { code: 400, msg: "'type' is not specified" };
     if (!profileId)
       throw { code: 400, msg: "'profileId' is not specified" };
-    // profileId becomes an interface name and a routing table name that are used in commands run as
-    // root. the length ceiling is the interface name: getInterfaceName() prefixes VC_INTF_PREFIX
-    // and the kernel takes at most 15 characters, so anything longer could never come up anyway
-    const maxLength = 15 - Constants.VC_INTF_PREFIX.length;
-    if (!_.isString(profileId) || profileId.length > maxLength || !/^[a-zA-Z0-9_]+$/.test(profileId))
+    if (!VPNClient.isProfileIdValid(profileId))
       throw { code: 400, msg: "invalid profileId" };
     // getClass throws for an unrecognized type rather than returning null, so without this catch
     // the Error escapes as a 500 instead of the 400 the callers mean to return
