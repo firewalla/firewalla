@@ -27,6 +27,7 @@ const Message = require('../net2/Message.js');
 const _ = require('lodash');
 const fc = require('../net2/config.js');
 const Constants = require('../net2/Constants.js');
+const ActionOpData = require('../lib/ActionOpData.js');
 
 class GuardianSensor extends Sensor {
   constructor(config) {
@@ -238,7 +239,7 @@ class GuardianSensor extends Sensor {
       if (!mspId)
         return;
       if (await guardian.isAdminStatusOn()) {
-        log.debug("enqueueOpToMsp: admin status is on, enqueue op", op);
+        log.debug("enqueueOpToMsp: admin status is on, enqueue op", ActionOpData.summary(op));
         return guardian.enqueueOp(op);
       }
     }

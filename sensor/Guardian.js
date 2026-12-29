@@ -44,6 +44,7 @@ const exceptionManager = new ExceptionManager();
 
 const FireRouter = require('../net2/FireRouter');
 const _ = require('lodash');
+const ActionOpData = require('../lib/ActionOpData.js');
 
 const platformLoader = require('../platform/PlatformLoader.js');
 const platform = platformLoader.getPlatform();
@@ -942,8 +943,8 @@ module.exports = class {
         });
         log.info(`Synced ${ops.length} ops to msp`);
       } catch (err) {
-        log.error(`Failed to sync ops to msp`, err);
-        await this.pushOps(ops).catch(e => log.error(`Failed to push ops back`, e, ops.length));
+        log.error(`Failed to sync ops to msp`, ActionOpData.errText(err));
+        await this.pushOps(ops).catch(e => log.error(`Failed to push ops back`, ActionOpData.errText(e), ops.length));
       }
     }
   }
