@@ -16,6 +16,7 @@
 
 const log = require('../net2/logger.js')(__filename)
 
+const wanCounter = require('../util/wanCounter.js')
 const Sensor = require('./Sensor.js').Sensor
 const extensionManager = require('./ExtensionManager.js')
 const f = require('../net2/Firewalla.js')
@@ -779,67 +780,20 @@ class LiveStatsPlugin extends Sensor {
     return { name: intf, rx: rate.rx || 0, tx: rate.tx || 0 }
   }
 
-  // Only direct 802.1Q children. Bridges, bond members and nested VLANs
-  // must not be subtracted again. A VLAN need not be named parent.vid.
-  async getVlanChildren(intf, fs = fsp) {
-    try {
-      const base = `/sys/class/net/${intf}`
-      const uppers = (await fs.readdir(base)).filter(file => file.startsWith('upper_'))
-      const children = await Promise.all(uppers.map(async file => {
-        const event = await fs.readFile(`${base}/${file}/uevent`, 'utf8')
-        return /^DEVTYPE=vlan$/m.test(event) ? file.slice('upper_'.length) : null
-      }))
-      return children.filter(Boolean).sort()
-    } catch (err) {
-      log.debug('Failed to read VLAN list', err.message)
-      return null
-    }
-  }
-
   async getIntfStats(intf) {
-    const wan = (fireRouter.getWanIntfNames() || []).includes(intf)
-    const children = wan ? await this.getVlanChildren(intf) : []
-    const names = [intf, ...(children || [])]
-    const timestamp = Number(process.hrtime.bigint()) / 1e9
-    const counters = await Promise.all(names.map(async name => {
-      const read = async file => {
-        const value = await fsp.readFile(`/sys/class/net/${name}/${file}`, 'utf8').catch(() => '')
-        return /^\d+$/.test(value.trim()) ? Number(value) : null
-      }
-      const [rx, tx, index] = await Promise.all([
-        read('statistics/rx_bytes'), read('statistics/tx_bytes'),
-        names.length > 1 ? read('ifindex') : 0
-      ])
-      return { name, rx, tx, index }
-    }))
-    return { counters, timestamp, complete: children !== null }
+    return wanCounter.sample(intf, (fireRouter.getWanIntfNames() || []).includes(intf), fsp)
   }
 
   intfRates(previous, current) {
     const interval = current.timestamp - previous.timestamp
     if (interval <= 0) return { rx: 0, tx: 0, logical: { rx: 0, tx: 0 } }
-    const before = previous.counters
-    const after = current.counters
-    const delta = (i, key) => {
-      const a = before[i][key], b = after[i][key]
-      return a === null || b === null || b < a ? null : b - a
+    const bytes = wanCounter.delta(previous, current)
+    const elapsed = previous.direct && current.direct
+      ? (current.direct.timestamp - previous.direct.timestamp) / 1000 : interval
+    return {
+      rx: bytes.rx / interval, tx: bytes.tx / interval,
+      logical: elapsed > 0 ? { rx: bytes.logical.rx / elapsed, tx: bytes.logical.tx / elapsed } : { rx: 0, tx: 0 }
     }
-    const same = previous.complete && current.complete && before.length === after.length &&
-      after.every((c, i) => c.name === before[i].name && c.index !== null && c.index === before[i].index)
-    const rates = { logical: {} }
-    for (const key of ['rx', 'tx']) {
-      const raw = delta(0, key)
-      rates[key] = raw === null ? 0 : raw / interval
-      // Subtract same-direction deltas, not absolute counters with unrelated
-      // lifetimes. Skip a direction for one interval after a reset or change.
-      let bytes = same ? raw : null
-      for (let i = 1; bytes !== null && i < after.length; i++) {
-        const tagged = delta(i, key)
-        bytes = tagged === null ? null : bytes - tagged
-      }
-      rates.logical[key] = bytes === null ? 0 : Math.max(0, bytes) / interval
-    }
-    return rates
   }
 
   async getPortsThroughput() {
