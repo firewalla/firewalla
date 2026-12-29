@@ -3,6 +3,8 @@
 const assert = require('assert').strict
 const LiveStatsPlugin = require('../sensor/LiveStatsPlugin.js')
 
+const wanCounter = require('../util/wanCounter.js')
+
 describe('LiveStatsPlugin WAN throughput', () => {
   const plugin = new LiveStatsPlugin({})
   const nic = (name, rx, tx, index = 1) => ({ name, rx, tx, index })
@@ -30,9 +32,9 @@ describe('LiveStatsPlugin WAN throughput', () => {
         return files[path]
       }
     }
-    assert.deepEqual(await plugin.getVlanChildren('bond0', fs), ['bond0.10', 'office'])
+    assert.deepEqual(await wanCounter.getVlanChildren('bond0', fs), ['bond0.10', 'office'])
     fs.readFile = async () => { throw Error('interface disappeared') }
-    assert.equal(await plugin.getVlanChildren('bond0', fs), null)
+    assert.equal(await wanCounter.getVlanChildren('bond0', fs), null)
   })
 
   it('uses elapsed monotonic time after a missed timer tick', () => {
@@ -92,5 +94,72 @@ describe('LiveStatsPlugin WAN throughput', () => {
       const expected = logical ? { rx: 20, tx: 30 } : { rx: 900, tx: 1000 }
       assert.deepEqual(await plugin.getIntfThroughput('eth1', logical), { name: 'eth1', ...expected })
     }
+  })
+
+  const snap = (ts, rxBytes, txBytes, generation = 'sample') => ({
+    version: 1, name: 'bond0', index: 1, timestamp: ts, rxBytes, txBytes, generation
+  })
+  const tagged = sample(nic('bond0', 51000, 4822000), nic('bond0.50', 40300, 4732750, 2))
+
+  it('excludes a simulated 351 kb/s counter mismatch without masking small real rates', () => {
+    const prev = { ...first, direct: snap(1000, 0, 0) }
+    const next = { ...tagged, direct: snap(3000, 575, 460) }
+    assert.equal(rates(first, tagged).logical.tx * 8, 351000)
+    const result = rates(prev, next)
+    assert.equal(result.logical.tx * 8, 1840)
+    assert.equal(result.logical.rx * 8, 2300)
+    assert.equal(result.tx, 2410000)
+    next.direct = snap(3000, 0, 0)
+    assert.deepEqual(rates(prev, next).logical, zero)
+  })
+
+  it('keeps real backup downloads even when the VLAN is busy', () => {
+    const prev = { ...first, direct: snap(100, 50, 60) }
+    const next = { ...tagged, direct: snap(3100, 3000050, 960) }
+    assert.deepEqual(rates(prev, next).logical, { rx: 1000000, tx: 300 })
+    assert.deepEqual(wanCounter.delta(prev, next).logical, { rx: 3000000, tx: 900 })
+  })
+
+  it('rebases across collector loss, restoration, restarts and reversed time', () => {
+    const prev = { ...first, direct: snap(10000, 50, 60) }
+    for (const direct of [null, snap(11000, 1e9, 1e9, 'new'), snap(9500, 100, 80)]) {
+      assert.deepEqual(rates(prev, { ...tagged, direct }).logical, zero)
+    }
+    assert.deepEqual(rates(first, { ...tagged, direct: snap(11000, 1e9, 1e9) }).logical, zero)
+    assert.deepEqual(rates(prev, { ...tagged, direct: snap(12000, 30, 90) }).logical, { rx: 0, tx: 15 })
+  })
+
+  it('rejects stale, wrong-interface, unsafe and malformed producer files', async () => {
+    const doc = snap(10000, 1, 2)
+    const stat = { mode: 0o644, uid: 0, isFile: () => true, size: 130 }
+    const read = (data, extra = {}) => wanCounter.read('bond0', 1, {
+      lstat: async () => ({ ...stat, ...extra }), readFile: async () => JSON.stringify(data)
+    }, 10000)
+    assert.deepEqual(await read(doc), doc)
+    for (const changes of [{ version: 2 }, { index: 3 }, { name: 'eth0' }, { rxBytes: -1 },
+      { generation: '' }, { timestamp: 20000 }, { timestamp: 1 }, { txBytes: '5' }])
+      assert.equal(await read({ ...doc, ...changes }), null)
+    for (const attr of [{ uid: 1000 }, { mode: 0o666 }, { isFile: () => false }, { size: 5000 }])
+      assert.equal(await read(doc, attr), null)
+    assert.equal(await wanCounter.read('../etc/passwd', 1, {}), null)
+  })
+
+  it('reads direct IP counters only for a shared WAN with a matching parent', async () => {
+    const fs = {
+      readdir: async () => ['upper_bond0.50'],
+      readFile: async path => path.endsWith('/uevent') ? 'DEVTYPE=vlan' : '1'
+    }
+    let calls = 0
+    const provider = async (name, index) => {
+      assert.equal(name, 'bond0')
+      assert.equal(index, 1)
+      calls++
+      return snap(10000, 1, 2)
+    }
+    assert.equal((await wanCounter.sample('bond0', true, fs, provider)).direct.txBytes, 2)
+    assert.equal((await wanCounter.sample('bond0', false, fs, provider)).direct, null)
+    fs.readdir = async () => []
+    assert.equal((await wanCounter.sample('eth0', true, fs, provider)).direct, null)
+    assert.equal(calls, 1)
   })
 })
