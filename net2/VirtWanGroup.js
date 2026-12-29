@@ -64,13 +64,13 @@ class VirtWanGroup {
       instances[uuid] = this;
       if (f.isMain()) {
         this._linkStateEventListener = async (event) => {
-          if (this.wans.some(wan => wan.profileId === event.profileId)) {
+          if (this._hasMember(event.profileId)) {
             await this.processLinkStateEvent(event);
           }
         };
         sem.on("link_state_change", this._linkStateEventListener);
         this._refreshRTListener = async (event) => {
-          if (this.wans.some(wan => wan.profileId === event.profileId)) {
+          if (this._hasMember(event.profileId)) {
             await this.refreshRT().catch((err) => {
               log.error(`Failed to refresh routing table of virtual wan group ${this.uuid}`, err.message);
             });
@@ -106,7 +106,11 @@ class VirtWanGroup {
   }
 
   static hasMember(profileId) {
-    return Object.values(instances).some(group => group.wans.some(wan => wan.profileId === profileId));
+    return Object.values(instances).some(group => group._hasMember(profileId));
+  }
+
+  _hasMember(profileId) {
+    return this.wans.some(wan => wan.profileId === profileId);
   }
 
   static getRedisKeyName(uuid) {
