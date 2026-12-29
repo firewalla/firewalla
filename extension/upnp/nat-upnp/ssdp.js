@@ -1,7 +1,7 @@
 var dgram = require('dgram');
 var util = require('util');
 var os = require('os');
-var url = require('url');
+var upnpHttp = require('../upnpHttp.js');
 var EventEmitter = require('events').EventEmitter;
 var ssdp = exports;
 
@@ -166,13 +166,9 @@ Ssdp.prototype.parseResponse = function parseResponse(response, addr, remote) {
   if (!headers.st) return;
 
   // the description must be on the responder, so a reply cannot point the client at another host
-  var host;
-  try {
-    host = url.parse(headers.location || '').hostname;
-  } catch (e) {
-    return;
-  }
-  if (!remote || host !== remote.address) return;
+  if (!upnpHttp.onResponder(headers.location, remote && remote.address)) return;
+  // a reply from the box's own address may not point the client at a box API
+  if (upnpHttp.onBoxApi(headers.location, this.listenAddr)) return;
 
   this.emit('_device', headers, addr);
 };

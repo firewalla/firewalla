@@ -21,7 +21,6 @@ const f = require('../../net2/Firewalla.js')
 const { exec, execFile } = require('child-process-promise');
 const fs = require('fs').promises; // available after Node 10
 const log = require('../../net2/logger.js')(__filename);
-const { execSync } = require('child_process');
 
 class GoldPlatform extends Platform {
   constructor() {
@@ -80,27 +79,6 @@ class GoldPlatform extends Platform {
       // "/sys/devices/platform/leds/leds/nanopi:green:status",
 //      "/sys/devices/platform/leds/leds/nanopi:red:pwr"
     ];
-  }
-
-  getLSBCodeName() {
-    try {
-      return execSync("lsb_release -cs", {encoding: 'utf8'}).trim();
-    } catch (err) {
-      log.error("Failed to get codename of OS distribution", err.message);
-      return "";
-    }
-  }
-
-  isUbuntu18() {
-    return this.getLSBCodeName() === 'bionic';
-  }
-
-  isUbuntu20() {
-    return this.getLSBCodeName() === 'focal';
-  }
-
-  isUbuntu22() {
-    return this.getLSBCodeName() === 'jammy';
   }
 
   async ledReadyForPairing() {

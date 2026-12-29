@@ -28,10 +28,9 @@ const Alarm = require('./Alarm.js')
 
 const _ = require('lodash');
 const flat = require('flat');
-const iptool = require('ip');
 const Constants = require('../net2/Constants.js');
 const { hasControlChar, isRuleIdValid, isRuleMatchValueValid, isRuleProtocolValid,
-  isDscpClassValid } = require('../util/util.js');
+  isDscpClassValid, isIpInSubnet, isDnsServer } = require('../util/util.js');
 const POLICY_MIN_EXPIRE_TIME = 60 // if policy is going to expire in 60 seconds, don't bother to enforce it.
 
 function arraysEqual(a, b) {
@@ -171,6 +170,44 @@ class Policy {
     }
 
     this.timestamp = this.timestamp || new Date() / 1000;
+  }
+
+  // legacy mac rules from the app carry the device in target, "TAG" there is a placeholder
+  getDeviceScope() {
+    return hostTool.isMacAddress(this.target) ? [this.target] : this.scope;
+  }
+
+  // the purpose whose own iptables chains and dnsmasq directory the rule is enforced in, so that the purpose's
+  // feature switches it (Constants.SWITCHED_RULE_PURPOSES). only device allow and block rules have them, any other
+  // rule of the purpose is enforced as if it had none
+  getSwitchedPurpose() {
+    if (!Constants.SWITCHED_RULE_PURPOSES.includes(this.purpose))
+      return undefined;
+    const onDevices = !(_.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids)) && _.isEmpty(this.tag) && !this.parentRgId;
+    if (onDevices && ["allow", "block", "app_block"].includes(this.action || "block"))
+      return this.purpose;
+    log.warn(`Policy ${this.pid} of purpose ${this.purpose} is enforced outside the ${this.purpose} chains, its feature does not switch it`);
+    return undefined;
+  }
+
+  // a resolve rule for devices only: no group, network or rule group, and not all devices
+  isDeviceScopedResolveRule() {
+    return this.action === "resolve" && !(_.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids)) &&
+      _.isEmpty(this.tag) && !this.parentRgId && !this.localPort && !this.remotePort && this.direction !== "inbound";
+  }
+
+  // the upstream of all of a device's queries
+  isDeviceResolveRule() {
+    return (this.type === "mac" || this.type === "internet") && this.isDeviceScopedResolveRule();
+  }
+
+  // "#" and non-IP resolvers stay at regular priority: a high "server=/domain/#" is an allow that beats blocks
+  isDeviceScopedUpstreamRule() {
+    return this.isDeviceScopedResolveRule() && isDnsServer(this.resolver);
+  }
+
+  isDeviceUpstreamRule() {
+    return this.isDeviceResolveRule() && isDnsServer(this.resolver);
   }
 
   isSchedulingPolicy() {
@@ -519,19 +556,19 @@ class Policy {
       }
     }
 
-    if (this.localPort && alarm['p.device.port']) {
-      const notInRange = this.portInRange(this.localPort, alarm['p.device.port']);
-      if (!notInRange) return false;
+    // a rule on a port or protocol covers only an alarm known to be on it; most Zeek notices carry neither
+    if (this.localPort && !(alarm['p.device.port'] && this.portInRange(this.localPort, alarm['p.device.port']))) {
+      log.debug(`local port doesn't match`)
+      return false;
     }
 
-    if (this.remotePort && alarm['p.dest.port']) {
-      const notInRange = this.portInRange(this.remotePort, alarm['p.dest.port']);
-      if (!notInRange) return false;
+    if (this.remotePort && !(alarm['p.dest.port'] && this.portInRange(this.remotePort, alarm['p.dest.port']))) {
+      log.debug(`remote port doesn't match`)
+      return false;
     }
 
-    // a port-based rule only applies to the protocol it specifies
-    if (this.protocol && alarm['p.protocol'] &&
-      String(this.protocol).toLowerCase() !== String(alarm['p.protocol']).toLowerCase()
+    if (this.protocol && (!alarm['p.protocol'] ||
+      String(this.protocol).toLowerCase() !== String(alarm['p.protocol']).toLowerCase())
     ) {
       log.debug(`protocol doesn't match`)
       return false;
@@ -555,7 +592,7 @@ class Policy {
         }
       case "net":
         if (alarm['p.dest.ip']) {
-          return iptool.cidrSubnet(this.target).contains(alarm['p.dest.ip'])
+          return isIpInSubnet(alarm['p.dest.ip'], this.target)
         } else {
           return false
         }
@@ -782,6 +819,11 @@ class Policy {
 
     this.disturbTimeUsed = this.disturbTimeUsed || 0;
     return Number(disturbQuota) > Number(this.disturbTimeUsed);
+  }
+
+  // what a rule points at: target, plus targets when the App sends a list of them
+  static getTargets(policy) {
+    return _.uniq(_.compact(_.concat(policy.targets, policy.target)));
   }
 
   static getMathcedTarget(policy) {

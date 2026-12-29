@@ -221,6 +221,18 @@ class TagManager {
     return uid && this.tags[uid];
   }
 
+  // a group or user as the App names it: a user's own device group is named by a uuid and shown as the user
+  getTagRef(uid) {
+    const tag = this.getTagByUid(uid);
+    if (!tag) return null;
+    const o = tag.o;
+    const user = _.find(Object.values(this.tags), t => !_.isNil(t.o.affiliatedTag) && String(t.o.affiliatedTag) === String(uid));
+    return _.omitBy({
+      name: tag.getReadableName(), type: tag.getTagType(), affiliatedTag: o.affiliatedTag,
+      alias: user && user.getReadableName(), user: user && user.getUniqueId(), adDomain: o.adDomain, adGroup: o.adGroup,
+    }, v => _.isNil(v) || v === '');
+  }
+
   getTagByName(name, type = Constants.TAG_TYPE_GROUP) {
     if (!name)
       return null;

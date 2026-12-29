@@ -27,6 +27,8 @@ const sysManager = require('./SysManager')
 const asyncNative = require('../util/asyncNative.js');
 const rclient = require('../util/redis_manager.js').getRedisClient()
 const Identity = require('./Identity.js')
+const MessageBus = require('./MessageBus.js');
+const messageBus = new MessageBus('info')
 
 const Promise = require('bluebird');
 const _ = require('lodash');
@@ -117,14 +119,29 @@ class IdentityManager {
     }
   }
 
-  async cleanUpIdentityData(identity) {
-    if (!identity)
+  // takes all the identities removed in one refresh, so a rule they share is reduced once
+  async cleanUpIdentityData(identities) {
+    const guids = [].concat(identities).filter(Boolean).map(identity => identity.getGUID());
+    if (!guids.length)
       return;
     const { deleteRelatedData } = require('./DeviceCleanup.js');
-    const guid = identity.getGUID();
-    await deleteRelatedData([guid]);
-    await rclient.unlinkAsync(`neighbor:${guid}`);
-    await rclient.unlinkAsync(`host:user_agent2:${guid}`);
+    for (const guid of guids) {
+      // sent before the slow cleanup below, a late removal could hit a forward created for the same identity added again
+      messageBus.publish("FeaturePolicy", "Extension:PortForwarding", null, {
+        "applyToAll": "*",
+        "wanUUID": "*",
+        "extIP": "*",
+        "toPort": "*",
+        "protocol": "*",
+        "toGuid": guid,
+        "_type": "*",
+        "state": false,
+        "dport": "*"
+      })
+    }
+    await deleteRelatedData(guids);
+    await rclient.unlinkAsync(guids.map(guid => `neighbor:${guid}`));
+    await rclient.unlinkAsync(guids.map(guid => `host:user_agent2:${guid}`));
   }
 
   scheduleRefreshIdentities(nss = null) {
@@ -180,13 +197,15 @@ class IdentityManager {
     const removedIdentities = Object.keys(previousIdentities).filter(uid => !Object.keys(currentIdentities).includes(uid)).map(uid => previousIdentities[uid]);
     const newIdentities = Object.keys(currentIdentities).filter(uid => !Object.keys(previousIdentities).includes(uid)).map(uid => currentIdentities[uid]);
     if (f.isMain()) {
-      for (const identity of removedIdentities) {
+      if (!_.isEmpty(removedIdentities)) {
         (async () => {
           await sysManager.waitTillIptablesReady()
-          log.info(`Destroying environment for identity ${ns} ${identity.getUniqueId()} ...`);
-          await this.cleanUpIdentityData(identity);
-          await identity.destroyEnv();
-          await identity.destroy();
+          await this.cleanUpIdentityData(removedIdentities);
+          for (const identity of removedIdentities) {
+            log.info(`Destroying environment for identity ${ns} ${identity.getUniqueId()} ...`);
+            await identity.destroyEnv();
+            await identity.destroy();
+          }
         })()
       }
       for (const identity of newIdentities) {
@@ -217,6 +236,8 @@ class IdentityManager {
             if (f.isMain() && sysManager.isIptablesReady()) {
               const identities = this.allIdentities[ns] || {};
               for (const uid of Object.keys(identities)) {
+                // an add to a set that is not created yet is dropped, and updateIPs() will not add it again
+                await this.nsClassMap[ns].ensureCreateEnforcementEnv(uid);
                 const ips = Object.keys(this.ipUidMap[ns]).filter(ip => this.ipUidMap[ns][ip] === uid);
                 identities[uid] && await identities[uid].updateIPs(ips);
               }

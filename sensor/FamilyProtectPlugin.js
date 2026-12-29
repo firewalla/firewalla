@@ -27,6 +27,7 @@ const f = require('../net2/Firewalla.js');
 const fc = require('../net2/config.js');
 const scheduler = require('../util/scheduler');
 const dnsHealth = require('../util/DNSUpstreamHealthCheck.js');
+const { isDnsServer } = require('../util/util.js');
 
 const dns = require('dns');
 const util = require('util');
@@ -40,6 +41,23 @@ const configKey = "ext.family.config";
 
 const FALLBACK_FAMILY_DNS = ["8.8.8.8"];
 let FAMILY_DNS = null;
+const warnedServers = new Set();
+
+// the servers end up in a dnsmasq config line
+function usableServers(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((server) => {
+    if (isDnsServer(server)) return true;
+    if (server !== "" && server != null) {
+      const entry = JSON.stringify(server);
+      if (!warnedServers.has(entry)) {
+        warnedServers.add(entry);
+        log.warn(`Ignore invalid family DNS server: ${entry}`);
+      }
+    }
+    return false;
+  });
+}
 
 class FamilyProtectPlugin extends HealthCheckMixin(DnsServicePluginBase) {
 
@@ -79,7 +97,10 @@ class FamilyProtectPlugin extends HealthCheckMixin(DnsServicePluginBase) {
     const str = await rclient.getAsync(configKey);
     try {
       const config = str ? JSON.parse(str) : null;
-      return Object.assign({}, this.getDefaultFamilyConfig(), config || {});
+      const merged = Object.assign({}, this.getDefaultFamilyConfig(), config || {});
+      if (merged.servers != null)
+        merged.servers = usableServers(merged.servers);
+      return merged;
     } catch (err) {
       log.error('Failed to parse family config', err);
       return this.getDefaultFamilyConfig();
@@ -88,7 +109,7 @@ class FamilyProtectPlugin extends HealthCheckMixin(DnsServicePluginBase) {
 
   applyFamilyConfig(config) {
     const mergedConfig = Object.assign({}, this.getDefaultFamilyConfig(), config || {});
-    FAMILY_DNS = Array.isArray(mergedConfig.servers) ? mergedConfig.servers.filter(Boolean) : null;
+    FAMILY_DNS = usableServers(mergedConfig.servers);
     return mergedConfig;
   }
 
@@ -96,6 +117,9 @@ class FamilyProtectPlugin extends HealthCheckMixin(DnsServicePluginBase) {
     const sanitized = Object.assign({}, config);
     if ('killSwitch' in sanitized && typeof sanitized.killSwitch !== 'boolean')
       delete sanitized.killSwitch;
+    const { servers } = sanitized;
+    if (servers != null && !(Array.isArray(servers) && servers.every(s => s === "" || s === null || isDnsServer(s))))
+      throw new Error("Invalid family DNS server");
     const currentConfig = await this.getFamilyConfig();
     const nextConfig = Object.assign({}, currentConfig, sanitized);
     this.applyFamilyConfig(nextConfig);
@@ -269,8 +293,9 @@ class FamilyProtectPlugin extends HealthCheckMixin(DnsServicePluginBase) {
       return FAMILY_DNS;
     }
     const data = await f.getBoneInfoAsync();
-    if (data && data.config && data.config.dns && Array.isArray(data.config.dns.familymode) && data.config.dns.familymode.length > 0) {
-      FAMILY_DNS = data.config.dns.familymode.filter(Boolean);
+    const cloudServers = usableServers(data && data.config && data.config.dns && data.config.dns.familymode);
+    if (cloudServers.length > 0) {
+      FAMILY_DNS = cloudServers;
       return FAMILY_DNS;
     } else {
       return FALLBACK_FAMILY_DNS;

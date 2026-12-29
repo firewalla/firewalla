@@ -144,7 +144,7 @@ async function rrWithErrHandling(options, usePool = false, compress = false, thr
     if (retryAfter > 0) error.retryAfter = retryAfter
 
     log.verbose(uid, msg)
-    log.debug(JSON.stringify(options.body || options.json))
+    log.debug(options.body || options.json) // as an object, so that secrets are redacted
     log.verbose(respSummary)
 
     throw error
