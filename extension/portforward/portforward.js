@@ -154,7 +154,7 @@ class PortForward {
           await lock.acquire(LOCK_QUEUE, async() => {
             this.requestQueue.push(obj);
           }).catch((err) => {});
-          // request objects will be cached in queue if iptables is not ready yet
+          // request objects are held in queue until start() loads the saved list, applying one earlier would save an empty list
           if (this.ready)
             await this.applyRequestJob.exec();
         });
@@ -172,7 +172,6 @@ class PortForward {
         });
 
         sem.once('IPTABLES_READY', () => {
-          this.ready = true;
           sem.on(Message.MSG_SYS_NETWORK_INFO_RELOADED, async () => {
             if (!this._started)
               return;
@@ -275,9 +274,10 @@ class PortForward {
           // update IP from identity
           log.debug("Find identity to port forward", map.toGuid);
           const identity = IdentityManager.getIdentityByGUID(map.toGuid);
-          if (!identity) {
-            log.error("Port forwarding entry is not found in host or identity: ", map);
-            await this.removePort(map);
+          // not loaded does not mean deleted, IdentityManager sends a request to remove the entry when the identity is deleted
+          if (!identity || !identity.isIPLoaded()) {
+            log.debug("Identity or its IP is not loaded, keep the entry: ", map);
+            updatedMaps.push(map);
             continue;
           } else {
             const ips = identity.getIPs();

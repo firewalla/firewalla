@@ -32,6 +32,10 @@ let instance = null
 
 const EXPIRE_TIME = 60 * 60 * 48 // 2 days
 
+// a failed ipset load is retried after RETRY_MIN, then twice as long each time up to RETRY_MAX
+const RETRY_MIN = 10 * 60 * 1000
+const RETRY_MAX = 6 * 60 * 60 * 1000
+
 const _ = require('lodash')
 
 const fsp = require('fs').promises
@@ -109,13 +113,32 @@ class CountryUpdater extends CategoryUpdaterBase {
     await Ipset.destroy(this.getIPSetName(category))
     await Ipset.destroy(this.getIPSetNameForIPV6(category))
 
+    this.clearRetry(category)
     delete this.activeCountries[code]
     await this.deactivateCategory(category)
   }
 
   resetActiveCountries() {
+    for (const category in this.retries) this.clearRetry(category)
+    this.retries = {}
     this.activeCountries = {}
     this.activeCategories = {}
+  }
+
+  clearRetry(category) {
+    if (!this.retries[category]) return
+    clearTimeout(this.retries[category].timer)
+    delete this.retries[category]
+  }
+
+  scheduleRetry(category) {
+    const delay = this.retries[category] ? Math.min(this.retries[category].delay * 2, RETRY_MAX) : RETRY_MIN
+    this.clearRetry(category)
+    const timer = setTimeout(() => {
+      this.recycleIPSet(category).catch(err => log.error(`Failed to recycle ipset for ${category}`, err.message))
+    }, delay)
+    this.retries[category] = { delay, timer }
+    return delay
   }
 
   async refreshCategoryRecord(category) {
@@ -139,6 +162,7 @@ class CountryUpdater extends CategoryUpdaterBase {
       await Ipset.restore(entries.map(entry => `add ${ipsetName} ${entry}`))
     } catch(err) {
       log.error(`Failed adding v${ip6?6:4} dynamic entries to ${category}`, err)
+      throw err
     }
   }
 
@@ -167,6 +191,7 @@ class CountryUpdater extends CategoryUpdaterBase {
       await Ipset.restore(ops);
     } catch(err) {
       log.error(`Failed to update ipset by category ${category} with ipv${ip6?6:4} addresses`, err.message)
+      throw err
     }
   }
 
@@ -208,13 +233,23 @@ class CountryUpdater extends CategoryUpdaterBase {
 
     await this.createTempIpsets(category, true);
 
-    // only update v4 persistent set, v6 space is too big for this approach
-    await this.updatePersistentIPSets(category, false, {useTemp: true});
+    try {
+      // only update v4 persistent set, v6 space is too big for this approach
+      await this.updatePersistentIPSets(category, false, {useTemp: true});
 
-    await this.addDynamicEntries(category, {useTemp: true});
+      await this.addDynamicEntries(category, {useTemp: true});
+    } catch(err) {
+      // a temp set that is not fully loaded must not replace the live one
+      await Ipset.destroy(this.getTempIPSetName(category))
+      await Ipset.destroy(this.getTempIPSetNameForIPV6(category))
+      const delay = this.scheduleRetry(category)
+      log.error(`Failed to load ipset for ${category}, previous list kept, retry in ${delay / 60000} min`)
+      return
+    }
 
     await this.swapIpset(category, true);
 
+    this.clearRetry(category)
     this.attemptedCategories[category] = true;
     log.info(`Successfully recycled ipset for category ${category}`)
   }
