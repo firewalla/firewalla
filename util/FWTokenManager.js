@@ -154,11 +154,18 @@ class FWTokenManager {
 
   // The JWT header's kid names the cloud signing key. Tokens minted before the
   // kid scheme carry no kid; report those as "legacy", otherwise the kid value.
+  // Returns null (caller omits the field) when the token cannot be decoded, so a
+  // bad cached token is never mislabeled "legacy" and never breaks init.
   getTokenType(tokenString) {
     if (!tokenString) return null;
-    const decoded = jwtlib.decode(tokenString, { complete: true });
-    const kid = decoded && decoded.header && decoded.header.kid;
-    return kid || "legacy";
+    try {
+      const decoded = jwtlib.decode(tokenString, { complete: true });
+      if (!decoded || !decoded.header) return null;
+      return decoded.header.kid || "legacy";
+    } catch (err) {
+      log.error("Failed to decode token header:", err.message);
+      return null;
+    }
   }
 
   async loadLicenseFromToken() {
