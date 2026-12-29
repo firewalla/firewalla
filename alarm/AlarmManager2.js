@@ -952,7 +952,8 @@ module.exports = class {
     let duration = profile && profile.cooldown || alarm.getExpirationTime() || 15 * 60; // 15 minutes
     log.debug('dedup', duration, profile)
 
-    const existingAlarms = await this.loadRecentAlarmsAsync(duration, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey])
+    // counted from the alarm's creation, its job may have waited in the queue for longer than the cooldown
+    const existingAlarms = await this.loadRecentAlarmsAsync(duration, [alarmPendingKey, alarmActiveKey, eventAlarmActiveKey], alarm.alarmTimestamp)
 
     let dups = existingAlarms
       .filter((a) => a != null && alarm.isDup(a));
@@ -1572,7 +1573,8 @@ module.exports = class {
     return alarm
   }
 
-  async idsToAlarmsAsync(ids, withDetails = false) {
+  // cleanStale false reads only, for a caller that must not change alarm state
+  async idsToAlarmsAsync(ids, withDetails = false, cleanStale = true) {
     if (!Array.isArray(ids)) throw new Error('Non-array ID input')
 
     const multi = rclient.multi();
@@ -1589,7 +1591,7 @@ module.exports = class {
 
     const results = await multi.execAsync()
 
-    await this.removeStaleResults(results.slice(0, ids.length))
+    if (cleanStale) await this.removeStaleResults(results.slice(0, ids.length))
 
     if (withDetails) {
       for (let i = 0; i < ids.length; i++) {
@@ -1682,7 +1684,8 @@ module.exports = class {
     return alarms;
   }
 
-  async loadRecentAlarmsAsync(duration, keys = [alarmPendingKey, alarmActiveKey]) {
+  // windowEnd: the time duration counts back from, now by default
+  async loadRecentAlarmsAsync(duration, keys = [alarmPendingKey, alarmActiveKey], windowEnd) {
     duration = duration || 10 * 60;
 
     let scoreMax = new Date() / 1000 + 1;
@@ -1690,7 +1693,7 @@ module.exports = class {
     if (duration == "-inf") {
       scoreMin = "-inf";
     } else {
-      scoreMin = scoreMax - duration;
+      scoreMin = (windowEnd || scoreMax) - duration;
     }
 
     let recentResults = [];

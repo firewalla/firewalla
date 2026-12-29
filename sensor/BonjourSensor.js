@@ -36,9 +36,14 @@ const hostManager = new HostManager();
 const _ = require('lodash')
 const scheduler = require('../util/scheduler.js');
 
-const lastProcessTimeMap = {};
+// mac + service type => last processed time in seconds, entries older than PROCESS_INTERVAL are pruned
+const lastProcessTimeMap = new Map();
+const PROCESS_INTERVAL = 30;
 
 const MDNS_MULTICAST_ADDR = '224.0.0.251';
+// per source address, packets/s and burst
+const MDNS_RATE_LIMIT = { rate: 20, burst: 200 };
+const MAX_QUERY_QUEUE = 2000;
 
 // BonjourSensor is used to two purposes:
 // 1. Discover new device
@@ -125,13 +130,17 @@ class BonjourSensor extends Sensor {
         drain();
       });
 
-      const instance = Bonjour({socket, bind: "0.0.0.0", interface: ifaceIPs[0]});
+      const instance = Bonjour({socket, bind: "0.0.0.0", interface: ifaceIPs[0], rateLimit: MDNS_RATE_LIMIT});
       const mdns = instance._server.mdns;
       mdns.on('warning', (err) => log.warn("Warning from mDNS server", err));
       mdns.on('error', (err) => log.error("Error from mDNS server", err));
 
       query = mdns.query;
       mdns.query = function (name, type) {
+        if (queue.length + ifaceIPs.length > MAX_QUERY_QUEUE) {
+          log.warn(`mDNS query queue full, dropping query for ${name}`);
+          return;
+        }
         for (const ip of ifaceIPs)
           queue.push({ip, name, type});
         if (listening)
@@ -143,6 +152,9 @@ class BonjourSensor extends Sensor {
 
       this.updateTask = setInterval(() => {
         log.info("Bonjour Watch Updating");
+        const now = Date.now() / 1000;
+        for (const [key, ts] of lastProcessTimeMap)
+          if (now - ts >= PROCESS_INTERVAL) lastProcessTimeMap.delete(key);
         // remove all detected servcies in bonjour browser internally, otherwise BonjourBrowser would do dedup based on service name, and ip changes would be ignored
         for (const listener of this.bonjourListeners) {
           listener.browser.services.slice().forEach(s => listener.browser._removeService(s.fqdn));
@@ -219,13 +231,14 @@ class BonjourSensor extends Sensor {
       return;
     // do not process bonjour messages from same MAC address in the last 30 seconds
     const hashKey = mac + service.type
-    if (lastProcessTimeMap[hashKey] && Date.now() / 1000 - lastProcessTimeMap[hashKey] < 30)
+    const lastProcessTime = lastProcessTimeMap.get(hashKey)
+    if (lastProcessTime && Date.now() / 1000 - lastProcessTime < PROCESS_INTERVAL)
       return;
 
     const hostObj = await hostManager.getHostAsync(mac)
     const detected = _.get(hostObj, 'o.detect.bonjour', {})
 
-    lastProcessTimeMap[hashKey] = Date.now() / 1000;
+    lastProcessTimeMap.set(hashKey, Date.now() / 1000);
 
     let detect = {}
     const { txt, name, type } = service

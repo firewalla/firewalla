@@ -200,7 +200,7 @@ class NewDeviceTagSensor extends Sensor {
             policy = null;
             // a group assigned before the check ran may still be waiting for its policy apply
             if (this.hasQuarantineGroup(tags))
-              await hostObj.tags(tags);
+              await this.applyGroup(hostObj, tags);
           } else {
             const tagCandidate = await hostTool.getWirelessDeviceTagCandidate(mac);
             if (!_.isEmpty(tagCandidate)) {
@@ -209,7 +209,7 @@ class NewDeviceTagSensor extends Sensor {
                 policy = null;
                 await hostObj.setPolicyAsync('tags', [tagCandidate]);
                 if (this.hasQuarantineGroup([tagCandidate]))
-                  await hostObj.tags([tagCandidate]);
+                  await this.applyGroup(hostObj, [tagCandidate]);
               }
               // delete cached tag uid candidate from redis immediately after it is used, in case the device is deleted and discovered as a new device again, new candidate will be regenerated
               await hostTool.deleteWirelessDeviceTagCandidate(mac);
@@ -222,7 +222,7 @@ class NewDeviceTagSensor extends Sensor {
               return;
             // tags() puts the device into the group's sets now and persists the policy; the policy
             // apply would do the same 3 s later, after markExempt has exempted the device
-            await hostObj.tags([policy.tag])
+            await this.applyGroup(hostObj, [policy.tag])
             log.info(`Added new device ${host.ipv4Addr} - ${host.mac} to group ${policy.tag} per ${policy.key}`)
             const tagExists = await TagManager.tagUidExists(policy.tag);
             if (tagExists) {
@@ -322,6 +322,13 @@ class NewDeviceTagSensor extends Sensor {
     const check = { running: false };
     this.checking.set(mac, check);
     return check;
+  }
+
+  // through PolicyManager, as the policy apply does: it also refreshes connmark, so existing connections see the
+  // group's rules, and tells OSI. tags() records the list as applied, the later policy apply skips it
+  async applyGroup(hostObj, tags) {
+    const policyManager = require('../net2/PolicyManager.js');
+    await policyManager.tags(hostObj, { [Constants.TAG_TYPE_GROUP]: tags });
   }
 
   hasQuarantineGroup(tags) {
@@ -445,7 +452,7 @@ class NewDeviceTagSensor extends Sensor {
     if (config.networks[intf])
       return this.setUndecided(mac, `${intf},${group}`);
     log.info(`Device ${mac} moved to quarantine-off network ${intf}, leaving quarantine group`);
-    await hostObj.tags([]);
+    await this.applyGroup(hostObj, []);
     await this.setUndecided(mac, this.offNetworkEntry(intf));
     this.exempt.delete(mac);
     await this.writeExempt([mac], exemptOps('del', mac));
