@@ -1342,6 +1342,7 @@ module.exports = class HostManager extends Monitorable {
     const token = await tokenManager.getToken();
     if(token) {
       json.jwt = token;
+      json.jwtTokenType = tokenManager.getTokenType(token);
     }
   }
 

@@ -151,7 +151,16 @@ class FWTokenManager {
   async getToken() {
     return rclient.getAsync(jwtKey);
   }
-  
+
+  // The JWT header's kid names the cloud signing key. Tokens minted before the
+  // kid scheme carry no kid; report those as "legacy", otherwise the kid value.
+  getTokenType(tokenString) {
+    if (!tokenString) return null;
+    const decoded = jwtlib.decode(tokenString, { complete: true });
+    const kid = decoded && decoded.header && decoded.header.kid;
+    return kid || "legacy";
+  }
+
   async loadLicenseFromToken() {
     const jwtToken = await rclient.getAsync(jwtKey);
     return this.licenseFromToken(jwtToken);
