@@ -34,7 +34,7 @@ const templatePath = `${f.getFirewallaHome()}/extension/dnscrypt/dnscrypt.templa
 const runtimePath = `${f.getRuntimeInfoFolder()}/dnscrypt.toml`;
 
 const { execFile } = require('child-process-promise');
-const net = require('net');
+const { createCacheFlusher } = require('../../util/DNSUpstreamHealthCheck.js');
 
 const serverKey = "ext.dnscrypt.servers"; // selected servers list
 const allServerKey = "ext.dnscrypt.allServers";
@@ -46,8 +46,9 @@ const settingsKey = "ext.dnscrypt.settings";
 // the indirection unbound uses via "unbound:markkey".
 const DNSCRYPT_FWMARK_KEY = "dnscrypt:markkey";
 // dnscrypt-proxy's default control_socket, its directory is RuntimeDirectory in dnscrypt.service
-const CONTROL_SOCKET = '/run/dnscrypt/control.sock';
-const CONTROL_TIMEOUT_MS = 1000;
+const flushDnscryptCache = createCacheFlusher({
+  connect: { path: '/run/dnscrypt/control.sock' }, skipCode: 'ENOENT', label: 'dnscrypt'
+});
 
 // A stamp is an "sdns:" or "sdns://" prefix plus a base64url payload.
 // defaultServers.json ships both spellings - cloudflare and google use the bare
@@ -116,34 +117,9 @@ class DNSCrypt {
     return this.config.localPort || 8854;
   }
 
-  // Drops names from dnscrypt-proxy's cache through its control channel, so a
-  // health probe that follows has to reach the upstream. Without this the probe
-  // is answered from the cache - or from a stale entry once the upstream is
-  // gone - and a dead upstream is never noticed. Never throws: without the
-  // socket (a binary that has no control channel, or the proxy not running)
-  // the cache is just left as it is.
+  // Drops names from dnscrypt-proxy's cache, see createCacheFlusher
   async flushCache(names) {
-    for (const name of names) {
-      const reply = await new Promise((resolve) => {
-        let data = '';
-        const socket = net.connect(CONTROL_SOCKET);
-        socket.setTimeout(CONTROL_TIMEOUT_MS);
-        socket.on('connect', () => socket.end(`flush ${name}\n`));
-        socket.on('data', (chunk) => { data += chunk; });
-        socket.on('timeout', () => { socket.destroy(); resolve('error timeout'); });
-        socket.on('error', (err) => resolve(err.code === 'ENOENT' ? 'skip' : `error ${err.message}`));
-        socket.on('close', () => resolve(data.trim()));
-      });
-      if (reply === 'skip')
-        return;
-      // health checks run every minute; report a failure once, not every time
-      const failed = !reply.startsWith('ok');
-      if (failed && !this._flushFailing)
-        log.warn(`Failed to flush ${name} from dnscrypt cache:`, reply);
-      else if (!failed && this._flushFailing)
-        log.info("Flushing dnscrypt cache works again");
-      this._flushFailing = failed;
-    }
+    return flushDnscryptCache(names);
   }
 
   getLocalServer() {
