@@ -929,7 +929,7 @@ let legoEptCloud = class {
         if (msgJson != null)
           resolve({ decrypted: msgJson, scheme: this._schemeOf(env) });
         else
-          reject(new Error("Malformed JSON"));
+          reject(new Error("decrypt_error"));
       });
     });
   }
