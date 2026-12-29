@@ -63,6 +63,7 @@ function setupMocks() {
   });
   
   mock('../net2/TagManager.js', {});
+  mock('../net2/PolicyManager.js', { tags: async (target, tagsByType) => target.tags(tagsByType) });
   mock('../net2/HostTool.js', class {});
 
   const NewDeviceTagSensor = require('../sensor/NewDeviceTagSensor');
@@ -155,7 +156,8 @@ describe('NewDeviceTagSensor exempt sets', function () {
   const Host = require('../net2/Host.js');
   const rclient = require('../util/redis_manager.js').getRedisClient();
   const Constants = require('../net2/Constants.js');
-  let sensor, ops, refreshes, hosts, featureOn, checks, stored, tagged;
+  const policyManager = require('../net2/PolicyManager.js');
+  let sensor, ops, refreshes, hosts, featureOn, checks, stored, tagged, routed;
 
   // the onHostUpdated path only reaches the kernel through a promise it does not return
   const settle = () => new Promise(resolve => setTimeout(resolve, 50));
@@ -164,7 +166,7 @@ describe('NewDeviceTagSensor exempt sets', function () {
     hosts[mac] = {
       o: { mac, intf, lastActiveTimestamp: 1000 },
       getTags: async type => type === Constants.TAG_TYPE_USER ? users : tags,
-      tags: async list => { tagged.push(list); },
+      tags: async byType => { tagged.push(byType[Constants.TAG_TYPE_GROUP]); },
     };
     return hosts[mac];
   }
@@ -201,6 +203,10 @@ describe('NewDeviceTagSensor exempt sets', function () {
     rclient.hgetAsync = async (key, mac) => key === undecidedKey ? (stored.has(mac) ? stored.get(mac) : null) : saved.hget.call(rclient, key, mac);
     Ipset.restore = async lines => { ops.push(...lines); };
     blockControl.scheduleRefreshConnmark = () => { refreshes++; };
+    // the group goes through PolicyManager.tags, recorded here and handed to the host double: the real one also
+    // refreshes connmark and tells OSI, which are not what these tests count
+    saved.pmTags = policyManager.tags;
+    policyManager.tags = async (target, byType) => { routed.push(byType); return target.tags(byType); };
     fc.isFeatureOn = (key, dflt) => key === 'new_device_tag' ? featureOn : saved.isFeatureOn(key, dflt);
     hostManager.getHostFastByMAC = mac => hosts[mac] || null;
     hostManager.getHostAsync = async mac => hosts[mac] || null;
@@ -219,6 +225,7 @@ describe('NewDeviceTagSensor exempt sets', function () {
     Host.ensureCreateEnforcementEnv = saved.ensureEnv;
     Ipset.restore = saved.restore;
     blockControl.scheduleRefreshConnmark = saved.refresh;
+    policyManager.tags = saved.pmTags;
     fc.isFeatureOn = saved.isFeatureOn;
     hostManager.getHostFastByMAC = saved.getHostFastByMAC;
     hostManager.getHostAsync = saved.getHostAsync;
@@ -236,6 +243,7 @@ describe('NewDeviceTagSensor exempt sets', function () {
     hosts = {};
     checks = [];
     tagged = [];
+    routed = [];
     stored = new Map();
     featureOn = true;
     for (const name of ['checking', 'exempt', 'recentlyDeleted', 'undecided'])
@@ -736,6 +744,7 @@ describe('NewDeviceTagSensor exempt sets', function () {
       sensor.onHostUpdated('Host:Updated', A, undefined, { intf: 'net-b' });
       await settle();
       expect(tagged).to.deep.equal([[]]);
+      expect(routed).to.deep.equal([{ [Constants.TAG_TYPE_GROUP]: [] }]);
       expect(sensor.undecided.get(A)).to.equal('net-b,');
       expect(stored.get(A)).to.equal('net-b,');
       expect(sensor.exempt.has(A)).to.equal(false);
@@ -849,15 +858,16 @@ describe('NewDeviceTagSensor check', function () {
   const era = require('../event/EventRequestApi.js');
   const rclient = require('../util/redis_manager.js').getRedisClient();
   const Constants = require('../net2/Constants.js');
+  const policyManager = require('../net2/PolicyManager.js');
   const A = '00:00:5E:00:53:0A';
   const saved = {};
-  let sensor, ops, alarms, tagged, stored, groupTags, userTags, onGetTags;
+  let sensor, ops, alarms, tagged, stored, groupTags, userTags, onGetTags, routed;
 
   function host(intf) {
     return {
       o: { mac: A, intf, ipv4Addr: '192.0.2.10' },
       getTags: async type => { if (onGetTags) onGetTags(); return type === Constants.TAG_TYPE_USER ? userTags : groupTags; },
-      tags: async list => { tagged.push(list); },
+      tags: async byType => { tagged.push(byType[Constants.TAG_TYPE_GROUP]); },
       setPolicyAsync: async () => {},
     };
   }
@@ -902,6 +912,9 @@ describe('NewDeviceTagSensor check', function () {
     era.addActionEvent = async () => {};
     saved.enqueueAlarm = am2.enqueueAlarm;
     am2.enqueueAlarm = alarm => { alarms.push(alarm); };
+    // as in the exempt sets suite: recorded and handed to the host double
+    saved.pmTags = policyManager.tags;
+    policyManager.tags = async (target, byType) => { routed.push(byType); return target.tags(byType); };
     saved.getHostAsync = hostManager.getHostAsync;
     const NewDeviceTagSensor = require('../sensor/NewDeviceTagSensor');
     sensor = new NewDeviceTagSensor({});
@@ -926,12 +939,14 @@ describe('NewDeviceTagSensor check', function () {
     hostTool.getWirelessDeviceTagCandidate = saved.getCandidate;
     era.addActionEvent = saved.addActionEvent;
     am2.enqueueAlarm = saved.enqueueAlarm;
+    policyManager.tags = saved.pmTags;
   });
 
   beforeEach(() => {
     ops = [];
     alarms = [];
     tagged = [];
+    routed = [];
     stored = new Map();
     groupTags = [];
     userTags = [];
@@ -960,6 +975,7 @@ describe('NewDeviceTagSensor check', function () {
     stored.set(A, 'net-b,');
     await sensor.checkAndExecutePolicy(A, { mac: A, intf: 'net-a' }, sensor.newCheck(A));
     expect(tagged).to.deep.equal([['16']]);
+    expect(routed).to.deep.equal([{ [Constants.TAG_TYPE_GROUP]: ['16'] }]);
     expect(sensor.exempt.has(A)).to.equal(true);
     // still undecided: it leaves the group again on a move to a quarantine-off network
     expect(sensor.undecided.get(A)).to.equal('net-a,16');

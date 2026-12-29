@@ -735,6 +735,18 @@ describe('test netbot', function(){
     expect(result).to.be.equal('{"origin":{"kkk":111}}');
   });
 
+  it('should record only the changed fields as origin by default', async() => {
+    await netbot._precedeRecord("FFFF056-5ECD-4F93-9201-AFFF7ED", {pid: "1300", action: "qos", disabled: "0"}, {pid: "1300", disabled: "1"});
+    const result = JSON.parse(await rclient.getAsync("_hx:msg:FFFF056-5ECD-4F93-9201-AFFF7ED"));
+    expect(result).to.be.eql({origin: {pid: "1300", disabled: "0"}, diff: ["disabled"]});
+  });
+
+  it('should record the whole rule as origin of a policy update', async() => {
+    await netbot._precedeRecord("FFFF056-5ECD-4F93-9201-AFFF7EE", {pid: "1300", action: "qos", disabled: "0", lastHitFlow: {kind: "flow"}}, {pid: "1300", disabled: "1", lastHitFlow: {kind: "flow"}}, {pid: "1300", action: "qos", disabled: "0"});
+    const result = JSON.parse(await rclient.getAsync("_hx:msg:FFFF056-5ECD-4F93-9201-AFFF7EE"));
+    expect(result).to.be.eql({origin: {pid: "1300", action: "qos", disabled: "0"}, diff: ["disabled"]});
+  });
+
   it('should get event message', async() => {
     expect(await netbot.getNotifEvent("phone_paired", 1, {"eid": "7wZYL2pk6hkzF313f8FkIA", "name": "my1@firewalla.com", "dName": "Device-abc", "ts": 1743556883664})).to.be.eql({
       "msg": "A new phone (Device-abc) is paired with your Firewalla box.",
@@ -1302,6 +1314,40 @@ describe('test netbot input validation', function() {
 
       it(`${item} accepts a well formed profileId`, async () => {
         await shouldReject(() => getItem(item, {type: 'no_such_type', profileId: 'vpn_1'}), 400, /^Unsupported VPN client type/);
+      });
+    }
+  });
+
+  describe('vpnClient policy profileId', function() {
+    const VWG_UUID = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+    let stored, origGetTagByUid;
+
+    before(() => {
+      const fakeTag = {
+        policy: {},
+        loadPolicyAsync: async () => ({}),
+        setPolicyAsync: async (name, data) => { stored.push([name, data]) },
+      };
+      origGetTagByUid = netbot.tagManager.getTagByUid;
+      netbot.tagManager.getTagByUid = () => fakeTag;
+    });
+    after(() => { netbot.tagManager.getTagByUid = origGetTagByUid });
+    beforeEach(() => { stored = [] });
+
+    const setPolicy = (value) => netbot.setHandler(gid, {target: 'tag:1', data: {item: 'policy', value}});
+
+    for (const profileId of [';touch /tmp/a', 'a-b', 'twelvecharsx', 42, 0, false, ['vpn'], 'VWG:', 'VWG:;id', `VWG:${VWG_UUID};id`]) {
+      it(`rejects ${JSON.stringify(profileId)} and stores nothing`, async () => {
+        await shouldReject(() => setPolicy({acl: true, vpnClient: {state: true, profileId}}), 400, /^invalid profileId$/);
+        expect(stored).to.be.empty;
+      });
+    }
+
+    for (const vpnClient of [{state: true, profileId: 'vpn_1'}, {state: true, profileId: `VWG:${VWG_UUID}`},
+      {state: false, profileId: ''}, {state: false, profileId: null}, {state: false}, null]) {
+      it(`accepts ${JSON.stringify(vpnClient)}`, async () => {
+        await setPolicy({vpnClient});
+        expect(stored).to.deep.equal([['vpnClient', vpnClient]]);
       });
     }
   });

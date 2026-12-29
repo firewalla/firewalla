@@ -191,8 +191,9 @@ ipset create -exist zssids_block_set6 hash:ip,port,ip family inet6 hashsize 1638
 
 reset_ip_rules() {
   for fam in "-4" "-6"; do
+    # priorities 100-199 are reserved for other services on the box and never touched here
     ip $fam rule list |
-      grep -vE "^(499|500|501|1001|2001|3000|3001|4001|5001|5002|5999|6001|7001|8001|9001|10001):" |
+      grep -vE "^(1[0-9][0-9]|499|500|501|1001|2001|3000|3001|4001|5001|5002|5999|6001|7001|8001|9001|10001):" |
       # keep the priority: without it the delete takes the first rule with the same selector,
       # which can be one of the priorities excluded above
       sed 's/^\([0-9]*\):/pref \1 /' |
@@ -212,6 +213,17 @@ ip6tables_file=${FIREWALLA_HIDDEN}/run/iptables/ip6tables.script
 
 # ============= filter =============
 filter_file=${FIREWALLA_HIDDEN}/run/iptables/filter
+
+# ACL off exempts local flows both ways, and otherwise only connections the acl off device started.
+# both ends must be local for the local rules: box-wide acl off puts match-all sets in acl_off_set
+acl_off_return_rules() {
+cat << EOF
+-A $1 -m set --match-set acl_off_set src,src -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set --match-set monitored_net_set src,src -m set --match-set monitored_net_set dst,dst -j RETURN
+-A $1 -m set --match-set acl_off_set src,src -m set ! --match-set monitored_net_set dst,dst -m conntrack --ctdir ORIGINAL -j RETURN
+-A $1 -m set --match-set acl_off_set dst,dst -m set ! --match-set monitored_net_set src,src -m conntrack --ctdir REPLY -j RETURN
+EOF
+}
 
 create_filter_table() {
 cat << EOF > "$filter_file"
@@ -250,9 +262,7 @@ cat << EOF > "$filter_file"
 -A FW_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_DROP)
 # do not generate too many logs for flows from same (srcip, dstip, dstport)
 -A FW_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_RATE_LIMITED_DROP
 -A FW_DROP -j FW_RATE_EXCEEDED_DROP
@@ -264,9 +274,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_DROP)
 -A FW_SEC_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_RATE_LIMITED_DROP
 -A FW_SEC_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -277,9 +285,7 @@ cat << EOF > "$filter_file"
 -A FW_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_TLS_DROP)
 -A FW_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_TLS_RATE_LIMITED_DROP
 -A FW_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -290,9 +296,7 @@ cat << EOF > "$filter_file"
 -A FW_SEC_TLS_RATE_LIMITED_DROP -j FW_PLAIN_DROP
 # multi protocol block chain
 -N FW_SEC_TLS_DROP
-# do not apply ACL enforcement for outbound connections of acl off devices/networks
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set src,src -j RETURN
--A FW_SEC_TLS_DROP -m set --match-set acl_off_set dst,dst -j RETURN
+$(acl_off_return_rules FW_SEC_TLS_DROP)
 -A FW_SEC_TLS_DROP -m hashlimit --hashlimit-upto 1/second --hashlimit-mode srcip,dstip,dstport --hashlimit-name fw_drop_htable -j FW_SEC_TLS_RATE_LIMITED_DROP
 -A FW_SEC_TLS_DROP -j FW_RATE_EXCEEDED_DROP
 
@@ -385,10 +389,13 @@ cat << EOF > "$filter_file"
 # device high priority block/allow chains
 -A FW_FIREWALL_HI -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW_HI
+# dap rules of this tier, jumped to from the chain above only while the dap feature is on
+-N FW_DAP_DEV_ALLOW_HI
 -A FW_FIREWALL_HI -j FW_FIREWALL_DEV_ALLOW_HI
 -A FW_FIREWALL_HI -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL_HI -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK_HI
+-N FW_DAP_DEV_BLOCK_HI
 -A FW_FIREWALL_HI -j FW_FIREWALL_DEV_BLOCK_HI
 -A FW_FIREWALL_HI -m mark ! --mark 0x0/0xffff -j FW_DROP
 # device group high priority block/allow chains
@@ -443,10 +450,12 @@ cat << EOF > "$filter_file"
 # device block/allow chains
 -A FW_FIREWALL -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW
+-N FW_DAP_DEV_ALLOW
 -A FW_FIREWALL -j FW_FIREWALL_DEV_ALLOW
 -A FW_FIREWALL -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK
+-N FW_DAP_DEV_BLOCK
 -A FW_FIREWALL -j FW_FIREWALL_DEV_BLOCK
 -A FW_FIREWALL -m mark ! --mark 0x0/0xffff -j FW_DROP
 # initialize device isolation chain
@@ -583,10 +592,12 @@ cat << EOF > "$filter_file"
 # device low priority block/allow chains
 -A FW_FIREWALL_LO -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_ALLOW_LO
+-N FW_DAP_DEV_ALLOW_LO
 -A FW_FIREWALL_LO -j FW_FIREWALL_DEV_ALLOW_LO
 -A FW_FIREWALL_LO -m mark ! --mark 0x0/0xffff -j FW_ACCEPT
 -A FW_FIREWALL_LO -j MARK --set-xmark 0x0/0xffff
 -N FW_FIREWALL_DEV_BLOCK_LO
+-N FW_DAP_DEV_BLOCK_LO
 -A FW_FIREWALL_LO -j FW_FIREWALL_DEV_BLOCK_LO
 -A FW_FIREWALL_LO -m mark ! --mark 0x0/0xffff -j FW_DROP
 # device group low priority block/allow chains

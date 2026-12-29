@@ -19,7 +19,6 @@ const log = require('../net2/logger.js')(__filename);
 const util = require('util');
 const readline = require('readline');
 const net = require('net')
-const dgram = require('dgram');
 
 const ipUtil = require('../util/IPUtil.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
@@ -33,13 +32,13 @@ const Message = require('../net2/Message.js');
 const LRU = require('lru-cache');
 const scheduler = require('../util/scheduler.js');
 const asyncNative = require('../util/asyncNative.js');
+const ndpTrigger = require('../util/NDPTrigger.js');
 
 class ICMP6Sensor extends Sensor {
   constructor(config) {
     super(config);
     this.intfPidMap = {};
     this.cache = new LRU({max: 600, maxAge: 1000 * 60 * 5});
-    this.ndpTriggerSocket = this.createNDPTriggerSocket();
   }
 
   async restart() {
@@ -169,27 +168,7 @@ class ICMP6Sensor extends Sensor {
   }
 
   async triggerNDPForIPv6(ipv6) {
-    // arbitrary high port, not expected to have anything listening; the reply (if any) is discarded
-    const NDP_TRIGGER_PORT = 33434;
-    if (!this.ndpTriggerSocket)
-      this.ndpTriggerSocket = this.createNDPTriggerSocket();
-    await new Promise((resolve) => {
-      this.ndpTriggerSocket.send(Buffer.alloc(0), NDP_TRIGGER_PORT, ipv6, () => resolve());
-    });
-  }
-
-  createNDPTriggerSocket() {
-    const sock = dgram.createSocket('udp6');
-    let dropped = false;
-    sock.on('error', (err) => {
-      log.warn("NDP trigger socket error, will recreate on next use:", err);
-      if (dropped) return;
-      dropped = true;
-      if (this.ndpTriggerSocket === sock) this.ndpTriggerSocket = null;
-      sock.close();
-    });
-    sock.bind();
-    return sock;
+    await ndpTrigger.triggerNDP(ipv6);
   }
 }
 

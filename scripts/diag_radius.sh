@@ -59,7 +59,9 @@ function info() {
 }
 
 function get_release_code() {
-    RELEASE_CODE=$(lsb_release -cs | tr -d '\n')
+    # looked up here instead of with a platform.sh helper: this script is also fetched from master
+    # and run against the platform.sh of whatever branch the box is on
+    RELEASE_CODE=$( { . /etc/os-release || . /usr/lib/os-release; } 2>/dev/null; echo "$VERSION_CODENAME")
 }
 
 function help() {
