@@ -766,8 +766,8 @@ class NetworkMonitorSensor extends Sensor {
       await rclient.delAsync(key);
       return null;
     }
-    // samples further apart than this are not one run
-    const ttl = Math.ceil(2.5 * cfg.sampleInterval);
+    // samples further apart than this are not one run. 300s more, as a restart delays the next sample by minutes
+    const ttl = Math.ceil(2.5 * cfg.sampleInterval) + 300;
     await rclient.setAsync(key, Date.now(), "NX", "EX", ttl);
     await rclient.expireAsync(key, ttl);
     return Number(await rclient.getAsync(key));

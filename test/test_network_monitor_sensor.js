@@ -114,7 +114,7 @@ describe('NetworkMonitorSensor bad sample runs', () => {
     await loss(1);
     const since = events[0].labels.bad_since;
     expect(since).to.be.closeTo(Date.now(), 1000);
-    expect(ttls[`${KEY}:lossrate`]).to.equal(750);
+    expect(ttls[`${KEY}:lossrate`]).to.equal(2.5 * 300 + 300);
 
     redis[`${KEY}:lossrate`] = String(since - 600000);
     await loss(1);
