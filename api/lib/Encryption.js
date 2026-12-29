@@ -51,7 +51,7 @@ module.exports = class {
       const localRkeyts = cloudWrapper.getCloud().getRKeyTimestamp(gid);
       if(rkeyts !== localRkeyts) {
         log.error(`Unmatched rekey timestamp, likely the key is already rotated, app ts: ${new Date(rkeyts)}, box ts: ${new Date(localRkeyts)}`);
-        res.status(400).json({status: "expired"});
+        res.status(412).json({status: "expired"});
         return;
       }
     }
@@ -66,11 +66,7 @@ module.exports = class {
       log.debug(req.id, 'Message decrypted')
       next();
     }).catch((err) => {
-      if(err && err.message === "decrypt_error") {
-        res.status(400).json({"error" : err});
-      } else {
-        res.status(400).json({"error" : err});
-      }
+      res.status(400).json({"error" : err});
     });
   }
 
