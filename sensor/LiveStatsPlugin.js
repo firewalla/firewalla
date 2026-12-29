@@ -245,8 +245,8 @@ class LiveStatsPlugin extends Sensor {
               const policy = await hostManager.getPolicyAsync('vpnClient') || {}
               const vpnClients = await Promise.all(
                 // policy:system should have all enabled VPN clients
-                (policy.multiClients || [ policy ])
-                  .map( vc => vc && vc.state && hostManager.getVPNClientInstance(vc).catch(err => log.debug(err.message)) )
+                HostManager.vpnClientsOf(policy)
+                  .map( vc => vc.state && hostManager.getVPNClientInstance(vc).catch(err => log.debug(err.message)) )
               )
               response.throughput.push(... vpnClients
                 .filter(Boolean)

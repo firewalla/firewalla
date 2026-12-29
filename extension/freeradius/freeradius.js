@@ -609,8 +609,9 @@ class FreeRadius {
         );
         for (const line of envLines) {
           const [key, value] = line.split('=');
-          // an image_repo here is a RADIUS_REPO saved by older versions, it would never go away
-          if (key && value && key !== 'image_repo') options[key] = value;
+          // an image_repo here is a RADIUS_REPO saved by older versions, it would never go away;
+          // fwrc_* come only from ~/.fwrc below, a policy key can put such a line here
+          if (key && value && key !== 'image_repo' && !key.startsWith('fwrc_')) options[key] = value;
         }
       }
 

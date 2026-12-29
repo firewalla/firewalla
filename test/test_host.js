@@ -411,6 +411,13 @@ describe('Host.updateHostsFileIfChanged', function() {
     expect(calls).to.equal(3);
   });
 
+  it('should refresh when only the given name changes', async() => {
+    await host.updateHostsFileIfChanged();
+    host.o.name = 'dev';
+    await host.updateHostsFileIfChanged();
+    expect(calls).to.equal(2);
+  });
+
   it('should retry after a failed write', async() => {
     fail = true;
     await host.updateHostsFileIfChanged().catch(() => {});
@@ -509,6 +516,30 @@ describe('Host.hostsFileEntries', function() {
 
   it('should write nothing for a name when there is no address', () => {
     expect(Host.hostsFileEntries([], ['dev'], ['2001:db8::1'], 'lan')).to.deep.equal([]);
+  });
+});
+
+describe('Host.hostsFileAliases', function() {
+
+  it('should drop a reserved name the device claimed for itself', () => {
+    for (const localDomain of ['localhost', 'LOCALHOST', 'localhost.foo', 'fire.walla', 'overlay.fire.walla'])
+      expect(Host.hostsFileAliases({ localDomain, bname: localDomain }), localDomain).to.deep.equal([]);
+  });
+
+  it('should keep a claimed name that only looks like a reserved one', () => {
+    for (const localDomain of ['fire', 'firewalla', 'fire.walla2', 'mylocalhost', 'wpad', 'isatap'])
+      expect(Host.hostsFileAliases({ localDomain }), localDomain).to.deep.equal([localDomain]);
+  });
+
+  it('should keep a reserved name the user gave', () => {
+    expect(Host.hostsFileAliases({ name: 'localhost', localDomain: 'localhost' })).to.deep.equal(['localhost']);
+    expect(Host.hostsFileAliases({ userLocalDomain: 'localhost', localDomain: 'localhost' })).to.deep.equal(['localhost']);
+    expect(Host.hostsFileAliases({ userLocalDomain: 'fire.walla', localDomain: 'phone' })).to.deep.equal(['fire.walla', 'phone']);
+  });
+
+  it('should not count a placeholder name as given', () => {
+    for (const name of ['(?) localhost', 'undefined', 'null', '192.168.1.5'])
+      expect(Host.hostsFileAliases({ name, ipv4Addr: '192.168.1.5', localDomain: 'localhost' }), name).to.deep.equal([]);
   });
 });
 

@@ -19,6 +19,9 @@ const { expect } = require('chai');
 
 let store = {};
 let appliedRules = [];
+let identities = {};
+let requestCallback;
+let iptablesReadyCallback;
 
 const mockRclient = {
   getAsync: async (key) => (store[key] !== undefined ? store[key] : null),
@@ -42,14 +45,21 @@ let mock;
 let cacheSnapshot;
 let PortForward;
 
-function setupMocks() {
+function setupMocks(isMain = false) {
   mock = require('mock-require');
   cacheSnapshot = new Set(Object.keys(require.cache));
 
   mock('../net2/logger.js', () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, verbose: () => {} }));
-  mock('../net2/Firewalla.js', { isMain: () => false, getRuntimeInfoFolder: () => '/tmp' });
+  mock('../net2/Firewalla.js', { isMain: () => isMain, getRuntimeInfoFolder: () => '/tmp' });
   mock('../util/redis_manager.js', { getRedisClient: () => mockRclient });
-  mock('../sensor/SensorEventManager.js', { getInstance: () => ({ on: () => {}, once: () => {}, emit: () => {} }) });
+  mock('../sensor/SensorEventManager.js', { getInstance: () => ({
+    on: () => {},
+    once: (event, callback) => { if (event === 'IPTABLES_READY') iptablesReadyCallback = callback; },
+    emit: () => {},
+  }) });
+  mock('../net2/MessageBus.js', function MessageBus() {
+    return { subscribe: (channel, type, id, callback) => { requestCallback = callback; } };
+  });
   mock('../net2/SysManager.js', {
     getTimezone: () => 'UTC',
     myWanIps: () => ({ v4: [] }),
@@ -62,7 +72,7 @@ function setupMocks() {
   mock('../net2/Iptables.js', { Rule: function Rule(table) { return mockRule(table); } });
   mock('../control/IptablesControl.js', { addRule: async (r) => { appliedRules.push(r._rule); } });
   mock('../platform/PlatformLoader.js', { getPlatform: () => ({ isOverlayNetworkAvailable: () => false }) });
-  mock('../net2/IdentityManager.js', { getIdentityByGUID: () => null });
+  mock('../net2/IdentityManager.js', { getIdentityByGUID: guid => identities[guid] || null });
   mock('../extension/vpnclient/VPNClient.js', { ensureCreateEnforcementEnv: async () => {}, getSelfIpsetName: () => 'ipset' });
   mock('../net2/NetworkProfile.js', { ensureCreateEnforcementEnv: async () => {}, getSelfIpsetName: () => 'ipset' });
   mock('../net2/Mode.js', { isRouterModeOn: async () => true, MODE_ROUTER: 'router' });
@@ -380,6 +390,108 @@ describe('PortForward schedule', function () {
       const inside = Date.UTC(2026, 9, 21, 9, 30) / 1000;
       const pf = newPortForward([makeMap({ cronTime: '0 9 * * *', duration: HOUR })]);
       expect(pf._getNextScheduleTs(inside)).to.equal(Date.UTC(2026, 9, 21, 10, 0) / 1000);
+    });
+  });
+});
+
+describe('PortForward to an identity', function () {
+  const CONFIG_KEY = 'extension.portforward.config';
+  const GUID = 'vip:test-1';
+  const OTHER_GUID = 'wg_peer:test-2';
+  const guidMap = (overrides = {}) => makeMap(Object.assign({ toMac: undefined, toGuid: GUID }, overrides));
+  const macMap = (overrides = {}) => makeMap(Object.assign({ toMac: '00:00:5E:00:53:01' }, overrides));
+  const identity = ips => ({ isIPLoaded: () => Array.isArray(ips), getIPs: () => ips || [] });
+  const plain = maps => JSON.parse(JSON.stringify(maps));
+  const savedMaps = () => JSON.parse(store[CONFIG_KEY]).maps;
+
+  after(() => { identities = {}; });
+  beforeEach(() => { store = {}; appliedRules = []; identities = {}; });
+
+  describe('refreshConfig', function () {
+    before(() => setupMocks());
+    after(() => restoreMocks());
+
+    it('keeps an entry unchanged when its identity is not in memory', async function () {
+      const maps = [guidMap(), guidMap({ _type: 'dmz_host', dport: 8081 })];
+      const pf = newPortForward(maps);
+      await pf.refreshConfig();
+      expect(savedMaps()).to.deep.equal(plain(maps));
+      expect(appliedRules).to.have.length(0);
+    });
+
+    it('keeps an entry unchanged when the IPs of its identity are not loaded', async function () {
+      identities[GUID] = identity(undefined);
+      const maps = [guidMap()];
+      const pf = newPortForward(maps);
+      await pf.refreshConfig();
+      expect(savedMaps()).to.deep.equal(plain(maps));
+      expect(appliedRules).to.have.length(0);
+    });
+
+    it('deactivates an entry when its identity is loaded and has no IP', async function () {
+      identities[GUID] = identity([]);
+      const pf = newPortForward([guidMap()]);
+      await pf.refreshConfig();
+      expect(savedMaps()).to.have.length(1);
+      expect(savedMaps()[0]).to.include({ toGuid: GUID, toIP: null, active: false });
+      expect(appliedRules.some(r => r.operation === '-D')).to.be.true;
+      expect(appliedRules.some(r => r.operation === '-I')).to.be.false;
+    });
+
+    it('removes a toMac entry without a host record', async function () {
+      const pf = newPortForward([macMap()]);
+      await pf.refreshConfig();
+      expect(savedMaps()).to.have.length(0);
+      expect(appliedRules.some(r => r.operation === '-D')).to.be.true;
+    });
+  });
+
+  describe('requests', function () {
+    const removal = toGuid => ({
+      applyToAll: '*', wanUUID: '*', extIP: '*', toPort: '*', protocol: '*', toGuid, _type: '*', state: false, dport: '*'
+    });
+    const send = obj => requestCallback('FeaturePolicy', 'Extension:PortForwarding', undefined, obj);
+    const realSetInterval = global.setInterval;
+
+    // the instance keeps its ready flag and request queue, so each case loads the module again
+    beforeEach(() => setupMocks(true));
+    afterEach(() => { global.setInterval = realSetInterval; restoreMocks(); });
+
+    function newMainPortForward(maps) {
+      const pf = newPortForward(maps);
+      pf.applyRequestJob.intervalMillis = 0;
+      pf._syncDMZAllowRules = async () => {};
+      return pf;
+    }
+
+    it('removes the port_forward and dmz_host entries of the removed identity only', async function () {
+      const kept = [guidMap({ toGuid: OTHER_GUID, dport: 8082, toIP: '192.168.1.11' }), macMap({ dport: 8083, toIP: '192.168.1.12' })];
+      const pf = newMainPortForward([guidMap(), kept[0], guidMap({ _type: 'dmz_host', dport: 8081 }), kept[1]]);
+      pf.ready = true;
+      await send(removal(GUID));
+      expect(savedMaps()).to.deep.equal(plain(kept));
+      const chains = appliedRules.filter(r => r.operation === '-D').map(r => r.chn[0]);
+      expect(chains).to.include.members(['FW_PRERT_PORT_FORWARD', 'FW_PREROUTING_DMZ_HOST']);
+      expect(appliedRules.some(r => r.operation !== '-D')).to.be.false;
+    });
+
+    it('holds requests sent after iptables is ready until start() loads the saved list', async function () {
+      const maps = [guidMap(), macMap({ dport: 8083, toIP: '192.168.1.12' })];
+      store[CONFIG_KEY] = JSON.stringify({ maps });
+      const pf = newMainPortForward([]);
+      // the toMac entry is not looked up here, only the request path is under test
+      pf.refreshConfig = async () => {};
+
+      iptablesReadyCallback();
+      await send(removal('vip:unknown'));
+      const added = macMap({ dport: 8084, toIP: '192.168.1.13' });
+      await send(added);
+      expect(savedMaps()).to.deep.equal(plain(maps));
+
+      global.setInterval = () => {};
+      await pf.start();
+      expect(savedMaps().map(m => m.dport)).to.deep.equal([8080, 8083, 8084]);
+      expect(pf.requestQueue).to.have.length(0);
     });
   });
 });

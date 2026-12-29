@@ -1,14 +1,16 @@
 
 var nat = require('../nat-upnp'),
-    request = require('request'),
+    upnpHttp = require('../upnpHttp.js'),
     url = require('url'),
     xml2json = require('../../xml2json/xml2json.js'),
     Buffer = require('buffer').Buffer;
 
 var device = exports;
 
-function Device(url) {
+// boxAddress: the client's own listen address, when it has one
+function Device(url, boxAddress) {
   this.description = url;
+  this.boxAddress = boxAddress || null;
   this.services = [
     'urn:schemas-upnp-org:service:WANIPConnection:1',
     'urn:schemas-upnp-org:service:WANIPConnection:2',
@@ -16,8 +18,8 @@ function Device(url) {
   ];
 };
 
-device.create = function create(url) {
-  return new Device(url);
+device.create = function create(url, boxAddress) {
+  return new Device(url, boxAddress);
 };
 
 Device.prototype._getXml = function _getXml(url, callback) {
@@ -29,17 +31,17 @@ Device.prototype._getXml = function _getXml(url, callback) {
     callback(err, body);
   }
 
-  request({ url, followRedirect: false }, function(err, res, body) {
-    if (err) return callback(err);
-
+  upnpHttp.fetch({ url, followRedirect: false }).then(function(res) {
     if (res.statusCode !== 200) {
       respond(Error('Failed to lookup device description'));
       return;
     }
 
-    xml2json.parse(body, { root: false })
+    xml2json.parse(res.body, { root: false })
       .then(json => respond(null, json))
       .catch(err => respond(err))
+  }, function(err) {
+    callback(err);
   });
 };
 
@@ -72,6 +74,9 @@ Device.prototype.getService= function getService(types, callback) {
     // the control URL comes from the device's XML and is posted to, so it must stay on the device
     if (url.parse(controlURL).hostname !== url.parse(self.description).hostname) {
       return callback(Error('Service not on the device'));
+    }
+    if (upnpHttp.onBoxApi(controlURL, self.boxAddress)) {
+      return callback(Error('Service on a box API'));
     }
 
     callback(null,{
@@ -138,7 +143,7 @@ Device.prototype.run = function run(action, args, callback) {
                '</s:Body>' +
                '</s:Envelope>';
 
-    request({
+    upnpHttp.fetch({
       method: 'POST',
       url: info.controlURL,
       followRedirect: false,
@@ -149,10 +154,8 @@ Device.prototype.run = function run(action, args, callback) {
         'SOAPAction': JSON.stringify(info.service + '#' + action)
       },
       body: body
-    }, function(err, res, respBody) {
-      if (err) return callback(err);
-
-      xml2json.parse(respBody, { root: false })
+    }).then(function(res) {
+      xml2json.parse(res.body, { root: false })
         .then(json => {
           if (res.statusCode !== 200 || json == null) {
             return callback(Error('Request failed: ' + res.statusCode));
@@ -161,6 +164,8 @@ Device.prototype.run = function run(action, args, callback) {
           callback(null, json['Body']);
         })
         .catch(err => callback(err))
-      });
+    }, function(err) {
+      callback(err);
+    });
   });
 };
