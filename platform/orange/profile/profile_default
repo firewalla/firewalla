@@ -21,6 +21,7 @@
     ["napi/phy0-17", "0", "match"],
     ["mt76-tx", "0", "match"],
     ["zeek", "0"],
+    ["zssids", "0"],
     ["suricata", "1"],
     ["FireApi", "0-3"],
     ["FireMain", "0-3"],

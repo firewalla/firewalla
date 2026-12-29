@@ -166,7 +166,7 @@ class SuricataRuleSetSensor extends Sensor {
           log.info(`A new rule set is configured from ${source}`, ruleSet);
         } else {
           log.info(`Rule set config is updated from ${source}`, effectiveRuleSets[id], ruleSet);
-          await this.deleteRuleSet(ruleSet).catch((err) => {
+          await this.deleteRuleSet(ruleSet, source).catch((err) => {
             log.error(`Failed to delete rule set ${id}`, err.message);
           });
         }
@@ -176,10 +176,11 @@ class SuricataRuleSetSensor extends Sensor {
           log.error(`Failed to save rule set ${id}`, err.message);
         });
       }
-      for (const ruleSetId of Object.keys(effectiveRuleSets).filter(id => !ruleSets.some(r => r.id === id))) {
+      // keys of effectiveRuleSets are strings, a numeric id in the policy has to match them
+      for (const ruleSetId of Object.keys(effectiveRuleSets).filter(id => !ruleSets.some(r => String(r.id) === id))) {
         const ruleSet = effectiveRuleSets[ruleSetId];
         log.info(`Rule set ${ruleSetId} is removed from ${source}`, ruleSet);
-        await this.deleteRuleSet(ruleSet).catch((err) => {
+        await this.deleteRuleSet(ruleSet, source).catch((err) => {
           log.error(`Failed to delete rule set ${ruleSetId}`, err.message);
         });
         delete effectiveRuleSets[ruleSetId];

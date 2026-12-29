@@ -27,7 +27,7 @@ const sysManager = require('../net2/SysManager.js');
 const IdentityManager = require('../net2/IdentityManager.js');
 const validator = require('validator');
 const Constants = require('../net2/Constants.js');
-const exec = require('child-process-promise').exec;
+const { execFile } = require('child-process-promise');
 const f = require('../net2/Firewalla.js');
 const HostTool = require('../net2/HostTool.js')
 const hostTool = new HostTool()
@@ -388,7 +388,8 @@ class Alarm {
   }
 
   async onGenerated() {
-    await exec(`export ALARM_ID=${this.aid}; run-parts ${f.getUserConfigFolder()}/post_alarm_generated.d/`);
+    // no shell: the aid stays a value whatever it holds
+    await execFile('run-parts', [`${f.getUserConfigFolder()}/post_alarm_generated.d/`], { env: Object.assign({}, process.env, { ALARM_ID: String(this.aid) }) });
   }
 
   async getDevice() {
