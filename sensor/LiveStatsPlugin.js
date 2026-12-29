@@ -232,7 +232,7 @@ class LiveStatsPlugin extends Sensor {
               throw new Error(`Invalid Interface ${target}`)
             }
             const name = intf.name
-            response.throughput = [ Object.assign( {name, target, type}, await this.getIntfThroughput(name) ) ]
+            response.throughput = [ Object.assign( {name, target, type}, await this.getIntfThroughput(name, true) ) ]
             break
           }
           case 'system': {
@@ -255,7 +255,7 @@ class LiveStatsPlugin extends Sensor {
             }
 
             for (const intf of response.throughput) {
-              Object.assign(intf, await this.getIntfThroughput(intf.name))
+              Object.assign(intf, await this.getIntfThroughput(intf.name, intf.type === 'intf'))
             }
 
             if (queries.throughput.devices) {
@@ -297,7 +297,7 @@ class LiveStatsPlugin extends Sensor {
         const intfs = fireRouter.getLogicIntfNames();
         const intfStats = [];
         const promises = intfs.map( async (intf) => {
-          const rate = await this.getIntfThroughput(intf);
+          const rate = await this.getIntfThroughput(intf, true);
           intfStats.push(rate);
         });
         promises.push(delay(1000)); // at least wait for 1 sec
@@ -752,36 +752,94 @@ class LiveStatsPlugin extends Sensor {
     return { intf: intfUUID, devices: _.mapValues(cache.devices, d => { return { tx: d.tx, rx: d.rx } } ) }
   }
 
-  async getIntfThroughput(intf) {
+  async getIntfThroughput(intf, logical = false) {
     let intfCache = this.streamingCache[intf]
     const interval = 2 // get nic stats every 2 sec to align with iftop
     if (!intfCache) {
       intfCache = this.streamingCache[intf] = {}
       intfCache.prev = await this.getIntfStats(intf)
       intfCache.interval = setInterval(async () => {
+        if (intfCache.sampling) return
+        intfCache.sampling = true
         try {
-          const c = await this.getIntfStats(intf)
-          const p = intfCache.prev || { tx: 0, rx: 0 }
-          Object.assign(intfCache, {
-            name: intf,
-            rx: c.rx > p.rx ? (c.rx - p.rx) / interval : 0,
-            tx: c.tx > p.tx ? (c.tx - p.tx) / interval : 0,
-            prev: c
-          })
+          const current = await this.getIntfStats(intf)
+          const rates = this.intfRates(intfCache.prev, current)
+          Object.assign(intfCache, rates, { name: intf, prev: current })
         } catch (err) {
           log.error('failed to fetch stats for', intf, err.message)
+        } finally {
+          intfCache.sampling = false
         }
       }, interval * 1000)
     }
     intfCache.ts = Math.floor(Date.now() / 1000)
 
-    return { name: intf, rx: intfCache.rx || 0, tx: intfCache.tx || 0 }
+    // A physical port and its logical WAN can be requested in either order.
+    const rate = logical && intfCache.logical || intfCache
+    return { name: intf, rx: rate.rx || 0, tx: rate.tx || 0 }
+  }
+
+  // Only direct 802.1Q children. Bridges, bond members and nested VLANs
+  // must not be subtracted again. A VLAN need not be named parent.vid.
+  async getVlanChildren(intf, fs = fsp) {
+    try {
+      const base = `/sys/class/net/${intf}`
+      const uppers = (await fs.readdir(base)).filter(file => file.startsWith('upper_'))
+      const children = await Promise.all(uppers.map(async file => {
+        const event = await fs.readFile(`${base}/${file}/uevent`, 'utf8')
+        return /^DEVTYPE=vlan$/m.test(event) ? file.slice('upper_'.length) : null
+      }))
+      return children.filter(Boolean).sort()
+    } catch (err) {
+      log.debug('Failed to read VLAN list', err.message)
+      return null
+    }
   }
 
   async getIntfStats(intf) {
-    const rx = await fsp.readFile(`/sys/class/net/${intf}/statistics/rx_bytes`, 'utf8').catch(() => 0);
-    const tx = await fsp.readFile(`/sys/class/net/${intf}/statistics/tx_bytes`, 'utf8').catch(() => 0);
-    return {rx: Number(rx), tx: Number(tx)};
+    const wan = (fireRouter.getWanIntfNames() || []).includes(intf)
+    const children = wan ? await this.getVlanChildren(intf) : []
+    const names = [intf, ...(children || [])]
+    const timestamp = Number(process.hrtime.bigint()) / 1e9
+    const counters = await Promise.all(names.map(async name => {
+      const read = async file => {
+        const value = await fsp.readFile(`/sys/class/net/${name}/${file}`, 'utf8').catch(() => '')
+        return /^\d+$/.test(value.trim()) ? Number(value) : null
+      }
+      const [rx, tx, index] = await Promise.all([
+        read('statistics/rx_bytes'), read('statistics/tx_bytes'),
+        names.length > 1 ? read('ifindex') : 0
+      ])
+      return { name, rx, tx, index }
+    }))
+    return { counters, timestamp, complete: children !== null }
+  }
+
+  intfRates(previous, current) {
+    const interval = current.timestamp - previous.timestamp
+    if (interval <= 0) return { rx: 0, tx: 0, logical: { rx: 0, tx: 0 } }
+    const before = previous.counters
+    const after = current.counters
+    const delta = (i, key) => {
+      const a = before[i][key], b = after[i][key]
+      return a === null || b === null || b < a ? null : b - a
+    }
+    const same = previous.complete && current.complete && before.length === after.length &&
+      after.every((c, i) => c.name === before[i].name && c.index !== null && c.index === before[i].index)
+    const rates = { logical: {} }
+    for (const key of ['rx', 'tx']) {
+      const raw = delta(0, key)
+      rates[key] = raw === null ? 0 : raw / interval
+      // Subtract same-direction deltas, not absolute counters with unrelated
+      // lifetimes. Skip a direction for one interval after a reset or change.
+      let bytes = same ? raw : null
+      for (let i = 1; bytes !== null && i < after.length; i++) {
+        const tagged = delta(i, key)
+        bytes = tagged === null ? null : bytes - tagged
+      }
+      rates.logical[key] = bytes === null ? 0 : Math.max(0, bytes) / interval
+    }
+    return rates
   }
 
   async getPortsThroughput() {
