@@ -1115,7 +1115,7 @@
       "wan_high_latency": { "lastingSecs": 600, "cooldown": 14400 },
       "wan_packet_loss": { "lastingSecs": 600, "cooldown": 3600 },
       "wan_dns_failure": { "lastingSecs": 180, "cooldown": 3600 },
-      "dns_service_failure": { "lastingSecs": 0, "cooldown": 3600 },
+      "dns_service_failure": { "lastingSecs": 30, "cooldown": 3600 },
       "ap_switch_offline": { "lastingSecs": 0, "cooldown": 3600 },
       "port_speed_drop": { "lastingSecs": 600, "cooldown": 14400 },
       "network_loop": { "lastingSecs": 0, "cooldown": 3600 }

@@ -123,7 +123,7 @@ describe('EventNotificationSensor', () => {
       ['wan_high_latency', 600, 14400],
       ['wan_packet_loss', 600, 3600],
       ['wan_dns_failure', 180, 3600],
-      ['dns_service_failure', 0, 3600],
+      ['dns_service_failure', 30, 3600],
       ['ap_switch_offline', 0, 3600],
       ['port_speed_drop', 600, 14400],
       ['network_loop', 0, 3600],
@@ -350,6 +350,16 @@ describe('EventNotificationSensor', () => {
 
   describe('DNS service failure', () => {
     beforeEach(() => on('dns_service_failure'));
+
+    it('sends nothing for a service that recovers on the next check', async () => {
+      report('dns_service', 'doh', 0);
+      await run(2, i => report('dns_service', 'doh', i ? 0 : 1));
+      expect(pushes).to.be.empty;
+      await run(1, () => report('dns_service', 'doh', 1));
+      expect(pushes).to.be.empty;
+      await run(1, () => report('dns_service', 'doh', 1));
+      expect(pushes).to.have.length(1);
+    });
 
     it('sends for a failed service, not for a disabled or unreported one', async () => {
       report('dns_service', 'doh', 0);
