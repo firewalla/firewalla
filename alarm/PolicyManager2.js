@@ -2161,7 +2161,9 @@ class PolicyManager2 {
               seq,
               wanUUID,
               routeType,
-              purpose
+              purpose,
+              // dnsmasq_only routes match _sag, which has no _dm, so they need no route tag
+              dnsmasqOnly: policy.dnsmasq_only
             });
             if (policy.useBf) {
               // useBf only applies to original categories, not TLX-fw-* derived targets
@@ -2174,6 +2176,12 @@ class PolicyManager2 {
                 });
               }
             }
+          } else if (action === "route" && direction !== "inbound" && !policy.dnsmasq_only) {
+            // a port-qualified route keeps DNS on the default upstream, but its devices still need the tag for _dm learning
+            await domainBlock.blockCategory({
+              pid, scope, categories: targets, intfs, guids, action, tags, parentRgId, seq, wanUUID, routeType, purpose,
+              routeLearnOnly: true
+            });
           }
         }
 
@@ -2892,6 +2900,11 @@ class PolicyManager2 {
               wanUUID,
               routeType,
               purpose
+            });
+          } else if (action === "route" && direction !== "inbound") {
+            await domainBlock.unblockCategory({
+              pid, action, scope, categories: targets, intfs, tags, guids, parentRgId, seq, wanUUID, routeType, purpose,
+              routeLearnOnly: true
             });
           }
         }
