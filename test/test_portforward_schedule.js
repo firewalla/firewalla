@@ -22,6 +22,7 @@ let appliedRules = [];
 let identities = {};
 let isIdentityLoaded = false;
 let macEntries = {};
+let createdEnvs = [];
 let writes = 0;
 let warnings = 0;
 let isLAN = true;
@@ -79,8 +80,10 @@ function setupMocks(isMain = false) {
     getDefaultWanInterface: () => null,
     getInterface: () => null,
   });
+  // isMacAddress, isProfileIdValid and isUUIDValid follow the rules of the modules they stand for, which do not load without a box
   mock('../net2/HostTool.js', function HostTool() {
     return {
+      isMacAddress: mac => /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac),
       getMACEntry: async mac => {
         if (macEntries[mac] instanceof Error) throw macEntries[mac];
         return macEntries[mac] || null;
@@ -94,8 +97,12 @@ function setupMocks(isMain = false) {
   } });
   mock('../platform/PlatformLoader.js', { getPlatform: () => ({ isOverlayNetworkAvailable: () => false }) });
   mock('../net2/IdentityManager.js', { getIdentityByGUID: guid => identities[guid] || null, isInitialized: () => isIdentityLoaded });
-  mock('../extension/vpnclient/VPNClient.js', { ensureCreateEnforcementEnv: async () => {}, getSelfIpsetName: () => 'ipset' });
-  mock('../net2/NetworkProfile.js', { ensureCreateEnforcementEnv: async () => {}, getSelfIpsetName: () => 'ipset' });
+  mock('../extension/vpnclient/VPNClient.js', {
+    ensureCreateEnforcementEnv: async id => { createdEnvs.push(id); }, getSelfIpsetName: () => 'ipset',
+    isProfileIdValid: id => typeof id === 'string' && /^[a-zA-Z0-9_]{1,11}$/.test(id),
+  });
+  mock('../net2/NetworkProfile.js', { ensureCreateEnforcementEnv: async id => { createdEnvs.push(id); }, getSelfIpsetName: () => 'ipset' });
+  mock('../net2/VirtWanGroup.js', { isUUIDValid: uuid => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid) });
   mock('../net2/Mode.js', { isRouterModeOn: async () => isRouterMode, MODE_ROUTER: 'router' });
 
   PortForward = require('../extension/portforward/portforward.js');
@@ -862,5 +869,323 @@ describe('PortForward rules of the whole list', function () {
     isRouterMode = true;
     await modeAppliedCallback({ mode: 'router' });
     expect(installedRules().filter(isDMZ)).to.have.length(1);
+  });
+});
+
+describe('PortForward fields', function () {
+  const CONFIG_KEY = 'extension.portforward.config';
+  const MAC = '00:00:5E:00:53:01';
+  const UUID = '11111111-2222-4333-8444-555555555555';
+  const entry = (overrides = {}) => makeMap(Object.assign({ toMac: MAC }, overrides));
+  const plain = maps => JSON.parse(JSON.stringify(maps));
+  const savedMaps = () => JSON.parse(store[CONFIG_KEY]).maps;
+  // a value JSON can carry that can neither be compared with == nor be turned into a number
+  const incomparable = () => JSON.parse('{"toString": null}');
+  // a port that is two numbers and a space
+  const BAD_PORT = '80 81';
+
+  after(() => { identities = {}; macEntries = {}; });
+  beforeEach(() => {
+    store = {};
+    appliedRules = [];
+    identities = {};
+    macEntries = { [MAC]: { ipv4Addr: '192.168.1.10' } };
+    createdEnvs = [];
+  });
+
+  describe('normalizePortRange', function () {
+    const { normalizePortRange } = require('../util/util.js');
+
+    it('returns the one plain decimal spelling of a port or a range of ports', function () {
+      expect(normalizePortRange(8080)).to.equal('8080');
+      expect(normalizePortRange('+8080')).to.equal('8080');
+      expect(normalizePortRange('8080:8080')).to.equal('8080');
+      expect(normalizePortRange('8000:8010')).to.equal('8000:8010');
+      expect(normalizePortRange('+8000-+8010', '-')).to.equal('8000-8010');
+    });
+
+    it('returns null for a range that is written with another separator', function () {
+      expect(normalizePortRange('8000-8010')).to.be.null;
+      expect(normalizePortRange('8000:8010', '-')).to.be.null;
+    });
+  });
+
+  describe('validateFields', function () {
+    before(() => setupMocks());
+    after(() => restoreMocks());
+
+    const accepted = {
+      'ports as numbers': entry(),
+      'ports as text': entry({ dport: '8080', toPort: '80' }),
+      'a range of ports': entry({ dport: '8000:8010', toPort: '8000-8010' }),
+      'a + in front of a port': entry({ dport: '+8080', toPort: '+80' }),
+      'the lowest and the highest port': entry({ dport: 1, toPort: '65535' }),
+      'udp': entry({ protocol: 'udp' }),
+      'empty optional fields': entry({ extIP: '', wanUUID: '', applyToAll: '', toGuid: '' }),
+      'null optional fields': entry({ extIP: null, wanUUID: null, applyToAll: null, toGuid: null }),
+      'an external IPv4 address': entry({ extIP: '203.0.113.7' }),
+      'the uuid of a network': entry({ wanUUID: UUID }),
+      'the uuid of a network in upper case': entry({ wanUUID: UUID.toUpperCase() }),
+      'a VPN client profile': entry({ wanUUID: 'VC:abcd_123456' }),
+      'applyToAll as a boolean': entry({ applyToAll: true }),
+      'applyToAll as a number': entry({ applyToAll: 1 }),
+      'applyToAll as text': entry({ applyToAll: 'false' }),
+      'an inactive entry without an address': entry({ toIP: null, active: false }),
+      'an identity as the target': entry({ toMac: undefined, toGuid: 'wg_peer:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE=' }),
+      'an address as the only target': entry({ toMac: undefined }),
+      'a toIP that is not an address next to toMac': entry({ toIP: 'null' }),
+      'a toIP that is not an address next to toGuid': entry({ toMac: undefined, toGuid: 'vip:test-1', toIP: ['192.168.1.10'] }),
+      'a DMZ host without port and protocol': { _type: 'dmz_host', toMac: MAC },
+      'a DMZ host with port and protocol': { _type: 'dmz_host', toMac: MAC, protocol: 'tcp', dport: '8000:8010' },
+      'schedule fields as text': entry({ expireTs: '1798761600', cronTime: '0 9 * * *', duration: '3600' }),
+      'fields that have no rule': entry({ description: 'web server', ts: 1766620800 }),
+    };
+
+    const rejected = {
+      'null': null,
+      'an array': [entry()],
+      'text': 'text',
+      'a number': 5,
+      'a boolean': true,
+      'no dport': entry({ dport: undefined }),
+      'dport 0': entry({ dport: 0 }),
+      'dport 0 as text': entry({ dport: '0' }),
+      'dport range from 0': entry({ dport: '0:10' }),
+      'dport 65536': entry({ dport: 65536 }),
+      'dport 65536 as text': entry({ dport: '65536' }),
+      'dport below 0': entry({ dport: -1 }),
+      'dport with a fraction': entry({ dport: 80.5 }),
+      'dport too large to be written in digits': entry({ dport: 1e21 }),
+      'dport with an exponent': entry({ dport: '1e3' }),
+      'dport with a leading zero': entry({ dport: '010' }),
+      'dport in hex': entry({ dport: '0x50' }),
+      'dport as a name': entry({ dport: 'http' }),
+      'dport range without a first port': entry({ dport: ':100' }),
+      'dport range without a last port': entry({ dport: '100:' }),
+      'dport range in reverse': entry({ dport: '8010:8000' }),
+      'dport range with the toPort separator': entry({ dport: '8000-8010' }),
+      'dport list': entry({ dport: '80,443' }),
+      'dport with three parts': entry({ dport: '1:2:3' }),
+      'dport with a space': entry({ dport: BAD_PORT }),
+      'dport with a space behind': entry({ dport: '80 ' }),
+      'dport with a space in front': entry({ dport: ' 80' }),
+      'dport with a line break': entry({ dport: '80\n' }),
+      'dport with a semicolon': entry({ dport: '80;81' }),
+      'dport with a NUL': entry({ dport: '80\u0000' }),
+      'dport as an array': entry({ dport: [80] }),
+      'dport as an object': entry({ dport: {} }),
+      'dport as a boolean': entry({ dport: true }),
+      'dport of 100 digits': entry({ dport: '8'.repeat(100) }),
+      'no toPort': entry({ toPort: undefined }),
+      'toPort 0': entry({ toPort: 0 }),
+      'toPort range with the dport separator': entry({ toPort: '8000:8010' }),
+      'toPort with a leading zero': entry({ toPort: '080' }),
+      'toPort with a space': entry({ toPort: BAD_PORT }),
+      'toPort as an array': entry({ toPort: [80] }),
+      'no protocol': entry({ protocol: undefined }),
+      'protocol in upper case': entry({ protocol: 'TCP' }),
+      'protocol as a number': entry({ protocol: 6 }),
+      'another protocol': entry({ protocol: 'sctp' }),
+      'protocol as an array': entry({ protocol: ['tcp'] }),
+      'protocol with a space': entry({ protocol: 'tcp ' }),
+      'a DMZ host with a port and no protocol': { _type: 'dmz_host', toMac: MAC, dport: 8080 },
+      'another _type': entry({ _type: 'other' }),
+      '_type as an array': entry({ _type: ['port_forward'] }),
+      'extIP with a mask': entry({ extIP: '203.0.113.7/24' }),
+      'extIP as a name': entry({ extIP: 'example.com' }),
+      'extIP as an IPv6 address': entry({ extIP: '2001:db8::1' }),
+      'extIP out of range': entry({ extIP: '203.0.113.300' }),
+      'extIP with a space': entry({ extIP: '203.0.113.7 ' }),
+      'extIP with a NUL': entry({ extIP: '203.0.113.7\u0000' }),
+      'extIP as an array': entry({ extIP: ['203.0.113.7'] }),
+      'extIP as a number': entry({ extIP: 5 }),
+      'no target': entry({ toMac: undefined, toIP: undefined }),
+      'a name as the only target': entry({ toMac: undefined, toIP: 'example.com' }),
+      'an address with a semicolon as the only target': entry({ toMac: undefined, toIP: '192.168.1.10;' }),
+      'an array as the only target': entry({ toMac: undefined, toIP: ['192.168.1.10'] }),
+      'toMac that is not a MAC address': entry({ toMac: 'not-a-mac' }),
+      'toMac with a space': entry({ toMac: MAC + ' ' }),
+      'toMac as an array': entry({ toMac: [MAC] }),
+      'toMac as a boolean': entry({ toMac: true }),
+      'toGuid as a number': entry({ toMac: undefined, toGuid: 5 }),
+      'toGuid as an object': entry({ toMac: undefined, toGuid: {} }),
+      'toGuid with a space': entry({ toGuid: 'vip:a b' }),
+      'toGuid of 65 characters': entry({ toGuid: 'x'.repeat(65) }),
+      'wanUUID that is not a uuid': entry({ wanUUID: 'wan-b' }),
+      'wanUUID with a space': entry({ wanUUID: UUID + ' ' }),
+      'wanUUID as an array': entry({ wanUUID: [UUID] }),
+      'wanUUID as a number': entry({ wanUUID: 5 }),
+      'a VPN client profile without an id': entry({ wanUUID: 'VC:' }),
+      'a VPN client profile id of 12 characters': entry({ wanUUID: 'VC:abcdefghijkl' }),
+      'a VPN client profile id with a space': entry({ wanUUID: 'VC:a b' }),
+      'a VPN client profile id with a semicolon': entry({ wanUUID: 'VC:a;b' }),
+      'applyToAll as an object': entry({ applyToAll: {} }),
+      'applyToAll as an array': entry({ applyToAll: [true] }),
+      'state as an object': entry({ state: {} }),
+      'state as an array': entry({ state: [] }),
+      'expireTs as an object': entry({ expireTs: {} }),
+      'idleTs as an array': entry({ idleTs: [1798761600] }),
+      'duration as an object': entry({ duration: {} }),
+      'cronTime as a number': entry({ cronTime: 5 }),
+    };
+
+    for (const name of Object.keys(accepted)) {
+      it(`accepts ${name} and leaves the entry as it is`, function () {
+        const before = plain(accepted[name]);
+        expect(PortForward.validateFields(accepted[name])).to.be.null;
+        expect(plain(accepted[name])).to.deep.equal(before);
+      });
+    }
+
+    for (const name of Object.keys(rejected)) {
+      it(`returns an error for ${name}`, function () {
+        expect(PortForward.validateFields(rejected[name])).to.be.a('string');
+      });
+    }
+
+    it('names the field in the error', function () {
+      for (const key of ['dport', 'toPort', 'protocol', 'extIP', 'toMac', 'toGuid', 'wanUUID', 'applyToAll'])
+        expect(PortForward.validateFields(entry({ [key]: [] }))).to.match(new RegExp(`^${key} `));
+    });
+  });
+
+  describe('isRemoval', function () {
+    before(() => setupMocks());
+    after(() => restoreMocks());
+
+    it('is true only for an object whose state is false, 0 or empty text', function () {
+      for (const state of [false, 0, '0', ''])
+        expect(PortForward.isRemoval(entry({ state }))).to.be.true;
+      for (const state of [true, undefined, null, [], {}, incomparable()])
+        expect(PortForward.isRemoval(entry({ state }))).to.be.false;
+      for (const request of [null, [], 'text', false])
+        expect(PortForward.isRemoval(request)).to.be.false;
+    });
+  });
+
+  describe('saved entries', function () {
+    before(() => setupMocks());
+    after(() => restoreMocks());
+
+    async function load(maps) {
+      store[CONFIG_KEY] = JSON.stringify({ maps });
+      const pf = newPortForward([]);
+      warnings = 0;
+      await pf.loadConfig();
+      return pf;
+    }
+    async function refresh(pf) {
+      await pf.refreshConfig();
+      await pf.applySchedules();
+    }
+
+    it('installs the entries around invalid ones, which stay as saved, create nothing and are logged once', async function () {
+      const invalid = [
+        entry({ dport: BAD_PORT, wanUUID: UUID, state: true }),
+        entry({ wanUUID: 'wan-b' }),
+        entry({ wanUUID: 'VC:a b' }),
+        entry({ toMac: undefined, toIP: 'example.com' }),
+        entry({ expireTs: incomparable() }),
+      ];
+      const pf = await load([entry({ dport: 8081 })].concat(invalid, entry({ dport: 8082 })));
+      // an entry that is not installed holds no state
+      delete invalid[0].state;
+      for (let i = 0; i < 3; i++)
+        await refresh(pf);
+      expect(savedMaps().slice(1, -1)).to.deep.equal(plain(invalid));
+      expect(forwards().map(f => f[0])).to.have.members(['8081', '8082']);
+      expect(createdEnvs).to.have.length(0);
+      expect(warnings).to.equal(invalid.length);
+      expect(pf._getNextScheduleTs()).to.be.null;
+    });
+
+    it('installs an entry for each valid form of wanUUID', async function () {
+      const pf = await load([entry({ dport: 8081, wanUUID: UUID }), entry({ dport: 8082, wanUUID: 'VC:test1' })]);
+      await refresh(pf);
+      expect(createdEnvs).to.deep.equal([UUID, 'test1']);
+      expect(forwards()).to.have.length(2);
+    });
+
+    it('is not applied when its toIP is not an address', async function () {
+      const pf = newPortForward([]);
+      expect(await pf._shouldBeApplied(entry())).to.be.true;
+      expect(await pf._shouldBeApplied(entry({ toIP: 'null' }))).to.be.false;
+      expect(await pf._shouldBeApplied(entry({ dport: BAD_PORT }))).to.be.false;
+    });
+
+    it('shares the rules between entries that spell the same port differently, and saves each as it was', async function () {
+      const maps = [entry({ dport: '80', toPort: '80' }), entry({ dport: '+80', toPort: '+80' }), entry({ dport: '80:80', toPort: '80-80' })];
+      const pf = await load(maps);
+      await refresh(pf);
+      expect(forwards()).to.deep.equal([['80', '192.168.1.10:80']]);
+      expect(hairpins()).to.have.length(1);
+      expect(savedMaps().map(m => m.dport)).to.deep.equal(['80', '+80', '80:80']);
+      pf.config.maps.pop();
+      await refresh(pf);
+      expect(forwards()).to.have.length(1);
+    });
+
+    it('finds an entry behind one whose field cannot be compared, and a wildcard still removes that one', async function () {
+      const pf = newPortForward([entry({ dport: 8086, wanUUID: incomparable() }), entry({ dport: 8087, wanUUID: '' })]);
+      expect(pf.find(entry({ dport: 8087, wanUUID: '' }))).to.equal(1);
+      pf.removePort({ applyToAll: '*', wanUUID: '*', extIP: '*', dport: 8086, toMac: MAC, _type: '*', state: false });
+      expect(pf.config.maps.map(m => m.dport)).to.deep.equal([8087]);
+    });
+  });
+
+  describe('requests', function () {
+    const send = obj => requestCallback('FeaturePolicy', 'Extension:PortForwarding', undefined, obj);
+    let pf;
+
+    // the instance keeps its ready flag and request queue, so each case loads the module again
+    beforeEach(() => {
+      setupMocks(true);
+      pf = newPortForward([]);
+      pf.applyRequestJob.intervalMillis = 0;
+      pf.ready = true;
+    });
+    afterEach(() => { clearTimeout(pf.scheduleCheckTimer); restoreMocks(); });
+
+    it('saves nothing for an invalid request, and applies the request after it', async function () {
+      for (const request of [entry({ dport: BAD_PORT }), entry({ wanUUID: 'wan-b' }), entry({ wanUUID: 'VC:a b' }), [entry()], 'text'])
+        await send(request);
+      expect(pf.config.maps).to.have.length(0);
+      expect(store).to.not.have.property(CONFIG_KEY);
+      expect(createdEnvs).to.have.length(0);
+      expect(appliedRules).to.have.length(0);
+
+      await send(entry({ dport: 8084 }));
+      expect(savedMaps().map(m => m.dport)).to.deep.equal([8084]);
+      expect(forwards()).to.have.length(1);
+    });
+
+    it('installs a request for each valid form of wanUUID', async function () {
+      await send(entry({ dport: 8081, wanUUID: UUID }));
+      await send(entry({ dport: 8082, wanUUID: 'VC:test1' }));
+      expect(new Set(createdEnvs)).to.deep.equal(new Set([UUID, 'test1']));
+      expect(forwards()).to.have.length(2);
+    });
+
+    it('takes an empty toGuid and a toIP that is not an address next to toMac', async function () {
+      await send(entry({ toGuid: '', toIP: 'null' }));
+      expect(savedMaps()[0].toIP).to.equal('192.168.1.10');
+      expect(forwards()).to.deep.equal([['8080', '192.168.1.10:80']]);
+    });
+
+    it('removes an invalid saved entry when it is sent back as a removal, whatever its schedule holds', async function () {
+      for (const state of [false, 0]) {
+        const invalid = plain(entry({ dport: BAD_PORT, cronTime: 'nonsense', duration: 60 }));
+        pf.config.maps = [invalid, entry({ dport: 8085 })];
+        await send(Object.assign({}, invalid, { state }));
+        expect(savedMaps().map(m => m.dport)).to.deep.equal([8085]);
+      }
+    });
+
+    it('puts a request in the place of an invalid saved entry it matches', async function () {
+      pf.config.maps = [plain(entry({ dport: '080' }))];
+      await send(entry({ dport: 80 }));
+      expect(savedMaps().map(m => m.dport)).to.deep.equal([80]);
+      expect(forwards()).to.deep.equal([['80', '192.168.1.10:80']]);
+    });
   });
 });

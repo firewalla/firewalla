@@ -29,7 +29,9 @@ const sysManager = require('../../net2/SysManager')
 const HostTool = require('../../net2/HostTool.js');
 const hostTool = new HostTool();
 const exec = require('child-process-promise').exec;
+const net = require('net');
 const {Address4} = require('ip-address');
+const { isPlainIP, isRuleIdValid, normalizePortRange } = require('../../util/util.js');
 
 const { Rule } = require("../../net2/Iptables.js");
 const iptc = require('../../control/IptablesControl.js');
@@ -41,6 +43,7 @@ const IdentityManager = require('../../net2/IdentityManager.js');
 const VPN_CLIENT_WAN_PREFIX = "VC:";
 const VPNClient = require('../../extension/vpnclient/VPNClient.js');
 const NetworkProfile = require('../../net2/NetworkProfile.js');
+const VirtWanGroup = require('../../net2/VirtWanGroup.js');
 const Mode = require('../../net2/Mode.js');
 
 // Configurations
@@ -112,11 +115,16 @@ class PortForward {
             await lock.acquire(LOCK_SHARED, async () => {
               log.info('Apply portfoward policy', obj)
               if (obj != null) {
-                if (!obj.hasOwnProperty("enabled"))
-                  obj.enabled = true;
-                if (obj.state == false) {
+                if (PortForward.isRemoval(obj)) {
                   this.removePort(obj);
                 } else {
+                  const err = PortForward.validateFields(obj);
+                  if (err) {
+                    log.error("Invalid port forward request, ignore it:", err);
+                    return;
+                  }
+                  if (!obj.hasOwnProperty("enabled"))
+                    obj.enabled = true;
                   if (!this.normalizeSchedule(obj)) {
                     log.error("Invalid schedule in port forward request, ignore it", obj);
                     return;
@@ -220,6 +228,9 @@ class PortForward {
   // look up the current address of the entry's target and keep it in toIP, with active telling if there is one.
   // toIP and active stay as they are for an identity that is not loaded
   async resolveTarget(map, isRequest = false) {
+    // an invalid entry is kept as saved until a request removes it, nothing is looked up with its fields
+    if (PortForward.validateFields(map))
+      return;
     let ipv4Addr;
     if (map.toMac || !map.toGuid) {
       // need to convert toIP to mac address of the internal host. Legacy port forwarding rules only contain IP address.
@@ -294,6 +305,11 @@ class PortForward {
       try {
         let config = JSON.parse(json)
         this.config = config
+        for (const map of config.maps) {
+          const err = PortForward.validateFields(map);
+          if (err)
+            log.warn("Saved port forward is skipped:", err, _.pick(map, ["_type", "protocol", "dport", "toPort", "toMac", "toGuid", "wanUUID"]));
+        }
       } catch (err) {
         log.error("PortForwarder:Failed to parse config:", json, err);
         this.config = { maps: [] };
@@ -311,7 +327,8 @@ class PortForward {
 
   // an unset field may be absent, null, "" or false
   static isSameValue(a, b) {
-    return !a && !b || a == b;
+    // == can throw on an object
+    return !a && !b || (_.isObject(a) || _.isObject(b) ? _.isEqual(a, b) : a == b);
   }
 
   // the WAN side of an entry and its type, "*" in map matches anything
@@ -416,6 +433,57 @@ class PortForward {
     await this.saveConfig().catch(() => { })
   }
 
+  // the shape each field of an entry must have before anything is built from it or looked up with it,
+  // returns an error message that names the field, null otherwise. it changes nothing, so it serves
+  // a request and an entry read from the saved list alike
+  static validateFields(map) {
+    if (!_.isPlainObject(map))
+      return "port forward should be an object";
+    // these are only compared or turned into a number, and neither is defined for every object
+    for (const key of ["state", "applyToAll", "expireTs", "idleTs", "duration"]) {
+      if (_.isObject(map[key]))
+        return `${key} of port forward should not be an object`;
+    }
+    if (map.cronTime && !_.isString(map.cronTime))
+      return "cronTime of port forward should be a string";
+    if (map._type && map._type !== "port_forward" && map._type !== "dmz_host")
+      return "_type of port forward should be port_forward or dmz_host";
+    const type = map._type || "port_forward";
+    if (map.protocol && map.protocol !== "tcp" && map.protocol !== "udp")
+      return "protocol of port forward should be tcp or udp";
+    for (const [key, separator] of [["dport", ":"], ["toPort", "-"]]) {
+      const value = map[key];
+      // 0 is held to the port rule like any other number, it does not mean that the port is left out
+      if ((value || value === 0) && normalizePortRange(value, separator) === null)
+        return `${key} of port forward should be a port from 1 to 65535, or a range written as first${separator}last`;
+      if (!value && type === "port_forward")
+        return `${key} of port forward is required`;
+    }
+    // the port match of a rule belongs to its protocol
+    if (!map.protocol && (map.dport || type === "port_forward"))
+      return "protocol of port forward is required";
+    if (map.extIP && !(isPlainIP(map.extIP) && net.isIP(map.extIP) === 4))
+      return "extIP of port forward should be an IPv4 address";
+    if (map.toMac && !(_.isString(map.toMac) && hostTool.isMacAddress(map.toMac)))
+      return "toMac of port forward should be a MAC address";
+    if (map.toGuid && !(_.isString(map.toGuid) && isRuleIdValid(map.toGuid, true)))
+      return "toGuid of port forward should be the guid of an identity";
+    // next to toMac or toGuid, toIP is the box's own record of the target's address and is replaced
+    // from there, so it is held to its shape only where it is used
+    if (!map.toMac && !map.toGuid && !(isPlainIP(map.toIP) && net.isIP(map.toIP) === 4))
+      return "toIP of port forward should be an IPv4 address when neither toMac nor toGuid is set";
+    if (map.wanUUID && !(_.isString(map.wanUUID) && (map.wanUUID.startsWith(VPN_CLIENT_WAN_PREFIX)
+      ? VPNClient.isProfileIdValid(map.wanUUID.substring(VPN_CLIENT_WAN_PREFIX.length))
+      : VirtWanGroup.isUUIDValid(map.wanUUID))))
+      return "wanUUID of port forward should be the uuid of a network, or VC: and the id of a VPN client profile";
+    return null;
+  }
+
+  // whether a request removes entries. nothing is built from a removal, it is only compared with the saved entries
+  static isRemoval(map) {
+    return _.isPlainObject(map) && !_.isObject(map.state) && map.state == false;
+  }
+
   // normalize the optional scheduling fields of a port forward entry in place,
   // returns an error message if they are invalid, null otherwise
   static validateSchedule(map) {
@@ -467,7 +535,7 @@ class PortForward {
   }
 
   _hasSchedule(map) {
-    return Boolean(map.expireTs || map.idleTs || (map.cronTime && map.duration));
+    return !PortForward.validateFields(map) && Boolean(map.expireTs || map.idleTs || (map.cronTime && map.duration));
   }
 
   // the most recent occurrence of cronTime at or before now. prev() in cron-parser is strictly
@@ -507,6 +575,8 @@ class PortForward {
 
   // the desired state of an entry: whether its iptables rule should be installed right now
   async _shouldBeApplied(map, now = Date.now() / 1000) {
+    if (PortForward.validateFields(map) || !isPlainIP(map.toIP) || net.isIP(map.toIP) !== 4)
+      return false;
     if (map.active === false || map.enabled === false)
       return false;
     if (this._isScheduleSuppressed(map, now))
@@ -695,9 +765,10 @@ class PortForward {
   // the iptables rules of one entry
   async buildRules(rule) {
     let protocol = rule.protocol;
-    let dport = rule.dport;
+    // one spelling per port, so that two entries never need the same rule in two texts
+    let dport = rule.dport && normalizePortRange(rule.dport);
     let toIP = rule.toIP;
-    let toPort = rule.toPort;
+    let toPort = rule.toPort && normalizePortRange(rule.toPort, '-');
     let extIP = rule.extIP || null;
     let wanUUID = rule.wanUUID || null;
     const applyToAll = rule.applyToAll || null;
