@@ -28,6 +28,9 @@ module.exports = {
   RULE_SEQ_HI: 1,
   RULE_SEQ_REG: 2,
   RULE_SEQ_LO: 3,
+  // rule purposes whose device allow/block rules are enforced in chains and a dnsmasq directory of their
+  // own, switched on and off with the feature of the same name (PurposeRulePlugin)
+  SWITCHED_RULE_PURPOSES: ["dap"],
   // policy ids reserved for synthetic (non-user) iptables rules.
   RESERVED_PID_ADBLOCK_TLS: 65500,
   DEFAULT_VPN_PROFILE_CN: "fishboneVPN1",
@@ -48,6 +51,9 @@ module.exports = {
 
   REDIS_KEY_EID_REVOKE_SET: "sys:ept:members:revoked",
   REDIS_KEY_EPT_MEMBER_EMAILS: "sys:ept:memberEmails",
+  REDIS_KEY_EPT_MEMBERS_SIGNED: "sys:ept:members:signed", // eids that have signed a message
+  REDIS_KEY_EPT_MSG_ID_PREFIX: "sys:ept:msgid:", // ids of signed messages, against repeats
+  REDIS_KEY_EPT_UNSIGNED_COUNT: "sys:ept:unsignedCommands",
   REDIS_KEY_EPT_PAIRED_PENDING: "sys:ept:pairedPending",
   REDIS_KEY_GROUP_NAME: "groupName",
   REDIS_KEY_DDNS_UPDATE: "ddns:update",

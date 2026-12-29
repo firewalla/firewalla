@@ -17,7 +17,9 @@
 
 const log = require('../net2/logger.js')(__filename);
 const readline = require('readline');
+const net = require('net');
 const Config = require('../net2/config.js');
+const { parseAddresses } = require('../util/DNSUpstreamHealthCheck.js');
 
 const cp = require('child-process-promise');
 
@@ -34,14 +36,13 @@ const hardTimeout = 30;
 async function getDestToCheck() {
   for (let i in availableTestDomains) {
     const testDomain = availableTestDomains[i];
-    let cmd = `dig -4 +short +time=3 +tries=2 ${testDomain}`;
     try {
-      const result = await cp.exec(cmd);
-      const ips = result.stdout.split('\n').filter(ip => ip.length !== 0);
+      const result = await cp.execFile('dig', ['-4', '+short', '+time=3', '+tries=2', testDomain]);
+      // +short also prints CNAME targets, which come from the DNS reply
+      const ips = parseAddresses(result.stdout).filter(ip => net.isIPv4(ip));
       for (let j in ips) {
         const ip = ips[j];
-        cmd = `nc -w 5 -z ${ip} 443`;
-        await cp.exec(cmd);
+        await cp.execFile('nc', ['-w', '5', '-z', ip, '443']);
         // connection attempt succeeded, return this ip as dst ip
         return {
           ip: ip,

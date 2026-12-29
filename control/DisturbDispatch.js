@@ -34,12 +34,9 @@ const crypto = require('crypto');
 const _ = require('lodash');
 const { Rule } = require('../net2/Iptables.js');
 const iptc = require('./IptablesControl.js');
+const Policy = require('../alarm/Policy.js');
 
 const FAMILIES = [4, 6];
-
-function _getTargets(policy) {
-  return _.uniq(_.compact(_.concat(policy.targets, policy.target)));
-}
 
 function subKeyFor(target) {
   return crypto.createHash('md5').update(String(target)).digest('hex').slice(0, 8);
@@ -50,7 +47,7 @@ function _markChainName(pid, target) {
 }
 
 function _isMultiTarget(policy) {
-  return _getTargets(policy).length > 1;
+  return Policy.getTargets(policy).length > 1;
 }
 
 // eg: iptables -t mangle -N FW_${PID}_${SUBKEY}_MARK
@@ -84,7 +81,7 @@ function _markChainDestroyRules(pid, targets) {
 async function setupDispatchForPolicy(policy) {
   if (!_isMultiTarget(policy)) return;
   const pid = String(policy.pid);
-  const targets = _getTargets(policy);
+  const targets = Policy.getTargets(policy);
   for (const r of _markChainCreateRules(pid, targets)) await iptc.addRule(r);
 }
 
@@ -92,7 +89,7 @@ async function setupDispatchForPolicy(policy) {
 async function teardownDispatchForPolicy(policy) {
   if (!_isMultiTarget(policy)) return;
   const pid = String(policy.pid);
-  const targets = _getTargets(policy);
+  const targets = Policy.getTargets(policy);
   for (const r of _markChainDestroyRules(pid, targets)) await iptc.addRule(r);
 }
 

@@ -26,6 +26,7 @@ Promise.promisifyAll(fs);
 const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const _ = require('lodash');
 const sclient = require('../../util/redis_manager.js').getSubscriptionClient();
+const { isPlainIP } = require('../../util/util.js');
 const vpnClientEnforcer = require('./VPNClientEnforcer.js');
 const routing = require('../routing/routing.js');
 const { Rule } = require('../../net2/Iptables.js');
@@ -760,7 +761,8 @@ class VPNClient {
       }
       // use _stop instead of stop() here, this will only re-establish connection, but will not remove other settings, e.g., kill-switch
       this._restarting = true;
-      this.setup().then(() => this._stop()).then(() => this.start()).catch((err) => {
+      // a stop() while this restart waited or ran ends it here, the client stays stopped
+      this.setup().then(() => this._stop()).then(() => this._started ? this.start() : undefined).catch((err) => {
         log.error(`Failed to restart ${this.constructor.getProtocol()} vpn client ${this.profileId}`, err.message);
         // a failure before _start would leave a deferred start's flag set and its connectivity check off
         this._startDeferred = false;
@@ -880,14 +882,14 @@ class VPNClient {
   }
 
   // the list can come from an imported config or from the VPN server, and ends up in ip route
-  // arguments and dnsmasq config lines, so keep plain IP addresses only. node 12 accepts a zone
-  // id after '%', which has no meaning for a server behind the tunnel
+  // arguments and dnsmasq config lines, so keep plain IP addresses only: a zone id has no meaning
+  // for a server behind the tunnel
   async getDNSServers() {
     const servers = await this._getDNSServers();
     if (!_.isArray(servers))
       return [];
     return servers.filter((server) => {
-      if (_.isString(server) && net.isIP(server) && !server.includes('%'))
+      if (isPlainIP(server))
         return true;
       if (server !== "" && server != null)
         log.warn(`Ignore invalid DNS server of ${this.profileId}: ${server}`);
@@ -1306,6 +1308,8 @@ class VPNClient {
     // flush routes before stop vpn client to ensure smooth switch of traffic routing
     const intf = this.getInterfaceName();
     this._started = false;
+    if (this.restartTask)
+      clearTimeout(this.restartTask);
     this._startDeferred = false;
     this._currentState = null;
     await this._resetRouteMarkInRedis();
@@ -1346,13 +1350,8 @@ class VPNClient {
     await this._setCachedState(false);
     await this._setCachedInternetState(null);
 
-    if (!f.isMain()) {
-      sem.emitEvent({
-        type: "VPNClient:Stopped",
-        profileId: this.profileId,
-        toProcess: "FireMain"
-      });
-    }
+    // FireMain's own listeners (virtual WAN groups) need it whichever process stopped the client
+    sem.sendEventToFireMain({ type: "VPNClient:Stopped", profileId: this.profileId });
   }
 
   isStarted() {
@@ -1490,6 +1489,13 @@ class VPNClient {
     }).catch((err) => {
       log.error(`Failed to create enforcement env for VPN client ${uid}`, err.message);
     });
+  }
+
+  // profileId ends up in interface, ipset and iptables chain names used in commands run as root
+  static isProfileIdValid(profileId) {
+    // the kernel takes at most 15 characters in an interface name
+    const maxLength = 15 - Constants.VC_INTF_PREFIX.length;
+    return _.isString(profileId) && profileId.length <= maxLength && /^[a-zA-Z0-9_]+$/.test(profileId);
   }
 
   static async profileExists(profileId) {
