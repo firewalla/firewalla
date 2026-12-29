@@ -17,7 +17,7 @@
 
 const log = require('../net2/logger.js')(__filename);
 const net = require('net')
-const { Address4, Address6 } = require('ip-address');
+const { isIpInSubnet } = require('../util/util.js');
 
 
 const minimatch = require('minimatch')
@@ -156,17 +156,9 @@ module.exports = class {
       } else {
         // CIDR subnet
         let cidrParts = val.split("/", 3);
-        if (cidrParts.length == 2) {
-          const fam = net.isIP(cidrParts[0])
-          if (fam) {
-            const AddressClass = fam == 4 ? Address4 : Address6;
-            const addr1 = new AddressClass(val);
-            const addr2 = new AddressClass(val2);
-            if (addr1.isValid() && addr2.isValid() && addr2.isInSubnet(addr1)) {
-              log.debug('CIDR matched', val, val2)
-              return true;
-            }
-          }
+        if (cidrParts.length == 2 && net.isIP(cidrParts[0]) && isIpInSubnet(val2, val)) {
+          log.debug('CIDR matched', val, val2)
+          return true;
         }
       }
     }

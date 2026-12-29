@@ -20,7 +20,6 @@ class PurposeDeviceAutoSecurePlugin extends PurposeRulePlugin {
   constructor(config) {
     super(config);
     this.featureName = 'dap';
-    this.policyKey = 'dapAdmin';
   }
 }
 

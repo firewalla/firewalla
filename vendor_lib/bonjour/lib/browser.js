@@ -12,6 +12,21 @@ var TLD = '.local'
 var WILDCARD = '_services._dns-sd._udp' + TLD
 // keeps a query well under one ethernet frame, some devices drop fragmented multicast
 var MAX_QUESTIONS_PER_QUERY = 20
+// learned service types expire and are capped, in total and per announcing source
+var MAX_TYPES = 512
+var MAX_TYPES_PER_SOURCE = 64
+// seconds; the floor outlives a few 5-minute re-query rounds
+var TYPE_TTL_MIN = 15 * 60
+var TYPE_TTL_MAX = 2 * 3600
+var TYPE_SWEEP_INTERVAL = 10 * 1000
+var MAX_SERVICES = 1024
+var WARN_INTERVAL = 60 * 1000
+
+// monotonic, so a wall clock correction (e.g. at boot) cannot expire or pin the learned types
+function monotonicMs () {
+  var t = process.hrtime()
+  return t[0] * 1000 + t[1] / 1e6
+}
 
 module.exports = Browser
 
@@ -67,37 +82,27 @@ Browser.prototype.start = function () {
 
   var self = this
 
-  // List of names for the browser to listen for. In a normal search this will
-  // be the primary name stored on the browser. In case of a wildcard search
-  // the names will be determined at runtime as responses come in.
-  var nameMap = this._nameMap = {}
-  if (!this._wildcard) nameMap[this._name] = true
+  // Names for the browser to listen for, keyed by folded name. In a normal
+  // search this is the primary name stored on the browser. In a wildcard search
+  // the names are learned from responses, so they expire and are capped.
+  var nameMap = this._nameMap = new Map()
+  this._typesBySource = new Map()
+  this._lastTypeSweep = 0
+  if (!this._wildcard) nameMap.set(normalizeFqdn(this._name), { name: this._name, expires: Infinity, src: null })
 
   this._onresponse = function (packet, rinfo) {
+    var now = monotonicMs()
     if (self._wildcard) {
+      var newTypes = []
       packet.answers.forEach(function (answer) {
+        if (answer.type !== 'PTR' || answer.name !== self._name || !(answer.ttl > 0)) return
         // a type is queried once here, some devices repeat the type list in every response
-        if (answer.type !== 'PTR' || answer.name !== self._name || answer.data in nameMap) return
-        nameMap[answer.data] = true
-        self._mdns.query(answer.data, 'PTR')
+        if (self._learnType(answer.data, answer.ttl, rinfo && rinfo.address, now)) newTypes.push(answer.data)
       })
+      self._query(newTypes)
     }
 
-    Object.keys(nameMap).forEach(function (name) {
-      // unregister all services shutting down
-      goodbyes(name, packet).forEach(self._removeService.bind(self))
-
-      // register all new services
-      var matches = buildServicesFor(name, packet, self._txt, rinfo)
-      if (matches.length === 0) return
-
-      matches.forEach(function (service) {
-        if (self._servicesByFqdn.has(normalizeFqdn(service.fqdn)))
-          self._updateService(service)
-        else
-          self._addService(service)
-      })
-    })
+    self._handleRecords(packet.answers.concat(packet.additionals), rinfo, now)
   }
 
   this._mdns.on('response', this._onresponse)
@@ -114,10 +119,120 @@ Browser.prototype.stop = function () {
 Browser.prototype.update = function () {
   // a wildcard answer only lists types, so known types are re-queried for their instances
   var names = [this._name]
-  if (this._wildcard && this._nameMap) names = names.concat(Object.keys(this._nameMap))
+  if (this._wildcard && this._nameMap) {
+    this._expireTypes(monotonicMs())
+    this._nameMap.forEach(function (entry) { names.push(entry.name) })
+  }
+  this._query(names)
+}
+
+Browser.prototype._query = function (names) {
   for (var i = 0; i < names.length; i += MAX_QUESTIONS_PER_QUERY) {
     this._mdns.query(names.slice(i, i + MAX_QUESTIONS_PER_QUERY).map(function (name) { return { name: name, type: 'PTR' } }))
   }
+}
+
+function typeExpiry (ttl, now) {
+  return now + Math.min(Math.max(ttl, TYPE_TTL_MIN), TYPE_TTL_MAX) * 1000
+}
+
+// returns true when the type is new and accepted
+Browser.prototype._learnType = function (name, ttl, src, now) {
+  var key = normalizeFqdn(name)
+  var expires = typeExpiry(ttl, now)
+  var entry = this._nameMap.get(key)
+  if (entry) {
+    if (expires > entry.expires) entry.expires = expires
+    return false
+  }
+
+  if (this._nameMap.size >= MAX_TYPES && now - this._lastTypeSweep >= TYPE_SWEEP_INTERVAL) this._expireTypes(now)
+  var count = this._typesBySource.get(src) || 0
+  if (this._nameMap.size >= MAX_TYPES || count >= MAX_TYPES_PER_SOURCE) {
+    this._warnDropped('type', 'mDNS service types dropped, ' + this._nameMap.size + ' known, ' + count + ' from ' + src)
+    return false
+  }
+
+  this._nameMap.set(key, { name: name, expires: expires, src: src })
+  this._typesBySource.set(src, count + 1)
+  return true
+}
+
+// an answered instance keeps its type alive
+Browser.prototype._refreshType = function (name, ttl, now) {
+  var entry = this._nameMap.get(normalizeFqdn(name))
+  if (!entry) return
+  var expires = typeExpiry(ttl, now)
+  if (expires > entry.expires) entry.expires = expires
+}
+
+Browser.prototype._expireTypes = function (now) {
+  this._lastTypeSweep = now
+  for (const [key, entry] of this._nameMap) {
+    if (entry.expires > now) continue
+    this._nameMap.delete(key)
+    var count = (this._typesBySource.get(entry.src) || 1) - 1
+    if (count > 0) this._typesBySource.set(entry.src, count)
+    else this._typesBySource.delete(entry.src)
+  }
+}
+
+Browser.prototype._warnDropped = function (kind, message) {
+  if (!this._dropped) this._dropped = {}
+  var d = this._dropped[kind] || (this._dropped[kind] = { count: 0, warnedAt: 0 })
+  d.count++
+  var now = monotonicMs()
+  if (now - d.warnedAt < WARN_INTERVAL) return
+  log.warn(message + ' (' + d.count + ' dropped since last warning)')
+  d.warnedAt = now
+  d.count = 0
+}
+
+// Indexes the packet once, so the work per packet is linear in its records
+// and does not grow with the number of known types.
+Browser.prototype._handleRecords = function (records, referer, now) {
+  var self = this
+  var nameMap = this._nameMap
+  var byName = new Map()
+  var ptrs = []
+  records.forEach(function (rr, idx) {
+    if (rr.type === 'PTR') {
+      if (nameMap.has(normalizeFqdn(rr.name))) ptrs.push(rr)
+      return
+    }
+    // ignore goodbye messages
+    if (!(rr.ttl > 0) || (rr.type !== 'SRV' && rr.type !== 'TXT' && rr.type !== 'A' && rr.type !== 'AAAA')) return
+    var key = normalizeFqdn(rr.name)
+    var list = byName.get(key)
+    if (!list) byName.set(key, list = [])
+    list.push({ rr: rr, idx: idx })
+  })
+  if (!ptrs.length) return
+
+  // PTR records with a TTL of 0 are "goodbye" announcements, sent when a
+  // service shuts down. https://tools.ietf.org/html/rfc6762#section-8.4
+  ptrs.forEach(function (ptr) {
+    if (ptr.ttl === 0) self._removeService(ptr.data)
+  })
+
+  var deviceInfo = null
+  var built = new Set()
+  ptrs.forEach(function (ptr) {
+    if (!(ptr.ttl > 0)) return
+    self._refreshType(ptr.name, ptr.ttl, now)
+    var key = normalizeFqdn(ptr.data)
+    if (built.has(key)) return
+    built.add(key)
+
+    if (!deviceInfo) deviceInfo = deviceInfoTxts(records, self._txt)
+    var service = buildService(ptr, byName.get(key) || [], deviceInfo, byName, self._txt, referer)
+    if (!service) return
+
+    if (self._servicesByFqdn.has(normalizeFqdn(service.fqdn)))
+      self._updateService(service)
+    else
+      self._addService(service)
+  })
 }
 
 function equalTxt(a, b) {
@@ -163,6 +278,11 @@ Browser.prototype._updateService = function (service) {
 }
 
 Browser.prototype._addService = function (service) {
+  // wildcard only: BonjourSensor empties its list every 5 minutes, typed browsers never expire services
+  if (this._wildcard && this.services.length >= MAX_SERVICES) {
+    this._warnDropped('service', 'mDNS services dropped, ' + this.services.length + ' known, latest ' + service.fqdn)
+    return
+  }
   this.services.push(service)
   this._servicesByFqdn.set(normalizeFqdn(service.fqdn), service)
   this.emit('up', service)
@@ -178,72 +298,65 @@ Browser.prototype._removeService = function (fqdn) {
   this.emit('down', service)
 }
 
-// PTR records with a TTL of 0 is considered a "goodbye" announcement. I.e. a
-// DNS response broadcasted when a service shuts down in order to let the
-// network know that the service is no longer going to be available.
-//
-// For more info see:
-// https://tools.ietf.org/html/rfc6762#section-8.4
-//
-// This function returns an array of all resource records considered a goodbye
-// record
-function goodbyes (name, packet) {
-  return packet.answers.concat(packet.additionals)
-    .filter(function (rr) {
-      return rr.type === 'PTR' && rr.ttl === 0 && dnsEqual(rr.name, name)
-    })
-    .map(function (rr) {
-      return rr.data
-    })
+// TXT records of _device-info are merged into every service of the packet, so
+// they are decoded once per packet
+function deviceInfoTxts (records, txt) {
+  var list = []
+  records.forEach(function (rr, idx) {
+    if (rr.type === 'TXT' && rr.ttl > 0 && rr.name.indexOf('_device-info') !== -1 &&
+      serviceName.parse(rr.name).name === '_device-info')
+      list.push({ rr: rr, idx: idx, decoded: txt.decode(rr.data) })
+  })
+  return list
 }
 
-function buildServicesFor (name, packet, txt, referer) {
-  var records = packet.answers.concat(packet.additionals).filter(function (rr) {
-    return rr.ttl > 0 // ignore goodbye messages
-  })
+// own: the SRV/TXT/A/AAAA records named ptr.data, in packet order
+function buildService (ptr, own, deviceInfo, byName, txt, referer) {
+  // only an SRV makes a service, check before merging any TXT
+  if (!own.some(function (e) { return e.rr.type === 'SRV' })) return null
 
-  return records
-    .filter(function (rr) {
-      return rr.type === 'PTR' && dnsEqual(rr.name, name)
+  var service = {
+    addresses: []
+  }
+  var fields = null
+
+  // walk own and _device-info records together in packet order, a record in both once
+  var i = 0
+  var j = 0
+  while (i < own.length || j < deviceInfo.length) {
+    var e
+    if (j >= deviceInfo.length || (i < own.length && own[i].idx < deviceInfo[j].idx)) e = own[i++]
+    else if (i < own.length && own[i].idx === deviceInfo[j].idx) { e = deviceInfo[j++]; i++ }
+    else e = deviceInfo[j++]
+
+    var rr = e.rr
+    if (rr.type == 'SRV') {
+      const result = serviceName.parse(rr.name)
+      service.name = result.instance
+      service.fqdn = rr.name
+      service.host = rr.data.target || `${result.instance}.${result.domain}`
+      service.referer = referer
+      service.port = rr.data.port
+      service.type = result.name
+      service.protocol = result.protocol
+      service.subtype = result.subtype
+    } else if (rr.type == 'TXT') {
+      // later records override earlier keys
+      var decoded = e.decoded || txt.decode(rr.data)
+      if (!fields) fields = {}
+      for (var k in decoded) fields[k] = decoded[k]
+    }
+  }
+
+  if (!service.name) return null
+  if (fields) service.txt = fields
+
+  if (service.host) {
+    (byName.get(normalizeFqdn(service.host)) || []).forEach(function (e) {
+      if (e.rr.type === 'A' || e.rr.type === 'AAAA') service.addresses.push(e.rr.data)
     })
-    .map(function (ptr) {
-      var service = {
-        addresses: []
-      }
+  }
 
-      for (const rr of records) {
-        if (!['SRV', 'TXT'].includes(rr.type)) continue
-
-        const result = serviceName.parse(rr.name)
-        if (rr.type == 'SRV' && dnsEqual(rr.name, ptr.data)) {
-          service.name = result.instance
-          service.fqdn = rr.name
-          service.host = rr.data.target || `${result.instance}.${result.domain}`
-          service.referer = referer
-          service.port = rr.data.port
-          service.type = result.name
-          service.protocol = result.protocol
-          service.subtype = result.subtype
-        } else if (rr.type == 'TXT' && (result.name == '_device-info' || dnsEqual(rr.name, ptr.data))) {
-          // service.rawTxt = service.rawTxt ? Buffer.concat([service.rawTxt, rr.data]) : rr.data
-          service.txt = Object.assign({}, service.txt, txt.decode(rr.data))
-        }
-      }
-
-      if (!service.name) return
-
-      records
-        .filter(function (rr) {
-          return (rr.type === 'A' || rr.type === 'AAAA') && service.host && dnsEqual(rr.name, service.host)
-        })
-        .forEach(function (rr) {
-          service.addresses.push(rr.data)
-        })
-
-      service.addresses.sort()
-      return service
-    })
-    .filter(function (rr) {
-      return !!rr
-    })
+  service.addresses.sort()
+  return service
 }

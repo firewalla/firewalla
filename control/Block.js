@@ -667,12 +667,28 @@ async function setupGlobalRules(options) {
   await iptc.addRuleBatch(rawRules)
 }
 
+// device allow/block chain of a tier. a rule with a switched purpose (Constants.SWITCHED_RULE_PURPOSES) goes to
+// that purpose's own chain, which setupPurposeHooks jumps to from this one while the purpose's feature is on
+function getDevFilterChain(kind, chainSuffix, purpose) {
+  return purpose ? `FW_${purpose.toUpperCase()}_DEV_${kind}${chainSuffix}` : `FW_FIREWALL_DEV_${kind}${chainSuffix}`;
+}
+
+// hooks a switched purpose's device allow/block chains of every tier into the regular ones, or unhooks them
+async function setupPurposeHooks(purpose, createOrDestroy = "create") {
+  const rules = [];
+  for (const family of [4, 6])
+    for (const chainSuffix of ["_HI", "", "_LO"])
+      for (const kind of ["ALLOW", "BLOCK"])
+        rules.push(new Rule("filter").fam(family).chn(getDevFilterChain(kind, chainSuffix)).jmp(getDevFilterChain(kind, chainSuffix, purpose)));
+  await iptc.addRuleBatch(rules, createOrDestroy === "create" ? "-A" : "-D");
+}
+
 async function setupGenericIdentitiesRules(options) {
   let { pid, guids = [], localPortSet = null, remoteSet4, remoteSet6, remoteTupleCount = 1, remotePositive = true, remotePortSet, proto,
     action = "block", direction = "bidirection", createOrDestroy = "create", ctstate = null,
     trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
     wanUUID, security, targetRgId, seq = Constants.RULE_SEQ_REG, tlsHostSet, tlsHost,
-    subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate
+    subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate, purpose
   } = options
   log.verbose(`${createOrDestroy} generic identity rule, guids ${JSON.stringify(guids)}, policy id ${pid}, local port: ${localPortSet}, remote set4 ${remoteSet4}, remote set6 ${remoteSet6}, remote port ${remotePortSet}, protocol ${proto}, action ${action}, direction ${direction}, ctstate ${ctstate}, traffic direction ${trafficDirection}, rate limit ${rateLimit}, priority ${priority}, qdisc ${qdisc}, transferred bytes ${transferredBytes}, transferred packets ${transferredPackets}, average packet bytes ${avgPacketBytes}, wan UUID ${wanUUID}, security ${security}, target rule group UUID ${targetRgId}, rule seq ${seq}, tlsHostSet ${tlsHostSet}, tlsHost ${tlsHost}, routeType ${routeType}, qosHandler ${qosHandler}, upnp ${upnp}, owanUUID ${owanUUID}, origDst ${origDst}, origDport ${origDport}, snatIP ${snatIP}, flowIsolation ${flowIsolation}, dscpClass ${dscpClass}, increaseLatency ${increaseLatency}, dropPacketRate ${dropPacketRate}`);
   // generic identity has the same priority level as device
@@ -785,15 +801,15 @@ async function setupGenericIdentitiesRules(options) {
       break;
     }
     case "allow": {
-      parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_ALLOW" + chainSuffix, target: upnp ? UPNP_ACCEPT_CHAIN : `MARK --set-xmark ${Rule.stdMark(pid)}` });
+      parameters.push({ table: "filter", chain: getDevFilterChain("ALLOW", chainSuffix, purpose), target: upnp ? UPNP_ACCEPT_CHAIN : `MARK --set-xmark ${Rule.stdMark(pid)}` });
       break;
     }
     case "block":
     default: {
       if (!options.byPassChain) {
-        parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_BLOCK" + chainSuffix, target: `MARK --set-xmark ${Rule.stdMark(pid)}` });
+        parameters.push({ table: "filter", chain: getDevFilterChain("BLOCK", chainSuffix, purpose), target: `MARK --set-xmark ${Rule.stdMark(pid)}` });
       } else {
-        parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_BLOCK" + chainSuffix, target: options.byPassChain });
+        parameters.push({ table: "filter", chain: getDevFilterChain("BLOCK", chainSuffix, purpose), target: options.byPassChain });
         markTarget = `MARK --set-xmark ${Rule.stdMark(pid)}`;
       }
     }
@@ -857,7 +873,7 @@ async function setupDevicesRules(options) {
     action = "block", direction = "bidirection", createOrDestroy = "create", ctstate = null,
     trafficDirection, rateLimit, priority, qdisc, transferredBytes, transferredPackets, avgPacketBytes,
     wanUUID, security, targetRgId, seq = Constants.RULE_SEQ_REG, tlsHostSet, tlsHost,
-    subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate
+    subPrio, routeType, qosHandler, upnp, owanUUID, origDst, origDport, snatIP, flowIsolation, dscpClass, increaseLatency, dropPacketRate, purpose
   } = options
   log.verbose(`${createOrDestroy} device rule, MAC address ${JSON.stringify(macAddresses)}, policy id ${pid}, local port: ${localPortSet}, remote set4 ${remoteSet4}, remote set6 ${remoteSet6}, remote port ${remotePortSet}, protocol ${proto}, action ${action}, direction ${direction}, ctstate ${ctstate}, traffic direction ${trafficDirection}, rate limit ${rateLimit}, priority ${priority}, qdisc ${qdisc}, transferred bytes ${transferredBytes}, transferred packets ${transferredPackets}, average packet bytes ${avgPacketBytes}, wan UUID ${wanUUID}, security ${security}, target rule group UUID ${targetRgId}, rule seq ${seq}, tlsHostSet ${tlsHostSet}, tlsHost ${tlsHost}, subPrio ${subPrio}, routeType ${routeType}, qosHandler ${qosHandler}, upnp ${upnp}, owanUUID ${owanUUID}, origDst ${origDst}, origDport ${origDport}, snatIP ${snatIP}, flowIsolation ${flowIsolation}, dscpClass ${dscpClass}, increaseLatency ${increaseLatency}, dropPacketRate ${dropPacketRate}`);
   const op = createOrDestroy === "create" ? "-A" : "-D";
@@ -969,15 +985,15 @@ async function setupDevicesRules(options) {
       break;
     }
     case "allow": {
-      parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_ALLOW" + chainSuffix, target: upnp ? UPNP_ACCEPT_CHAIN : `MARK --set-xmark ${Rule.stdMark(pid)}` });
+      parameters.push({ table: "filter", chain: getDevFilterChain("ALLOW", chainSuffix, purpose), target: upnp ? UPNP_ACCEPT_CHAIN : `MARK --set-xmark ${Rule.stdMark(pid)}` });
       break;
     }
     case "block":
     default: {
       if (!options.byPassChain) {
-        parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_BLOCK" + chainSuffix, target: `MARK --set-xmark ${Rule.stdMark(pid)}` });
+        parameters.push({ table: "filter", chain: getDevFilterChain("BLOCK", chainSuffix, purpose), target: `MARK --set-xmark ${Rule.stdMark(pid)}` });
       } else {
-        parameters.push({ table: "filter", chain: "FW_FIREWALL_DEV_BLOCK" + chainSuffix, target: options.byPassChain });
+        parameters.push({ table: "filter", chain: getDevFilterChain("BLOCK", chainSuffix, purpose), target: options.byPassChain });
         markTarget = `MARK --set-xmark ${Rule.stdMark(pid)}`;
       }
     }
@@ -1830,6 +1846,7 @@ module.exports = {
   setupGlobalRules,
   setupDevicesRules,
   setupGenericIdentitiesRules,
+  setupPurposeHooks,
   getTLSHostSet,
   getDstSet,
   getDstSet6,
