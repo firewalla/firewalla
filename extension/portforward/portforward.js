@@ -82,9 +82,9 @@ const SCHEDULE_SKEW = 500;
 //   ]
 // }
 //
-// expireTs/idleTs/cronTime are evaluated by applySchedules(), which asserts the desired
-// iptables state of every scheduled entry on each pass. A cron window is gated without
-// touching the user facing enabled flag, so manual on/off keeps working on a scheduled entry.
+// expireTs/idleTs/cronTime are evaluated by applySchedules(), which then installs the iptables
+// rules the whole list needs. A cron window is gated without touching the user facing enabled
+// flag, so manual on/off keeps working on a scheduled entry.
 
 // only supports IPv4 for now
 class PortForward {
@@ -92,6 +92,9 @@ class PortForward {
     if (!instance) {
       this.config = { maps: [] }
       this.scheduleCheckTimer = null;
+      // the rules this process has added, by table and Rule.essential(). empty at start is correct:
+      // the iptables batch of FireMain's initialization empties every FW_ chain
+      this.installedRules = new Map();
       if (f.isMain()) {
         this.reloadGate = new scheduler.ChangeGate("portforward", () => this.reloadInputs(), () => sysManager.isInputGateOn());
         this.requestQueue = [];
@@ -112,32 +115,23 @@ class PortForward {
                 if (!obj.hasOwnProperty("enabled"))
                   obj.enabled = true;
                 if (obj.state == false) {
-                  await this.removePort(obj);
+                  this.removePort(obj);
                 } else {
                   if (!this.normalizeSchedule(obj)) {
                     log.error("Invalid schedule in port forward request, ignore it", obj);
                     return;
                   }
-                  const oldIndex = this.find(obj);
-                  // the schedule of an existing entry is changed, remove the old one first so that
-                  // the iptables rule is re-applied according to the new schedule
-                  if (oldIndex >= 0 && this._scheduleChanged(this.config.maps[oldIndex], obj))
-                    await this.removePort(obj);
-                  if (obj.enabled === false || this._isScheduleSuppressed(obj))
-                    await this.removePort(obj);
-                  if (obj.toMac && !obj.toIP) {
-                    const macEntry = await hostTool.getMACEntry(obj.toMac);
-                    if (!macEntry) {
-                      log.error("MAC entry is not found: ", obj);
-                    } else {
-                      if (macEntry.ipv4Addr)
-                        obj.toIP = macEntry.ipv4Addr;
-                    }
-                  }
-                  await this.addPort(obj);
+                  // the box keeps these two itself, an app sends back what it read earlier. an entry whose
+                  // target is not known yet is saved inactive, until refreshConfig() finds the target
+                  delete obj.state;
+                  delete obj.active;
+                  await this.resolveTarget(obj, true);
+                  // an app creates an identity and sends the forward to it at once, seconds before the identity is loaded
+                  if (!obj.hasOwnProperty("active"))
+                    obj.active = Boolean(obj.toIP);
+                  this.addPort(obj);
                 }
-                // TODO: config should be saved after rule successfully applied
-                await this.saveConfig();
+                await this.applySchedules();
                 this._scheduleNextCheck();
               }
             }).catch((err) => {
@@ -163,9 +157,8 @@ class PortForward {
         sem.on('Mode:Applied', async (event) => {
           if (!this._started) return;
           await lock.acquire(LOCK_SHARED, async () => {
-            const routerMode = event.mode === Mode.MODE_ROUTER;
-            await this._syncDMZRules(routerMode);
-            await this._syncDMZAllowRules(routerMode);
+            await this._syncDMZAllowRules(event.mode === Mode.MODE_ROUTER);
+            await this.applySchedules();
           }).catch((err) => {
             log.error("Failed to sync DMZ rules on mode change", err);
           });
@@ -194,7 +187,6 @@ class PortForward {
                 await this.updateExtIPChain(this._wanIPs);
               }
               await this.loadConfig();
-              await this.restore();
               await this.refreshConfig();
               await this.applySchedules();
               this._scheduleNextCheck();
@@ -225,94 +217,63 @@ class PortForward {
     }
   }
 
+  // look up the current address of the entry's target and keep it in toIP, with active telling if there is one.
+  // toIP and active stay as they are for an identity that is not loaded
+  async resolveTarget(map, isRequest = false) {
+    let ipv4Addr;
+    if (map.toMac || !map.toGuid) {
+      // need to convert toIP to mac address of the internal host. Legacy port forwarding rules only contain IP address.
+      // a client may send a MAC address in lower case, host:mac keys are in upper case
+      const mac = map.toMac ? _.toUpper(map.toMac) : map.toIP && await hostTool.getMacByIP(map.toIP);
+      const macEntry = mac && await hostTool.getMACEntry(mac);
+      // the toIP of a legacy entry may be taken over by another device
+      if (!macEntry || !map.toMac && macEntry.ipv4Addr !== map.toIP) {
+        this.deactivateLostTarget(map);
+        return;
+      }
+      map.toMac = mac;
+      ipv4Addr = macEntry.ipv4Addr;
+    } else {
+      const identity = IdentityManager.getIdentityByGUID(map.toGuid);
+      // IdentityManager requests a removal only for an identity it had in memory, one deleted before FireMain started is just absent.
+      // the identity of a request may be a new one that is about to load
+      if (!identity && IdentityManager.isInitialized() && !isRequest) {
+        this.deactivateLostTarget(map);
+        return;
+      }
+      // not loaded does not mean deleted
+      if (!identity || !identity.isIPLoaded()) {
+        log.debug("Identity or its IP is not loaded, keep the entry: ", map);
+        return;
+      }
+      // ips from identity.getIPs may be cidr with subnet mask length
+      ipv4Addr = identity.getIPs().filter(ip => new Address4(ip).isValid()).map(ip => ip.split('/')[0])[0];
+    }
+    if (map.toIP && ipv4Addr !== map.toIP)
+      log.info("IP changed:", map.dport, map.toMac || map.toGuid, map.toIP, "->", ipv4Addr);
+    map.toIP = ipv4Addr || null;
+    map.active = Boolean(ipv4Addr);
+  }
+
+  // the entry stays in the list and toIP stays as it is, for a legacy entry that is its only target
+  deactivateLostTarget(map) {
+    if (map.active !== false)
+      log.warn("Target of port forward is not found, deactivating rule: ", map);
+    map.active = false;
+  }
+
+  // follow address changes of the targets. an entry leaves the list only through a removal request or its own expiry.
+  // only changes the list, applySchedules() should follow this
   async refreshConfig() {
     if (this.config == null || this.config.maps == null)
       return;
-    const mapsCopy = JSON.parse(JSON.stringify(this.config.maps));
-    const updatedMaps = [];
-    for (let map of mapsCopy) {
-      if (!map.toIP && !map.toMac && !map.toGuid) {
-        log.error("Neither toMac nor toIP is defined: ", map);
-        await this.removePort(map);
-        continue;
-      }
-      if (!map.toMac && !map.toGuid) {
-        // need to convert toIP to mac address of the internal host. Legacy port forwarding rules only contain IP address.
-        const mac = await hostTool.getMacByIP(map.toIP);
-        if (!mac) {
-          log.error("No corresponding MAC address found: ", map);
-          await this.removePort(map);
-          continue;
-        }
-        const macEntry = await hostTool.getMACEntry(mac);
-        if (!macEntry) {
-          log.error("MAC entry is not found: ", map);
-          await this.removePort(map);
-          continue;
-        }
-        const ipv4Addr = macEntry.ipv4Addr;
-        if (!ipv4Addr || ipv4Addr !== map.toIP) {
-          // the toIP is already taken over by another device
-          log.error("IP address is already taken by other device: ", map);
-          await this.removePort(map);
-          continue;
-        }
-        map.toMac = mac;
-        updatedMaps.push(map);
-      } else {
-        let ipv4Addr;
-        if (map.toMac) {
-          // update IP of the device from host:mac:* entries.
-          const macEntry = await hostTool.getMACEntry(map.toMac);
-          if (!macEntry) {
-            log.error("MAC entry is not found: ", map);
-            await this.removePort(map);
-            continue;
-          }
-          ipv4Addr = macEntry.ipv4Addr;
-        } else {
-          // update IP from identity
-          log.debug("Find identity to port forward", map.toGuid);
-          const identity = IdentityManager.getIdentityByGUID(map.toGuid);
-          // not loaded does not mean deleted, IdentityManager sends a request to remove the entry when the identity is deleted
-          if (!identity || !identity.isIPLoaded()) {
-            log.debug("Identity or its IP is not loaded, keep the entry: ", map);
-            updatedMaps.push(map);
-            continue;
-          } else {
-            const ips = identity.getIPs();
-            // ips from identity.getIPs may be cidr with subnet mask length
-            const ip4s = ips.filter(ip => new Address4(ip).isValid()).map(ip => ip.split('/')[0]);
-            if (ip4s.length !== 0) {
-              ipv4Addr = ip4s[0];
-            } else {
-              ipv4Addr = null;
-            }
-          }
-        }
-        if (ipv4Addr !== map.toIP) {
-          // remove old port forwarding rule with legacy IP address
-          log.info("IP changed, remove old rule:", map.dport, map.toMac, map.toIP, map.toPort);
-          await this.removePort(map);
-          if (ipv4Addr) {
-            // add new port forwarding rule with updated IP address
-            map.toIP = ipv4Addr;
-            map.active = true;
-            log.info("IP changed, add new rule:", map.dport, map.toMac, map.toIP, map.toPort);
-            await this.addPort(map);
-          } else {
-            map.toIP = null;
-            map.active = false;
-            log.info("IP address is not available, deactivating rule: ", map);
-            await this.addPort(map);
-          }
-        }
-        map.toIP = ipv4Addr; // ensure the latest ipv4 address is synced no matter if it is changed
-        updatedMaps.push(map);
+    for (const map of this.config.maps) {
+      try {
+        await this.resolveTarget(map);
+      } catch (err) {
+        log.error("Failed to look up the target of port forward, keep the entry as it is: ", map, err);
       }
     }
-    this.config.maps = updatedMaps;
-    await this.saveConfig();
   }
 
   async saveConfig() {
@@ -320,6 +281,8 @@ class PortForward {
       return;
     }
     let string = JSON.stringify(this.config)
+    if (string === await rclient.getAsync(configKey))
+      return;
     log.debug("PortForwarder:Saving:", string);
     return rclient.setAsync(configKey, string)
   }
@@ -346,112 +309,62 @@ class PortForward {
     return this.saveConfig()
   }
 
+  // an unset field may be absent, null, "" or false
+  static isSameValue(a, b) {
+    return !a && !b || a == b;
+  }
+
+  // the WAN side of an entry and its type, "*" in map matches anything
+  static isSameSource(saved, map) {
+    return ["applyToAll", "wanUUID", "extIP"].every(key => map[key] === "*" || PortForward.isSameValue(saved[key], map[key])) &&
+      (map._type === "*" || (saved._type || "port_forward") === (map._type || "port_forward"));
+  }
+
+  // toMac and toGuid name the target, whose address in toIP may have changed since
+  static isSameTarget(saved, map) {
+    const key = ["toMac", "toGuid", "toIP"].find(k => map[k]);
+    // the case of a MAC address means nothing, the one of a GUID does
+    if (key === "toMac" && _.isString(saved.toMac) && _.isString(map.toMac))
+      return saved.toMac.toUpperCase() === map.toMac.toUpperCase();
+    return key !== undefined && PortForward.isSameValue(saved[key], map[key]);
+  }
+
+  // whether a saved entry and a request are the same port forward
+  static isSameEntry(saved, map) {
+    return PortForward.isSameSource(saved, map) && PortForward.isSameTarget(saved, map) &&
+      ["dport", "toPort", "protocol"].every(key => PortForward.isSameValue(saved[key], map[key]));
+  }
+
+  // whether a removal request covers a saved entry. "*" matches anything, and so does a dport, toPort or protocol left out
+  static isRemovedBy(saved, map) {
+    return PortForward.isSameSource(saved, map) &&
+      (map.toMac === "*" || map.toGuid === "*" || PortForward.isSameTarget(saved, map)) &&
+      ["dport", "toPort", "protocol"].every(key => !map[key] || map[key] === "*" || PortForward.isSameValue(saved[key], map[key]));
+  }
+
   // return -1 if not found
   //        index if found
-  //        undefined, null, 0, false, '*' will be recognized as wildcards
-
   find(map) {
-    if (this.config == null || this.config.maps == null) {
+    if (this.config == null || this.config.maps == null)
       return -1;
-    } else {
-      for (let i in this.config.maps) {
-        let _map = this.config.maps[i];
-        if (
-          (map.applyToAll == "*" || _map.applyToAll == map.applyToAll) &&
-          (map.wanUUID == "*" || _map.wanUUID == map.wanUUID) &&
-          (map.extIP == "*" || _map.extIP == map.extIP) &&
-          (!map.dport || map.dport == "*" || _map.dport == map.dport) &&
-          (!map.toPort || map.toPort == "*" || _map.toPort == map.toPort) &&
-          (!map.protocol || map.protocol == "*" || _map.protocol == map.protocol) &&
-          (!map.toIP && map.toMac && _map.toMac == map.toMac || map.toIP && _map.toIP == map.toIP || map.toGuid && _map.toGuid === map.toGuid || map.toMac == "*" || map.toGuid == "*") &&
-          (map._type == "*" || (_map._type || "port_forward") === (map._type || "port_forward"))
-        ) {
-          return i;
-        }
-      }
-    }
-    return -1;
+    return this.config.maps.findIndex(saved => PortForward.isSameEntry(saved, map));
   }
 
-  // save config should follow this
-  async addPort(map, init) {
-    try {
-      if (init == false || init == null) {
-        let old = this.find(map);
-        if (old >= 0) {
-          if (this.config.maps[old].enabled === map.enabled && !this._scheduleChanged(this.config.maps[old], map)) {
-            log.verbose("PORTMAP:addPort Duplicated MAP", map);
-            return;
-          } else {
-            this.config.maps[old] = map;
-          }
-        } else {
-          this.config.maps.push(map);
-        }
-      }
-
-      if (map.active === false) {
-        log.debug("Port forward is not active now", map);
-        return;
-      }
-
-      if (map.enabled === false) {
-        log.debug("Port forward is disabled now", map);
-        return;
-      }
-
-      if (this._isScheduleSuppressed(map)) {
-        log.debug("Port forward is outside of its scheduled window now", map);
-        return;
-      }
-
-      if (!this._isLANInterfaceIP(map.toIP)) {
-        log.warn("IP is not in LAN network, port forward will not be applied: ", map);
-        return;
-      }
-
-      if (map._type === "dmz_host" && !(await Mode.isRouterModeOn())) {
-        log.info("Box is not in router mode, DMZ host rule will not be applied:", map);
-        return;
-      }
-
-      log.debug(`Add port forward`, map);
-      map.state = true;
-      map.active = true;
-      map.enabled = true;
-      const dupMap = JSON.parse(JSON.stringify(map));
-      await this.enforceIptables(dupMap);
-    } catch (err) {
-      log.error("Failed to add port mapping:", err);
+  // only changes the list, applySchedules() should follow this
+  addPort(map) {
+    const index = this.find(map);
+    if (index < 0) {
+      this.config.maps.push(map);
+      return;
     }
+    // the list may hold the same entry more than once, the request takes the place of all of them
+    this.config.maps[index] = map;
+    this.config.maps = this.config.maps.filter(saved => saved === map || !PortForward.isSameEntry(saved, map));
   }
 
-  // save config should follow this
-  async removePort(map) {
-    let old = this.find(map);
-    while (old >= 0) {
-      this.config.maps[old].state = false;
-      if (this.config.maps[old].active !== false && this.config.maps[old].enabled !== false) {
-        log.debug(`Remove port forward`, this.config.maps[old]);
-        const dupMap = JSON.parse(JSON.stringify(this.config.maps[old]));
-        await this.enforceIptables(dupMap);
-      }
-
-      this.config.maps.splice(old, 1);
-      old = this.find(map);
-    }
-  }
-
-  async restore() {
-    try {
-      log.info("PortForwarder:ApplyConfig ...")
-      if (this.config && this.config.maps) {
-        for (let i in this.config.maps) {
-          let map = this.config.maps[i];
-          await this.addPort(map, true)
-        }
-      }
-    } catch (err) { }
+  // only changes the list, applySchedules() should follow this
+  removePort(map) {
+    this.config.maps = this.config.maps.filter(saved => !PortForward.isRemovedBy(saved, map));
   }
 
   async start() {
@@ -473,7 +386,6 @@ class PortForward {
       await lock.acquire(LOCK_SHARED, async () => {
         await this.updateExtIPChain(this._wanIPs);
         await this.loadConfig()
-        await this.restore()
         await this.refreshConfig()
         await this.applySchedules()
         await this._syncDMZAllowRules(await Mode.isRouterModeOn());
@@ -558,14 +470,6 @@ class PortForward {
     return Boolean(map.expireTs || map.idleTs || (map.cronTime && map.duration));
   }
 
-  _scheduleChanged(oldMap, newMap) {
-    // autoDeleteWhenExpires false and absent mean different things, so compare the raw
-    // values and only fold undefined into null
-    const value = (map, key) => (map[key] === undefined ? null : map[key]);
-    return ["expireTs", "idleTs", "cronTime", "duration", "autoDeleteWhenExpires"]
-      .some(key => value(oldMap, key) !== value(newMap, key));
-  }
-
   // the most recent occurrence of cronTime at or before now. prev() in cron-parser is strictly
   // before currentDate, so look from 1ms later, otherwise an occurrence exactly at now, which is
   // when the schedule timer fires, is reported as the previous one and the window start is missed
@@ -601,8 +505,7 @@ class PortForward {
     return false;
   }
 
-  // the desired state of an entry: whether its iptables rule should be installed right now.
-  // addPort() gates on the same conditions, this is the single place they are written down
+  // the desired state of an entry: whether its iptables rule should be installed right now
   async _shouldBeApplied(map, now = Date.now() / 1000) {
     if (map.active === false || map.enabled === false)
       return false;
@@ -615,27 +518,49 @@ class PortForward {
     return true;
   }
 
-  async _setIptables(map, apply) {
-    const dupMap = JSON.parse(JSON.stringify(map));
-    dupMap.state = apply;
-    await this.enforceIptables(dupMap);
-    map.state = apply;
+  // make the installed rules exactly what the whole list needs. entries can need the same rule, so no path
+  // adds or removes the rules of one entry on its own
+  async syncRules() {
+    const wantedRules = new Map();
+    for (const map of this.config.maps) {
+      if (!await this._shouldBeApplied(map)) {
+        // a saved state of false comes back in an app's request and would be read as a removal
+        delete map.state;
+        continue;
+      }
+      try {
+        for (const rule of await this.buildRules(map))
+          wantedRules.set(`${rule.table} ${rule.essential()}`, rule);
+        map.state = true;
+        map.active = true;
+        map.enabled = true;
+      } catch (err) {
+        log.error("Failed to build port forward rules", map, err);
+      }
+    }
+    // delete before add: if iptables takes the new text for the rule it replaces, the add still comes last.
+    // a rule whose command failed keeps its place in or out of the record, so the next sync tries it again
+    for (const [id, rule] of this.installedRules) {
+      if (!wantedRules.has(id) && await iptc.addRule(rule.clone().opr('-D')) !== false)
+        this.installedRules.delete(id);
+    }
+    for (const [id, rule] of wantedRules) {
+      if (!this.installedRules.has(id) && await iptc.addRule(rule) !== false)
+        this.installedRules.set(id, rule);
+    }
   }
 
-  // evaluate the schedule of every entry and assert the resulting iptables state.
+  // evaluate the schedule of every entry, then install what the list needs and save it. every path ends here.
   // the desired state is recomputed from now rather than driven by a CronJob per entry the way
-  // scheduler.js does for rules: a port forward entry has no stable id and removePort() drops it
-  // from a dozen call sites, so a job registry would leak jobs that re-open a deleted port.
-  // nothing records whether a rule is currently installed either: IptablesControl dedups -I/-A
-  // and drops a -D that matches nothing, so asserting the desired state every pass is idempotent
-  // and self-heals after a missed tick, a clock jump, a reload or a timezone change
+  // scheduler.js does for rules: a port forward entry has no stable id, so a job registry would
+  // leak jobs that re-open a deleted port. recomputing also self-heals after a missed tick, a
+  // clock jump, a reload or a timezone change
   async applySchedules() {
     if (!this.config || !_.isArray(this.config.maps))
       return;
     const now = Date.now() / 1000;
     const previously = this.lastScheduleEvalTs;
     this.lastScheduleEvalTs = now;
-    let dirty = false;
     const expiredMaps = new Set();
     // iterate a snapshot, an expired entry may be dropped from this.config.maps below
     for (const map of this.config.maps.slice()) {
@@ -647,7 +572,6 @@ class PortForward {
         delete map.expireTs;
         delete map.idleTs;
         map.enabled = false;
-        dirty = true;
         if (map.autoDeleteWhenExpires !== false) {
           log.info("Port forward is expired, removing it", map);
           expiredMaps.add(map);
@@ -658,20 +582,16 @@ class PortForward {
         log.info("Port forward pause is over, turning it back on", map);
         delete map.idleTs;
         map.enabled = true;
-        dirty = true;
       } else if (previously && map.cronTime && map.duration
           && this._isScheduleSuppressed(map, previously) !== this._isScheduleSuppressed(map, now)) {
-        // logging only, the assert below is what actually changes anything
+        // logging only, syncRules() is what actually changes anything
         log.info(`Port forward scheduled window ${this._inCronWindow(map, now) ? "opened" : "closed"}`, map);
       }
-
-      const apply = !expiredMaps.has(map) && await this._shouldBeApplied(map, now);
-      await this._setIptables(map, apply);
     }
     if (expiredMaps.size)
       this.config.maps = this.config.maps.filter(map => !expiredMaps.has(map));
-    if (dirty)
-      await this.saveConfig();
+    await this.syncRules();
+    await this.saveConfig();
   }
 
   // the nearest moment in the future at which any entry changes its scheduled state
@@ -718,22 +638,6 @@ class PortForward {
         log.error("Failed to apply port forward schedules", err);
       }).then(() => this._scheduleNextCheck());
     }, delay);
-  }
-
-  async _syncDMZRules(routerMode) {
-    if (!this.config || !Array.isArray(this.config.maps)) return;
-    for (const map of this.config.maps) {
-      if (map._type !== "dmz_host") continue;
-      if (map.active === false || map.enabled === false || this._isScheduleSuppressed(map)) continue;
-      if (!map.toIP || !this._isLANInterfaceIP(map.toIP)) continue;
-      const dupMap = JSON.parse(JSON.stringify(map));
-      dupMap.state = false;
-      await this.enforceIptables(dupMap);
-      if (routerMode) {
-        dupMap.state = true;
-        await this.enforceIptables(dupMap);
-      }
-    }
   }
 
   async _syncDMZAllowRules(routerMode) {
@@ -788,8 +692,8 @@ class PortForward {
     return false;
   }
 
-  async enforceIptables(rule) {
-    let state = rule.state;
+  // the iptables rules of one entry
+  async buildRules(rule) {
     let protocol = rule.protocol;
     let dport = rule.dport;
     let toIP = rule.toIP;
@@ -819,7 +723,7 @@ class PortForward {
     if (type === "dmz_host")
       chains = ["FW_PREROUTING_DMZ_HOST"];
 
-    const operation = state ? (type === "port_forward" ? "-I" : "-A") : "-D";
+    const operation = type === "port_forward" ? "-I" : "-A";
     const baseRule = new Rule('nat')
     if (protocol) baseRule.pro(protocol);
     if (extIP) baseRule.dst(extIP);
@@ -845,12 +749,9 @@ class PortForward {
       }
       default:
         log.error("Unrecognized port forward type", type);
-        return;
+        return [];
     }
-    for (const chain of chains) {
-      await iptc.addRule(baseRule.chn(chain));
-    }
-    await iptc.addRule(hairpinRule);
+    return chains.map(chain => baseRule.clone().chn(chain)).concat(hairpinRule);
   }
 }
 

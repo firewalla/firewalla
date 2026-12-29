@@ -1145,7 +1145,7 @@ class netBot extends ControllerBot {
             const PortForward = require('../extension/portforward/portforward.js');
             const config = await rclient.getAsync('extension.portforward.config').then(JSON.parse).catch(() => null);
             const maps = _.isArray(_.get(config, "maps")) ? config.maps : [];
-            pfChange = portForwardChange(value.portforward, maps, pf => PortForward.prototype.find.call({ config: { maps } }, pf));
+            pfChange = portForwardChange(value.portforward, maps, PortForward);
           }
           // origin is recorded as stored; a key never stored is no change when the request sends its default.
           // The system setter merges some keys into the stored object (HostManager setPolicyAsync()); the forwards
@@ -3771,6 +3771,7 @@ class netBot extends ControllerBot {
             "toMac": "*",
             "toGuid": "*",
             "toPort": "*",
+            "_type": "*",
             "state": false
           });
         }
