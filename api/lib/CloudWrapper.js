@@ -132,9 +132,13 @@ module.exports = class {
       throw new Error("This device belongs to no group")
     }
 
-    for (const group of groups) {
-      await this.createController(group.gid, group.name, groups, false)
+    const primaryGid = await rclient.hgetAsync("sys:ept", "gid");
+    const primary = groups.find(g => g.gid === primaryGid);
+    if (!primary) {
+      log.error("Primary group not found in group list", primaryGid);
+      throw new Error("Primary group not found");
     }
+    await this.createController(primary.gid, primary.name, groups, false)
     this.controllerCreated = true
   }
 
