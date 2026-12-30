@@ -1002,14 +1002,40 @@ describe('NewDeviceTagSensor check', function () {
     expect(alarms).to.deep.equal([]);
   });
 
-  it('a new device with a user is not quarantined, and still gets its discovery alarm', async () => {
+  it('a new device with a user is not quarantined and gets no alarm', async () => {
     hostManager.getHostAsync = async () => host('net-a');
     userTags = ['3'];
     await sensor.checkAndExecutePolicy(A, { mac: A }, sensor.newCheck(A));
     expect(tagged).to.deep.equal([]);
     expect(sensor.exempt.has(A)).to.equal(true);
+    expect(alarms).to.deep.equal([]);
+  });
+
+  it('a new device its SSID puts into a group on a quarantine-off network is exempt, not off-network, and gets no alarm', async () => {
+    hostManager.getHostAsync = async () => host('net-b');
+    hostTool.getWirelessDeviceTagCandidate = async () => '5';
+    try {
+      await sensor.checkAndExecutePolicy(A, { mac: A }, sensor.newCheck(A));
+    } finally {
+      hostTool.getWirelessDeviceTagCandidate = async () => null;
+    }
+    expect(tagged).to.deep.equal([]);
+    expect(sensor.exempt.has(A)).to.equal(true);
+    expect(sensor.undecided.has(A)).to.equal(false);
+    expect(stored.has(A)).to.equal(false);
+    expect(alarms).to.deep.equal([]);
+  });
+
+  it('a new device on an SSID without a group still gets its alarm', async () => {
+    hostManager.getHostAsync = async () => host('net-b');
+    hostTool.getWirelessDeviceTagCandidate = async () => 'null';
+    try {
+      await sensor.checkAndExecutePolicy(A, { mac: A }, sensor.newCheck(A));
+    } finally {
+      hostTool.getWirelessDeviceTagCandidate = async () => null;
+    }
+    expect(sensor.undecided.get(A)).to.equal('net-b,');
     expect(alarms).to.have.length(1);
-    expect(alarms[0]['p.quarantine']).to.equal(0);
   });
 
   it('a check cancelled while it waited puts the device in no group', async () => {

@@ -36,7 +36,6 @@ const { getPreferredBName } = require('../util/util.js')
 const _ = require('lodash');
 const Constants = require('../net2/Constants.js');
 const TagManager = require('../net2/TagManager.js');
-const delay = require('../util/util.js').delay;
 const HostTool = require('../net2/HostTool.js');
 const hostTool = new HostTool();
 const era = require('../event/EventRequestApi.js');
@@ -178,6 +177,8 @@ class NewDeviceTagSensor extends Sensor {
 
       const isFWAP = this.isFirewallaAP(hostObj);
       let isQuarantine = 0
+      // joins a group or user by its SSID, personal key or RADIUS credential: no alarm, no quarantine
+      let assigned = false
 
       if (!isFWAP && !policy && intf) {
         // first seen on a quarantine-off network: off-network, checked again on a quarantine-on one
@@ -186,15 +187,13 @@ class NewDeviceTagSensor extends Sensor {
           await this.setUndecided(mac, entry);
       }
 
-      if (!isFWAP && policy) {
-        const ssidPSKTags = await TagManager.getPolicyTags("ssidPSK");
+      if (!isFWAP) {
+        const { tags, userTags, candidate: tagCandidate, assigned: joined } = await hostTool.getAssignedGroups(hostObj);
+        assigned = joined;
+        // the group or user is the user's decision, as one given while off-network
+        if (assigned)
+          entry = undefined;
         if (policy) {
-          if (!_.isEmpty(ssidPSKTags))
-            // there is ssid/PSK group mapping configured, hold for a while and see if the device is already assigned to another group.
-            // SSID STA status is updated once every 2 seconds in fwapc in the first 10 minutes after a wireless STA is connected. So, 10 seconds should be enough.
-            await delay(10000);
-          const tags = await hostObj.getTags();
-          const userTags = await hostObj.getTags(Constants.TAG_TYPE_USER);
           if (!_.isEmpty(tags) || !_.isEmpty(userTags)) {
             log.warn(`Device ${mac} is already added to another group or user, new device tag will not be enforced`, tags, userTags);
             policy = null;
@@ -202,7 +201,6 @@ class NewDeviceTagSensor extends Sensor {
             if (this.hasQuarantineGroup(tags))
               await this.applyGroup(hostObj, tags);
           } else {
-            const tagCandidate = await hostTool.getWirelessDeviceTagCandidate(mac);
             if (!_.isEmpty(tagCandidate)) {
               if (tagCandidate !== "null") {
                 log.warn(`Device ${mac} should be added to group ${tagCandidate}, new device tag will not be enforced`);
@@ -246,7 +244,7 @@ class NewDeviceTagSensor extends Sensor {
         }
       }
       // a device the box already reported gets another alarm only when it is quarantined now
-      if (fc.isFeatureOn(ALARM_FEATURE_KEY) && (!move || isQuarantine)) {
+      if (fc.isFeatureOn(ALARM_FEATURE_KEY) && !assigned && (!move || isQuarantine)) {
         const name = getPreferredBName(host) || "Unknown"
         const alarm = new Alarm.NewDeviceAlarm(new Date() / 1000,
           name,

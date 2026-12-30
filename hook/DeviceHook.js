@@ -718,6 +718,30 @@ class DeviceHook extends Hook {
     return false; // by default return false, a conservative fallback
   }
 
+  // as NewDeviceTagSensor does with quarantine on: none for a device that joins a group or user by
+  // its SSID, personal key or RADIUS credential
+  async createNewDeviceAlarm(host, name) {
+    const hostObj = await new HostManager().getHostAsync(host.mac);
+    if (hostObj && (await hostTool.getAssignedGroups(hostObj)).assigned) {
+      log.info(`No new device alarm for ${host.mac}, it joined a group or user`);
+      return;
+    }
+    const Alarm = require('../alarm/Alarm.js');
+    const AM2 = require('../alarm/AlarmManager2.js');
+    const am2 = new AM2();
+    const alarm = new Alarm.NewDeviceAlarm(new Date() / 1000,
+      name,
+      {
+        "p.device.id": name,
+        "p.device.name": name,
+        "p.device.ip": host.ipv4Addr || this.getFirstIPv6(host),
+        "p.device.mac": host.mac,
+        "p.device.vendor": host.macVendor,
+        "p.intf.id": host.intf ? host.intf : ""
+      });
+    am2.enqueueAlarm(alarm);
+  }
+
   async createAlarm(host, type = 'new_device') {
     // check if specific alarm type is enabled or not
     if (!fc.isFeatureOn(type)) {
@@ -744,17 +768,10 @@ class DeviceHook extends Hook {
           return
         }
 
-        alarm = new Alarm.NewDeviceAlarm(new Date() / 1000,
-          name,
-          {
-            "p.device.id": name,
-            "p.device.name": name,
-            "p.device.ip": host.ipv4Addr || this.getFirstIPv6(host),
-            "p.device.mac": host.mac,
-            "p.device.vendor": host.macVendor,
-            "p.intf.id": host.intf ? host.intf : ""
-          });
-        am2.enqueueAlarm(alarm);
+        // not awaited: the check waits for the SSID status, and Device:Create is published after this
+        this.createNewDeviceAlarm(host, name).catch((err) => {
+          log.error(`Failed to create new device alarm for ${host.mac}`, err.message);
+        });
         break;
       case "device_online":
         alarm = new Alarm.DeviceBackOnlineAlarm(new Date() / 1000,
