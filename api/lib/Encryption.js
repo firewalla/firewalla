@@ -14,6 +14,8 @@
  */
 'use strict';
 
+const crypto = require('crypto');
+
 const CloudWrapper = require('../lib/CloudWrapper');
 const cloudWrapper = new CloudWrapper();
 
@@ -66,7 +68,10 @@ module.exports = class {
       log.debug(req.id, 'Message decrypted')
       next();
     }).catch((err) => {
-      res.status(412).json({"error" : err});
+      const delay = crypto.randomInt(1000, 3000);
+      setTimeout(() => {
+        res.status(412).json({"error" : err});
+      }, delay);
     });
   }
 
