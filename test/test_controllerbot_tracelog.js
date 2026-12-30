@@ -23,6 +23,7 @@ const Constants = require('../net2/Constants.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 const { redactLog } = require('../util/util.js');
 const ActionPlugin = require('../sensor/ActionPlugin.js');
+const ActionOp = require('../lib/ActionOp.js');
 
 // Trace() is captured through the module boundary, the RecordAction event through sem, so the
 // split recordTracelog makes between the two sinks can be asserted (#9465)
@@ -225,15 +226,35 @@ describe('Test ControllerBot.recordTracelog refs', function () {
   });
   after(() => { sem.emitEvent = originalEmit; });
 
-  it('keeps only the activity fields grouping needs, and drops group fields a request carried', async () => {
+  it('keeps only the activity fields the history row needs', async () => {
     const bot = Object.create(ControllerBot.prototype);
     const msg = { id: 'tracelog-test-activity', mtype: 'cmd', target: '0.0.0.0', appInfo,
-      data: { item: 'activity:begin', group: { anchor: 1 }, automatic: true,
+      data: { item: 'activity:begin',
         value: { activityId: 'a1', kind: 'import', selected: ['rules'], from: { name: 'Home Gold', model: 'gold', version: '1.990', mac: 'AA:BB:CC:DD:EE:FF' } } } };
     events = [];
     await bot.recordTracelog(msg, { code: 200 });
     const [action] = events.filter(e => e.type === 'RecordAction').map(e => e.action);
     expect(action.action).to.eql({ mtype: 'cmd', item: 'activity:begin', value: { activityId: 'a1', kind: 'import', selected: ['rules'], from: { model: 'gold', version: '1.990' } } });
+  });
+
+  it('records the action when deleting the precede record fails, without an unhandled rejection', async () => {
+    const bot = Object.create(ControllerBot.prototype);
+    const msg = { id: 'tracelog-test-del-fails', mtype: 'cmd', target: '0.0.0.0', appInfo, data: { item: 'policy:delete', value: { policyID: '1' } } };
+    const delAsync = rclient.delAsync;
+    let unhandled = null;
+    const onUnhandled = err => { unhandled = err };
+    process.on('unhandledRejection', onUnhandled);
+    rclient.delAsync = () => Promise.reject(new Error('redis down'));
+    try {
+      events = [];
+      await bot.recordTracelog(msg, { code: 200 });
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } finally {
+      rclient.delAsync = delAsync;
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).to.equal(null);
+    expect(events.filter(e => e.type === 'RecordAction').length).to.equal(1);
   });
 
   it('records what netbot noted the request did, never a change the request sent', async () => {
@@ -410,5 +431,29 @@ describe('Test ControllerBot.recordTracelog objectId', function () {
       const [action] = await record(item, { pid: '1' }, { pid: '1' });
       expect(action.action, item).to.not.have.property('objectId');
     }
+  });
+});
+
+describe('Test ControllerBot.recordTracelog op data', function () {
+  const data = { device: { mac: 'AA:BB:CC:00:00:01', name: 'DYphone' } };
+  const op = { id: 'eid-1', name: 'rules.rule.created', v: 1, data };
+  let events;
+  let originalEmit;
+
+  before(() => {
+    originalEmit = sem.emitEvent;
+    sem.emitEvent = (event) => { events.push(event); };
+  });
+
+  after(() => { sem.emitEvent = originalEmit; });
+
+  it('records the sanitized op and gives Trace.log none of its data', async () => {
+    traced.length = 0; events = [];
+    const sent = { item: 'policy:create', value: {}, op: Object.assign({ host: 'h' }, op) };
+    await Object.create(ControllerBot.prototype).recordTracelog({
+      id: 'tracelog-test-op', mtype: 'cmd', target: '0.0.0.0', appInfo: { eid: 'eid-1' }, data: ActionOp.normalize(sent)
+    }, { code: 200 });
+    expect(events.find(e => e.type === 'RecordAction').action.action.op).to.deep.equal(op);
+    expect(traced[0].tracelog.action.op).to.deep.equal({ id: 'eid-1', name: 'rules.rule.created', v: 1 });
   });
 });

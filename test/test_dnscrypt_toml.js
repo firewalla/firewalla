@@ -55,6 +55,7 @@ function loadDnscrypt(redisValues) {
       getFirewallaHome: () => HOME,
       getRuntimeInfoFolder: () => RUNTIME,
     },
+    '../../util/DNSUpstreamHealthCheck.js': { createCacheFlusher: () => async () => {} },
     '../../util/util.js': { fileRemove: async () => {} },
     '../../util/redis_manager': { getRedisClient: () => makeRedis(redisValues || {}) },
     'child-process-promise': {
