@@ -17,6 +17,7 @@ const log = require('../../net2/logger.js')(__filename);
 
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 const Constants = require('../../net2/Constants.js');
+const ActionOpData = require('../../lib/ActionOpData.js');
 const fc = require('../../net2/config.js');
 
 class EptCloudExtension {
@@ -77,7 +78,7 @@ class EptCloudExtension {
           ts: Date.now() / 1000
         };
         await gs.enqueueOpToMsp(msg).catch((err) => {
-          log.error("Failed to enqueue op to msp", err);
+          log.error("Failed to enqueue op to msp", ActionOpData.errText(err));
         });
       }
 

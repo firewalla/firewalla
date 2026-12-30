@@ -18,10 +18,14 @@
 const log = require('./logger.js')(__filename);
 const ipsetControl = require('../control/IpsetControl.js');
 const { exec, execFile } = require('child-process-promise');
+const { spawn } = require('child_process');
+const readline = require('readline');
 const f = require('./Firewalla.js');
 const _ = require('lodash');
 
 const REGEX_SETNAME = /^[A-Za-z0-9_][A-Za-z0-9_:/+-]{0,30}$/;
+const MAX_CACHED_MEMBERS = 200;
+const STDOUT = 1, STDERR = 2;
 
 // without setName, read all sets and always returns an array
 // with setName, read one set and returns either an object or null
@@ -50,28 +54,81 @@ async function read(setName, metaOnly = false) {
   }
 }
 
+// runs ipset and passes one of its output streams to onLine line by line, so there is no limit on its size.
+// the errors have no `code`, because netbot replies to the app with err.code when there is one
+function runIpset(arg, timeout, output, onLine, input = '') {
+  return new Promise((resolve, reject) => {
+    // a failed spawn emits both `error` and `close`
+    const fail = _.once(reason => {
+      log.error(`ipset ${arg} failed:`, reason);
+      reject(new Error(`ipset ${arg} failed: ${reason}`));
+    });
+    const stdio = ['pipe', 'ignore', 'ignore'];
+    stdio[output] = 'pipe';
+    const child = spawn('sudo', ['timeout', timeout, 'ipset', arg], { stdio });
+    child.on('error', err => fail(err.message));
+    // ipset may exit before it has read all the input, the exit code tells about that
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+    readline.createInterface({ input: child.stdio[output] }).on('line', onLine);
+    // unlike `exit`, `close` comes after the whole output has been read
+    child.on('close', (code, signal) => code === 0 ? resolve() : fail(`exit code ${code}, signal ${signal}`));
+  });
+}
+
+// returns { sets, largeSets }: sets maps the name of a set to its members, largeSets has
+// { name, type, family } of the sets with too many members to keep, use batchTest() on those
 async function readAllIpsets() {
-  const jsonResult = await read()
-  const result = {};
-  for (const set of jsonResult) {
-    const name = set.name;
-    const elements = [];
-    if (set.members && set.members.member) {
-      if (_.isArray(set.members.member)) {
-        for (const member of set.members.member) {
-          if (member.elem)
-            elements.push(member.elem);
-        }
-      } else {
-        if (_.isObject(set.members.member)) {
-          if (set.members.member.elem)
-            elements.push(set.members.member.elem);
+  const sets = {};
+  const largeSets = [];
+  let set = null;
+  let inMembers = false;
+  await runIpset('list', '120s', STDOUT, line => {
+    if (inMembers) {
+      if (!line)
+        inMembers = false;
+      else if (sets[set.name]) {
+        // options, such as a comment, follow the member. A plain substring would keep the whole output in memory
+        sets[set.name].push(Buffer.from(line.split(' ', 1)[0]).toString());
+        if (sets[set.name].length > MAX_CACHED_MEMBERS) {
+          delete sets[set.name];
+          largeSets.push(set);
         }
       }
+    } else if (line.startsWith('Name: ')) {
+      set = { name: line.substring(6) };
+      sets[set.name] = [];
+    } else if (line.startsWith('Type: '))
+      set.type = line.substring(6);
+    else if (line.startsWith('Header: '))
+      set.family = _.get(line.match(/\bfamily (inet6?)\b/), 1);
+    else if (line === 'Members:')
+      inMembers = true;
+  });
+  log.verbose(`Read ${Object.keys(sets).length} ipsets with members, ${largeSets.length} large ones without`);
+  return { sets, largeSets };
+}
+
+// tests is an array of { set, entry }, returns an array of booleans in the same order
+async function batchTest(tests) {
+  const results = [];
+  let unexpected = null;
+  // ipset exits with 0 whatever the results are, they are only in stderr, one line for each test
+  await runIpset('-', '10s', STDERR, line => {
+    if (line.includes(' is in set '))
+      results.push(true);
+    else if (line.includes(' is NOT in set ') || line.includes('The set with the given name does not exist'))
+      results.push(false);
+    else if (!unexpected) {
+      unexpected = line;
+      log.error('Unexpected output of ipset test:', line);
     }
-    result[name] = elements;
+  }, tests.map(({ set, entry }) => `test ${set} ${entry}\n`).join(''));
+  if (results.length !== tests.length) {
+    log.error(`Got ${results.length} results for ${tests.length} ipset tests`);
+    throw new Error(`Got ${results.length} results for ${tests.length} ipset tests`);
   }
-  return result;
+  return results;
 }
 
 async function isReferenced(ipset) {
@@ -215,5 +272,6 @@ module.exports = {
   CONSTANTS,
   REGEX_SETNAME,
   read,
-  readAllIpsets
+  readAllIpsets,
+  batchTest
 }

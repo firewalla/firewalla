@@ -66,7 +66,7 @@ module.exports = class {
       log.debug(req.id, 'Message decrypted')
       next();
     }).catch((err) => {
-      res.status(400).json({"error" : err});
+      res.status(412).json({"error" : err});
     });
   }
 
