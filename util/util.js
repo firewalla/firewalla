@@ -148,11 +148,13 @@ const keysToRedact = new Set(["password", "passwd", "passhash", "psk", "key", "p
   "hmid", "p.device.hmid",
   // account and MSP operator emails, a log line has no use for them
   "email",
+  // short license id, the pairing key is built from it
+  "SUUID",
   // IPsec client PKCS#12 bundle, holds the client private key
   "client.p12"]);
 const REDACTED = "*** redacted ***";
 // log output keeps only a prefix of these ids; an id used as an object key is not masked
-const keysToMaskId = new Set(["license"]);
+const keysToMaskId = new Set(["license", "UUID", "EID", "LICENSE"]);
 const REDACTED_CHANGED = "*** redacted, changed ***";
 // bounds the walk on huge objects; past it the argument is dropped rather than printed unredacted
 const REDACT_NODE_BUDGET = 10000;

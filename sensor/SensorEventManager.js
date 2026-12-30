@@ -47,6 +47,7 @@
 'use strict';
 
 let log = require('../net2/logger.js')(__filename);
+const ActionOpData = require('../lib/ActionOpData.js');
 
 const EventEmitter = require('events');
 
@@ -132,7 +133,7 @@ class SensorEventManager extends EventEmitter {
       `New Event: ${event.type}${event.message ? ' -- '+event.message : ''}${from ? ' -- from ' + from : ""}`
     )
     // log the object, not a string, so redactLog masks secrets (e.g. RecordAction carries request data)
-    log.debug(event);
+    log.debug(ActionOpData.forLog(event));
 
     log.debug(event.type, "subscribers: ", this.listenerCount(event.type));
     let count = this.listenerCount(event.type);

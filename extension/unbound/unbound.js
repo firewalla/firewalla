@@ -29,6 +29,7 @@ const { fileRemove } = require('../../util/util.js')
 const rclient = require('../../util/redis_manager').getRedisClient();
 
 const { execFile } = require('child-process-promise');
+const { createCacheFlusher } = require('../../util/DNSUpstreamHealthCheck.js');
 
 const configKey = "ext.unbound";
 
@@ -40,6 +41,10 @@ const VPNClient = require('../vpnclient/VPNClient');
 const VirtWanGroup = require('../../net2/VirtWanGroup.js');
 const Constants = require('../../net2/Constants.js');
 const UNBOUND_FWMARK_KEY = "unbound:markkey";
+// remote-control in unbound.template.conf, no certificate
+const flushUnboundCache = createCacheFlusher({
+  connect: { host: Constants.LOCALHOST, port: 9053 }, prefix: 'UBCT1 ', skipCode: 'ECONNREFUSED', label: 'unbound'
+});
 
 class Unbound {
   constructor() {
@@ -58,6 +63,12 @@ class Unbound {
 
   getLocalServer() {
     return `127.0.0.1#${this.config.localPort || 8953}`;
+  }
+
+  // Drops names from unbound's cache, see createCacheFlusher. With serve-expired
+  // on, a cached probe name keeps being answered after the upstream is gone.
+  async flushCache(names) {
+    return flushUnboundCache(names);
   }
 
   getDefaultConfig() {
