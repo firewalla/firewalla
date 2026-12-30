@@ -16,15 +16,21 @@
 
 const log = require('../net2/logger.js')(__filename);
 const _ = require('lodash');
+const ActionOpData = require('../lib/ActionOpData.js');
 const { difference, redactLog, redactPair, requestRefIds, getPreferredName, alarmRef } = require('../util/util.js');
 const extensionManager = require('../sensor/ExtensionManager.js');
 const Sensor = require('./Sensor.js').Sensor;
 const key = "action:history";
 const rclient = require('../util/redis_manager').getRedisClient();
 const sem = require('./SensorEventManager.js').getInstance();
-const ActionGrouper = require('../lib/ActionGrouper.js');
+const ActionHistoryOps = require('../lib/ActionHistoryOps.js');
 
 const DEFAULT_RECENT = 24 * 3600; // seconds
+// rows one op query reads at most: a few per entry asked for, an op of a long flow has more
+const OP_ROWS_PER_ENTRY = 4;
+const MIN_OP_ROWS = 200;
+const MAX_OP_ROWS = 2000;
+const MAX_OPID_ROWS = 5000; // one op's rows and SPAN_SEC around them
 
 
 // action.autoTriggered
@@ -60,7 +66,7 @@ class ActionPlugin extends Sensor {
         const ts = Date.now() / 1000;
         await this.recordAction(Object.assign({ ts, target }, action));
       } catch (e) {
-        log.warn('Record action error', e);
+        log.warn('Record action error', ActionOpData.errText(e));
       }
     })
   }
@@ -68,7 +74,7 @@ class ActionPlugin extends Sensor {
   async getActionHistory(options = {}) {
     try {
       log.info("get action history options", options);
-      let { ts, count, ets, target, item, mtype, items, platform, reverse, recent } = options;
+      let { ts, count, ets, target, item, mtype, items, platform, reverse, recent, op, opid } = options;
       const now = Date.now() / 1000;
       // a caller that names a bound (MSP sync starts from ts 0) keeps its range as before; recent narrows it,
       // and a call with no bound gets the last 24 hours
@@ -77,6 +83,18 @@ class ActionPlugin extends Sensor {
       if (!count) count = 200;
       if (Number(recent) > 0) ts = Math.max(Number(ts) || 0, now - Number(recent));
       else if (!bounded) ts = now - DEFAULT_RECENT;
+      const keep = (i) => {
+        if (hiddenAction(i)) return false; // skip local action
+        if (item) if (!i.action || !i.action.item || i.action.item != item) return false;
+        if (items) if (!i.action || !i.action.item || !items.includes(i.action.item)) return false;
+        if (target) if (!i.target || i.target != target) return false;
+        if (mtype) if ((_.get(i, 'action.mtype') || i.mtype) != mtype) return false;
+        if (platform) return matchPlatform(i, platform);
+        return true
+      };
+      // the op the App tagged requests with (firecommit#3550): its rows, or one entry per op
+      if (!_.isNil(opid)) return await this.getOpRows(String(opid), options, now, keep);
+      if (op) return await this.getOps({ ts, ets, count, reverse }, now, keep);
       ts = ts ? `(${ts}` : '-inf';
       let results;
       if (reverse) {
@@ -102,15 +120,7 @@ class ActionPlugin extends Sensor {
           if (!obj) return null;
           return obj;
         })
-        .filter(x => !!x).filter(i => {
-          if (hiddenAction(i)) return false; // skip local action
-          if (item) if (!i.action || !i.action.item || i.action.item != item) return false;
-          if (items) if (!i.action || !i.action.item || !items.includes(i.action.item)) return false;
-          if (target) if (!i.target || i.target != target) return false;
-          if (mtype) if ((_.get(i, 'action.mtype') || i.mtype) != mtype) return false;
-          if (platform) return matchPlatform(i, platform);
-          return true
-        });
+        .filter(x => !!x).filter(keep);
 
       const result = {
         count: actionObjects.length,
@@ -119,17 +129,75 @@ class ActionPlugin extends Sensor {
       }
       return result;
     } catch (e) {
-      log.warn('Get action history error', e);
+      log.warn('Get action history error', ActionOpData.errText(e));
       return null;
     }
+  }
+
+  // one entry per op whose newest row is in (ts, ets]. The page's rows are read up to a limit as before, then
+  // SPAN_SEC beyond them both ways for the op's other rows: an op whose newest row is past the page is left to
+  // that page. Three range reads per call, none per row or per op
+  async getOps({ ts, ets, count, reverse }, now, keep) {
+    const span = ActionHistoryOps.SPAN_SEC;
+    const lo = Number(ts) || -Infinity;
+    const hi = Number.isFinite(Number(ets)) ? Number(ets) : now;
+    const n = Math.max(1, Math.floor(Number(count)) || 1);
+    const limit = Math.min(MAX_OP_ROWS, Math.max(MIN_OP_ROWS, n * OP_ROWS_PER_ENTRY));
+    const from = lo === -Infinity ? '-inf' : `(${lo}`;
+    const results = (reverse ? await rclient.zrevrangebyscoreAsync(key, hi, from, "WITHSCORES", "LIMIT", 0, limit)
+      : await rclient.zrangebyscoreAsync(key, from, hi, "WITHSCORES", "LIMIT", 0, limit)) || [];
+    const truncated = results.length / 2 >= limit;
+    const edge = results.length ? Number(results[results.length - 1]) : null;
+    const { low, high } = ActionHistoryOps.pageBounds({ lo, hi, reverse, truncated, edge });
+    // nearest first, so a busy window drops the far end. Above shows which ops end past the page, they are left to
+    // it: up to MAX_OP_ROWS rows. Below finds the older rows of the page's ops: up to the page read's limit, an op
+    // there may show fewer rows, never another op's. The page read has the row at a cut edge, not the one at lo.
+    // An op can still come on two pages, with part of its rows each time, when more than MAX_OP_ROWS rows lie
+    // above the page before its newest row, or when its rows are more than SPAN_SEC apart
+    const [above, below] = await Promise.all([
+      rclient.zrangebyscoreAsync(key, `(${high}`, high + span, "LIMIT", 0, MAX_OP_ROWS),
+      low === -Infinity ? [] : rclient.zrevrangebyscoreAsync(key, truncated && reverse ? `(${low}` : low, low - span, "LIMIT", 0, limit),
+    ]);
+    // a row with no op in its text has none to show, it is not parsed
+    const rows = results.filter((x, i) => i % 2 == 0).concat(above || [], below || []).filter(str => str.includes('"op":'))
+      .map(str => this.stringToJSON(str)).filter(x => !!x).filter(keep);
+    const { entries, nextTs } = ActionHistoryOps.page(rows, { low, high, count: n, reverse, truncated });
+    return { count: entries.length, actions: entries, nextTs, opCollapsed: true };
+  }
+
+  // the rows of one op, oldest first, never the whole history. An op is its id and name, as in the collapsed
+  // entries: the name is that of the oldest named row read. The App sends the entry's firstTs and lastTs as ts
+  // and ets: exactly that range is read, so rows before the op cannot use up the limit. Given less, the read goes
+  // SPAN_SEC beyond what it has. A range of more than MAX_OPID_ROWS rows is cut: nextTs is then the ts of the last
+  // row read, to send as ts with the same ets (inclusive, so that row is read again), else null
+  async getOpRows(opid, options, now, keep) {
+    const given = (v) => Number.isFinite(Number(v)) && Number(v) > 0;
+    let min, max;
+    if (given(options.ts) && given(options.ets)) {
+      min = Math.min(Number(options.ts), Number(options.ets));
+      max = Math.max(Number(options.ts), Number(options.ets));
+    } else {
+      const span = ActionHistoryOps.SPAN_SEC;
+      const hi = given(options.ets) ? Number(options.ets) : now;
+      const lo = given(options.ts) ? Math.min(Number(options.ts), hi) : hi;
+      min = lo - span;
+      max = hi + span;
+    }
+    const results = await rclient.zrangebyscoreAsync(key, min, max, "WITHSCORES", "LIMIT", 0, MAX_OPID_ROWS) || [];
+    const nextTs = results.length / 2 >= MAX_OPID_ROWS ? Number(results[results.length - 1]) : null;
+    const actions = results.filter((str, i) => i % 2 == 0 && str.includes(JSON.stringify(opid))).map(str => this.stringToJSON(str)).filter(x => !!x)
+      .filter(r => _.get(r, 'action.op.id') === opid).filter(keep);
+    const nameOf = (r) => _.get(r, 'action.op.name') || '';
+    const name = actions.map(nameOf).find(Boolean) || '';
+    const own = actions.filter(r => nameOf(r) === name);
+    return { count: own.length, actions: own, nextTs };
   }
 
   async recordAction(action) {
     if (_.get(action, 'appInfo.operator.id') === 'bg_job') return; // skip bg_job action
     // every record gets its own millisecond: get actionHistory pages on ts, records sharing one fall between pages
     if (!this.lastTsLoaded) this.lastTsLoaded = rclient.zrevrangeAsync(key, 0, 0, 'WITHSCORES').then(r => Number(r && r[1]) || 0).catch(() => 0);
-    if (!this.grouperLoaded) this.grouperLoaded = this.loadGrouper();
-    const [loadedTs] = await Promise.all([this.lastTsLoaded, this.grouperLoaded]);
+    const loadedTs = await this.lastTsLoaded;
     const lastTs = Math.max(loadedTs, this.lastTs || 0);
     // no await from here to the claim, concurrent saves each get their own
     let ts = Number(action.ts);
@@ -149,23 +217,8 @@ class ActionPlugin extends Sensor {
         : difference(_.pick(newValue, keys), _.pick(action.origin, keys));
       if (diff.length) action.diff = diff;
     }
-    // rows are grouped in ts order, before the first await after the ts is claimed
-    try { this.grouper.group(action) } catch (err) { log.warn('Failed to group action', action.id, err.message) }
-
     await this.addRefs([action]).catch(err => log.warn('Failed to read objects of action', action.id, err.message));
     await rclient.zaddAsync(key, ts, JSON.stringify(this.redactRecord(action)))
-  }
-
-  // the groups still open when FireApi starts are rebuilt from the rows saved before
-  async loadGrouper() {
-    this.grouper = new ActionGrouper();
-    try {
-      const since = Date.now() / 1000 - this.grouper.lookbackSec();
-      const rows = await rclient.zrangebyscoreAsync(key, since, '+inf', 'LIMIT', 0, 5000);
-      this.grouper.load(rows.map(r => this.stringToJSON(r)).filter(Boolean));
-    } catch (err) {
-      log.warn('Failed to load recent actions for grouping', err.message);
-    }
   }
 
   // secrets masked only after the diff is taken, before and after together so a changed one still shows as changed
