@@ -240,10 +240,10 @@ class FreeRadiusSensor extends Sensor {
     return null;
   }
 
-  // a DC name becomes its IPv4 address through the box's own DNS; the container only takes addresses
+  // a DC name becomes its IPv4 address through the box's own DNS, or a forward rule of its domain; the container only takes addresses
   async _adResolveDc(dc) {
     if (require('net').isIP(dc)) return dc;
-    const lookup = require('dns').promises.lookup(dc, { family: 4 }).then((r) => r.address).catch(() => null);
+    const lookup = require('../net2/DomainForward.js').lookup4(dc).catch(() => null);
     return Promise.race([lookup, new Promise((resolve) => setTimeout(() => resolve(null), 5000))]);
   }
 
