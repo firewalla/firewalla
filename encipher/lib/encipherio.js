@@ -926,9 +926,42 @@ let legoEptCloud = class {
       return dec;
     }
     const decipher = crypto.createDecipheriv(this.cryptoalgorithem, bkey, this._normalizeIV(env.iv));
-    let dec = decipher.update(env.ct, 'base64', 'utf8');
-    dec += decipher.final('utf8');
-    return dec;
+    // Validate and strip PKCS#7 padding ourselves in constant time. OpenSSL's
+    // auto-padding throws "bad decrypt" on a bad pad, which runs on a measurable,
+    // different path from a valid pad and leaks padding validity through timing
+    // even when every failure already maps to one HTTP status code.
+    decipher.setAutoPadding(false);
+    const raw = Buffer.concat([
+      decipher.update(Buffer.from(env.ct, 'base64')),
+      decipher.final(),
+    ]);
+    return this._pkcs7Unpad(raw).toString('utf8');
+  }
+
+  // Constant-time PKCS#7 padding validation and removal. Always runs a fixed
+  // 16-byte scan with no early exit, and folds the 1..16 length gate into the same
+  // accumulator so valid and invalid padding perform the same amount of work.
+  _pkcs7Unpad(buf) {
+    const n = buf.length;
+    if (n === 0 || (n & 0x0f) !== 0) {
+      throw new Error('decrypt_error');
+    }
+
+    const pad = buf[n - 1];
+    let bad = 0;
+    for (let i = 0; i < 16; i++) {
+      const inPad = ((i - pad) >> 31) & 0xff; // 0xff while i < pad, else 0x00
+      bad |= (buf[n - 1 - i] ^ pad) & inPad;
+    }
+    // Arithmetic shift folds the range gate into `bad` without a data-dependent
+    // branch: (pad - 1) >> 8 is -1 when pad < 1, (16 - pad) >> 8 is -1 when pad > 16.
+    bad |= (pad - 1) >> 8;
+    bad |= (16 - pad) >> 8;
+
+    if (bad !== 0) {
+      throw new Error('decrypt_error');
+    }
+    return buf.subarray(0, n - pad);
   }
 
   // Encrypt with AES-256-GCM into a { alg:"gcm", iv, message, tag } envelope.
