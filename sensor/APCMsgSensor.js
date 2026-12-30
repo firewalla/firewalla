@@ -62,6 +62,8 @@ class APCMsgSensor extends Sensor {
     this.ssidGroupMap = {};
     this.ssidVlanGroupMap = {};
     this.wpaEntSSIDs = [];
+    this.macAuthSSIDs = [];
+    this.loadedSSIDs = [];
     this.enforcedRules = {};
     this.policyInitialized = false;
     sl.initSingleSensor("ACLAuditLogPlugin").then((r) => {this.aclAuditLogPlugin = r}).catch((err) => {
@@ -346,7 +348,6 @@ class APCMsgSensor extends Sensor {
       });
       if (_.isEmpty(ssidStatus))
         return;
-
       const tags = await TagManager.getPolicyTags("ssidPSK");
       const ssidVlanGroupMap = {};
       const ssidGroupMap = {};
@@ -372,7 +373,12 @@ class APCMsgSensor extends Sensor {
       const assets = _.get(config, "assets");
       const templates = _.get(config, "assets_template");
       const ssidProfiles = _.get(config, "profile");
-      this.wpaEntSSIDs = Object.entries(ssidProfiles).filter(item => item[1].encryption === "wpa2" || item[1].wpa3 === true).map(item => item[0]);
+      this._loadSSIDAuthModes(ssidProfiles);
+      // the hidden ssid an OWE transition station authenticated on, only needed for RADIUS lookups
+      const staStatus = _.isEmpty(this.macAuthSSIDs) ? null : await fwapc.getAllSTAStatus(true).catch((err) => {
+        log.warn(`Failed to get STA status from fwapc`, err.message);
+        return null;
+      });
 
       for (const uid of Object.keys(assets)) {
         const templateId = _.get(assets, [uid, "templateId"]);
@@ -408,16 +414,17 @@ class APCMsgSensor extends Sensor {
         for (const key of Object.keys(status)) {
           if (!_.isArray(status[key]))
             continue;
-          if (key === "phy") { // STA MACs that do not belong to a PSK group
-            for (const mac of status[key])
-              await this.updateHostSSID(mac.toUpperCase(), uuid, ssidGroupMap[uuid] && ssidGroupMap[uuid].getUniqueId(), ssid);
-          } else {
-            if (key.startsWith("vlan:")) { // STA MACs that belong to a PSK group
-              const vid = key.substring("vlan:".length);
-              const ssidVlanId = `${uuid}::${vid}`;
-              for (const mac of status[key])
-                await this.updateHostSSID(mac.toUpperCase(), uuid, ssidVlanGroupMap[ssidVlanId] && ssidVlanGroupMap[ssidVlanId].getUniqueId(), ssid, vid);
-            }
+          let vid = null; // "phy": STA MACs without a dynamic vlan
+          if (key.startsWith("vlan:"))
+            vid = key.substring("vlan:".length);
+          else if (key !== "phy")
+            continue;
+          for (const mac of status[key]) {
+            const upperMac = mac.toUpperCase();
+            const sta = _.get(staStatus, upperMac);
+            // older fwapc reports the hidden ssid as ssid; null when unknown
+            const radiusSSID = sta ? sta.innerSsid || sta.ssid : null;
+            await this.updateStationGroup(upperMac, uuid, ssid, vid, radiusSSID);
           }
         }
       }
@@ -459,10 +466,6 @@ class APCMsgSensor extends Sensor {
     await lock.acquire(LOCK_SSID_UPDATE, async () => {
       if (msg.action === "join") {
         const uuid = msg.id;
-        const dvlanId = _.get(msg, ["station", "dvlanVlanId"]);
-        // map to a group of a microsegment first
-        const tag = this.ssidVlanGroupMap[`${uuid}::${dvlanId}`]
-        let groupId = tag && tag.getUniqueId();
         if (!uuid)
           return;
         const mac = _.get(msg, ["station", "macAddr"]);
@@ -473,17 +476,53 @@ class APCMsgSensor extends Sensor {
           log.debug(`mac ${mac} ssid ${ssid} profile ${uuid} is in wpa2 or wpa3 enterprise mode, skip updating host ssid`);
           return;
         }
-        // map to a group of a default segment if sta does not belong to a dynamic vlan
-        if (!groupId && !dvlanId)
-          groupId = this.ssidGroupMap[uuid] && this.ssidGroupMap[uuid].getUniqueId();
-        await this.updateHostSSID(mac, uuid, groupId, ssid, dvlanId);
+        // whether a profile uses MAC auth is unknown until loaded, the next refresh assigns its group
+        if (!this.loadedSSIDs.includes(uuid)) {
+          log.debug(`mac ${mac} ssid ${ssid} profile ${uuid} is not loaded yet, skip updating host ssid`);
+          return;
+        }
+        await this.updateStationGroup(mac.toUpperCase(), uuid, ssid, _.get(msg, ["station", "dvlanVlanId"]),
+          _.get(msg, ["station", "innerSsid"]) || ssid);
       }
     }).catch((err) => {
       log.error(`Failed to process STA update message: ${msg}`, err.message);
     });
   }
 
-  async updateHostSSID(mac, uuid, groupId, ssid, dvlanId = null) {
+  _loadSSIDAuthModes(ssidProfiles) {
+    const profiles = Object.entries(ssidProfiles);
+    this.wpaEntSSIDs = profiles.filter(item => item[1].encryption === "wpa2" || item[1].wpa3 === true).map(item => item[0]);
+    this.macAuthSSIDs = profiles.filter(item => _.get(item[1], ["radius", "macAuth"]) === true).map(item => item[0]);
+    this.loadedSSIDs = profiles.map(item => item[0]);
+  }
+
+  // group of a station on a psk ssid, for both joins and the periodic refresh:
+  // its PPSK wifi vlan's group, else on a MAC auth ssid the RADIUS group, else without a vlan the ssid default group.
+  // radiusSSID: the ssid the station authenticated on, the hidden one of an OWE transition profile, null if unknown
+  async updateStationGroup(mac, uuid, ssid, dvlanId, radiusSSID) {
+    const vlanTag = dvlanId && this.ssidVlanGroupMap[`${uuid}::${dvlanId}`];
+    if (vlanTag) {
+      await this.updateHostSSID(mac, uuid, vlanTag.getUniqueId(), ssid, dvlanId);
+      return;
+    }
+    const fallback = () => {
+      const defaultTag = !dvlanId && this.ssidGroupMap[uuid];
+      return this.updateHostSSID(mac, uuid, defaultTag && defaultTag.getUniqueId(), ssid, dvlanId);
+    };
+    const radius = this.macAuthSSIDs.includes(uuid) && sl.getSensor("FreeRadiusSensor");
+    if (!radius) {
+      await fallback();
+      return;
+    }
+    // without the ssid it authenticated on its RADIUS group can't be checked, keep it this round
+    if (!radiusSSID)
+      return;
+    if (await radius.applyStationGroup(mac, radiusSSID, dvlanId, fallback))
+      await this.updateHostSSID(mac, uuid, null, ssid, null, true);
+  }
+
+  // keepGroup: only record the wifi join, the group is RADIUS's
+  async updateHostSSID(mac, uuid, groupId, ssid, dvlanId = null, keepGroup = false) {
     const host = await hostManager.getHostAsync(mac.toUpperCase());
     if (!host) {
       log.warn(`Unknown mac address ${mac}`);
@@ -492,6 +531,8 @@ class APCMsgSensor extends Sensor {
     // Record in memory the last time this device was seen on a wireless network.
     // BroDetect reads this to determine if a device is currently wireless.
     if (host) host.setLastSeenOnWifi(Date.now());
+    if (keepGroup)
+      return;
     /* uncomment this if there is ssid based management in future releases
     const profile = this.ssidProfiles[uuid];
     if (!profile) {
@@ -528,6 +569,12 @@ class APCMsgSensor extends Sensor {
         await hostTool.setWirelessDeviceTagCandidate(mac.toUpperCase(), String(newTagId));
         if (!_.isEmpty(newTagId)) {
           await hostTool.setWirelessAutoGroup(mac.toUpperCase(), String(newTagId), ssid, options);
+        } else {
+          // otherwise the host, once created, restores the old ssid's group from this cache.
+          // A RADIUS (mab/dot1x) one is applied by FreeRadiusSensor after discovery, joining doesn't void it
+          const cached = await hostTool.getWirelessAutoGroup(mac.toUpperCase());
+          if (cached && !["mab", "dot1x"].includes(cached.auth))
+            await hostTool.resetWirelessAutoGroup(mac.toUpperCase());
         }
       }
       if (_.isEmpty(newTagId) && host) {
@@ -564,7 +611,7 @@ class APCMsgSensor extends Sensor {
       }
       const config = await fwapc.getConfig();
       const ssidProfiles = _.get(config, "profile");
-      this.wpaEntSSIDs = Object.entries(ssidProfiles).filter(item => item[1].encryption === "wpa2" || item[1].wpa3 === true).map(item => item[0]);;
+      this._loadSSIDAuthModes(ssidProfiles);
       const removedProfiles = _.pick(this.ssidProfiles, Object.keys(this.ssidProfiles).filter(ssid => !_.has(ssidProfiles, ssid)));
       for (const uuid of Object.keys(removedProfiles)) {
         const profile = removedProfiles[uuid];
@@ -667,6 +714,15 @@ class APCMsgSensor extends Sensor {
     if (msg.pid) record.pid = msg.pid
     if (msg.action === 'allow' && msg.pid && msg.src && msg.sport && msg.dst && msg.dport && msg.proto) {
       conntrack.setConnEntry(msg.src, msg.sport, msg.dst, msg.dport, msg.proto, Constants.REDIS_HKEY_CONN_APID, msg.pid, 600);
+    }
+    // flag blocked UDP flows the same way as the box's own audit path, so BroDetect suppresses
+    // them too. Key off msg.action, not record.ac, since isolation blocks get reclassified below.
+    // bpidts lets BroDetect age the marker off its own write time rather than the hash's TTL.
+    if (msg.action === 'block' && msg.proto === 'udp' && msg.src && msg.sport && msg.dst && msg.dport) {
+      conntrack.setConnEntries(msg.src, msg.sport, msg.dst, msg.dport, msg.proto, {
+        [Constants.REDIS_HKEY_CONN_BPID]: msg.pid || 0,
+        [Constants.REDIS_HKEY_CONN_BPID_TS]: msg.ts || Date.now() / 1000,
+      }, 600);
     }
     if (msg.proto) record.pr = msg.proto
     if (msg.iso_lvl && msg.action == "block") record.ac = "isolation"
