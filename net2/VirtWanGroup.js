@@ -191,7 +191,10 @@ class VirtWanGroup {
       log.info(`Virtual wan group ${this.uuid} is removed, skip refreshing its routing table`);
       return;
     }
-    await routing.flushRoutingTable(this._getRTName()).catch((err) => { });
+    // the unreachable defaults stay, so marked traffic can't leak to the WAN while the table is rebuilt;
+    // throw routes go too, a reused table may still hold a deleted VPN client's
+    for (const type of ["unicast", "throw"])
+      await routing.flushRoutingTable(this._getRTName(), null, null, null, type).catch((err) => { });
     // Unreachable default (lowest priority) drops VWG-marked traffic when no member is up. Added regardless of
     // strictVPN so a hard (Static) PBR rule keeps blocking on disconnect instead of leaking to the default WAN.
     await routing.addRouteToTable("default", null, null, this._getRTName(), 65536, 4, "unreachable").catch((err) => { });
