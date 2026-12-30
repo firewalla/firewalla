@@ -58,6 +58,7 @@ module.exports = class {
 
     // decryptRequest parses the { iv, message } envelope once and returns usedIv;
     // a request that carried an iv gets its reply mirrored with a fresh iv.
+    const startTs = Date.now();
     cloudWrapper.getCloud().decryptRequest(gid, message).then(({ decrypted: decryptedMessage, scheme }) => {
       req.reqScheme = scheme;
       decryptedMessage.mtype = decryptedMessage.message.mtype;
@@ -66,10 +67,8 @@ module.exports = class {
       log.debug(req.id, 'Message decrypted')
       next();
     }).catch((err) => {
-      const delay = require('crypto').randomInt(1000, 3000);
-      setTimeout(() => {
-        res.status(412).json({"error" : err});
-      }, delay);
+      const wait = Math.max(0, startTs + 2000 - Date.now());
+      setTimeout(() => res.status(412).json({"error" : err}), wait);
     });
   }
 
