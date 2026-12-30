@@ -496,57 +496,6 @@ class FreeRadius {
     };
   }
 
-  // fallback for old iamge
-  async _rotate(logPath, maxSize = 256 * 1024) {
-    const stats = await fs.statAsync(logPath).catch(() => null);
-    if (stats && stats.size > maxSize) {
-      await execFile("mv", [logPath, `${logPath}.1`]).catch(() => null).catch((e) => {
-        log.warn("Failed to rotate freeradius log,", e.message);
-        return false;
-      });
-    }
-  }
-
-  // fallback for old iamge
-  async _getNodePath() {
-    try {
-      const result = await exec(`sudo -u pi bash -c "source ~/.nvm/nvm.sh && which node"`).then(r => r.stdout.trim());
-      if (result) return result;
-    } catch (err) {
-      log.warn("Cannot get node path via nvm as pi user,", err.message);
-    }
-  }
-
-  // fallback for old iamge
-  async _generateRadiusConfig(options = {}) {
-    log.info("Generating radius config from config scripts...");
-    try {
-      const configPath = `${configDir}/freeradius.js`;
-      if (!await fs.accessAsync(configPath, fs.constants.F_OK).then(() => true).catch(_err => false)) {
-        log.warn("freeradius config scripts not exist");
-        return false;
-      }
-
-      const nodePath = await this._getNodePath();
-      if (!nodePath) {
-        log.warn("Cannot get generate radius config, node binary not found")
-        return "";
-      }
-
-      await this._rotate(`${f.getUserHome()}/logs/freeradius.log`);
-      await this._rotate(`${f.getUserHome()}/.forever/freeradius/service.log`);
-      await exec(`NODE_PATH="${f.getUserHome()}/.node_modules/node_modules" ${nodePath} ${configPath} generate >> ${f.getUserHome()}/logs/freeradius.log 2>&1`).catch((e) => {
-        log.warn("Failed to generate radius config,", e.message);
-        return false;
-      });
-
-      return true;
-    } catch (err) {
-      log.warn("Failed to generate radius config,", err.message);
-      return false;
-    }
-  }
-
   async generateOptions(options = {}) {
     const configPath = `${dockerDir}/config/.env`;
     // remove existing file
@@ -579,17 +528,16 @@ class FreeRadius {
 
       // check if container is up
       if (!await this._isContainerRunning(options)) {
-        log.info("container freeradius-server is not running, fallback to generate radius config from old version");
-        return await this._generateRadiusConfig(options);
+        log.warn("container freeradius-server is not running, cannot generate radius config");
+        return false;
       }
 
       log.info("container freeradius-server is running, generating radius config...");
       return await execFile("sudo", ["docker-compose", "-f", `${dockerDir}/docker-compose.yml`, "exec", "-T", "freeradius", "bash", "-c", "bash /root/freeradius/freeradius.sh generate"])
         .then((r) => { return true })
-        .catch(async (e) => {
+        .catch((e) => {
           log.warn("Failed to generate radius config,", e.message);
-          // fallback to generate config from old version
-          return await this._generateRadiusConfig(options);
+          return false;
         });
     } catch (err) {
       log.warn("Failed to generate radius config,", err.message);

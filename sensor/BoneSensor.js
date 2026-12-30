@@ -384,6 +384,8 @@ class BoneSensor extends Sensor {
     try {
       const result = await Bone.hashsetAsync('features:config')
       if (!_.isEmpty(JSON.stringify(result))) {
+        // every process parses this value when it arrives on config:hashset:updated
+        JSON.parse(result)
         await rclient.setAsync('sys:bone:config:features', result);
         await pclient.publishAsync('config:hashset:updated', result)
         log.info("Hashset config updated successfully");

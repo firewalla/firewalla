@@ -124,7 +124,7 @@ function loadDNSCrypt({ unlinkCalls = [], writeCalls = [], probeHealthy = true, 
   return initPlugin(new DNSCryptPlugin({}), 'doh');
 }
 
-function loadUnbound({ unlinkCalls = [], writeCalls = [], probeHealthy = true, killSwitch = true, featureOn = true } = {}) {
+function loadUnbound({ unlinkCalls = [], writeCalls = [], healthCalls = [], probeHealthy = true, killSwitch = true, featureOn = true } = {}) {
   const UnboundPlugin = proxyquire('../sensor/UnboundPlugin.js', {
     '../net2/logger.js': logger,
     './base/DnsServicePluginBase.js': loadBase({ unlinkCalls, writeCalls, featureOn }),
@@ -136,15 +136,20 @@ function loadUnbound({ unlinkCalls = [], writeCalls = [], probeHealthy = true, k
     'child-process-promise': { exec: async () => ({}) },
     '../util/scheduler': { UpdateJob: class { constructor(fn) { this.fn = fn; } async exec(...args) { return this.fn(...args); } } },
     '../util/DNSUpstreamHealthCheck.js': {
-      probeLocalServer: async () => probeHealthy
-        ? { healthy: true, server: '127.0.0.1#8953', addresses: ['1.1.1.1'] }
-        : { healthy: false, error: 'down', server: '127.0.0.1#8953' }
+      getVerificationDomains: domains => Array.isArray(domains) && domains.length > 0 ? domains : DEFAULT_VERIFICATION_DOMAINS,
+      probeLocalServer: async (host, port, options) => {
+        healthCalls.push({ op: 'probe', domains: options.domains });
+        return probeHealthy
+          ? { healthy: true, server: '127.0.0.1#8953', addresses: ['1.1.1.1'] }
+          : { healthy: false, error: 'down', server: '127.0.0.1#8953' };
+      }
     },
     '../net2/config.js': { isFeatureOn: () => featureOn, disableDynamicFeature: async () => {} },
     '../extension/unbound/unbound': {
       getConfig: async () => ({ killSwitch }),
       getLocalServer: () => '127.0.0.1#8953',
       getLocalPort: () => 8953,
+      flushCache: async (names) => { healthCalls.push({ op: 'flush', domains: names }); },
       stop: async () => {},
       start: async () => {},
       restart: async () => {},
@@ -270,6 +275,22 @@ describe('DNS service bypass behavior', () => {
     for (const healthCheckDomains of [undefined, ['probe.example.com']]) {
       const healthCalls = [];
       const plugin = loadDNSCrypt({ healthCalls });
+      plugin.config = { healthCheckDomains };
+
+      await plugin.probeHealth();
+
+      const expected = healthCheckDomains || DEFAULT_VERIFICATION_DOMAINS;
+      expect(healthCalls).to.deep.equal([
+        { op: 'flush', domains: expected },
+        { op: 'probe', domains: expected }
+      ]);
+    }
+  });
+
+  it('should flush the Unbound probe domains from the unbound cache right before probing them', async () => {
+    for (const healthCheckDomains of [undefined, ['probe.example.com']]) {
+      const healthCalls = [];
+      const plugin = loadUnbound({ healthCalls });
       plugin.config = { healthCheckDomains };
 
       await plugin.probeHealth();

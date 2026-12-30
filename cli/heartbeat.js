@@ -15,7 +15,7 @@
 
  /*
   * Box (collect the following info)
-  *   box states: just rebooted, this process crashed and connect, reconnected the socket io, scheduled update
+  *   box states: just rebooted, this process started, scheduled update, update requested over redis
   *   memory size
   *   mac addresses of ethX
   *   speed of each ethX
@@ -36,19 +36,18 @@
 const { exec, execFile } = require('child-process-promise');
 const fs = require('fs');
 const fsp = fs.promises;
-const io2 = require('socket.io-client');
 const os = require('os');
 const sclient = require('../util/redis_manager.js').getSubscriptionClient();
 const pclient = require('../util/redis_manager.js').getPublishClient()
-const socket = io2(
-  "https://api.firewalla.com",
-  { path: "/socket",
-    transports: ['websocket'],
-    'upgrade': false }
-);
+const { rrWithErrHandling } = require('../util/requestWrapper.js');
+const { UpdateJob, delay } = require('../util/scheduler.js');
+// the file itself, net2/config.js would start its config sync in this process
+const { firewallaDiagServerURL } = require('../net2/config.json');
 
 process.title = 'FireHB';
 const launchTime = Math.floor(new Date() / 1000);
+// reports are sent one at a time, so a command that hangs would block all later ones
+const COMMAND_TIMEOUT = 30 * 1000;
 
 let uid = null;
 
@@ -74,7 +73,7 @@ function log(message) {
 
 async function getShellOutput(cmd) {
   try {
-    const result = await exec(cmd, { encoding: 'utf8' });
+    const result = await exec(cmd, { encoding: 'utf8', timeout: COMMAND_TIMEOUT });
     return result && result.stdout && result.stdout.trim()
   } catch(err) {
     log("ERROR: "+err);
@@ -82,14 +81,15 @@ async function getShellOutput(cmd) {
   }
 }
 
+// exists once a report was accepted since boot
+const fwHeartbeatFile = '/dev/shm/fw_heartbeat';
+
 async function isBooted() {
-  const fwHeartbeatFile = '/dev/shm/fw_heartbeat';
   try{
     await fs.promises.access(fwHeartbeatFile, fs.constants.F_OK);
     return false;
   } catch (err) {
     log("System was booted.");
-    await execFile("touch", [fwHeartbeatFile]);
     return true;
   }
 }
@@ -138,7 +138,7 @@ async function getGatewayMacPrefix() {
 
 async function getGitBranchName(cwd) {
   try {
-    const result = await execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: cwd, encoding: 'utf8' });
+    const result = await execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: cwd, encoding: 'utf8', timeout: COMMAND_TIMEOUT });
     return result && result.stdout && result.stdout.trim();
   } catch(err) {
     //log(`ERROR: failed to get latest branch name in ${cwd}`+err);
@@ -148,7 +148,7 @@ async function getGitBranchName(cwd) {
 
 async function getLatestCommitHash(cwd) {
   try {
-    const result = await execFile("git", ["rev-parse", "HEAD"], { cwd: cwd, encoding: 'utf8' });
+    const result = await execFile("git", ["rev-parse", "HEAD"], { cwd: cwd, encoding: 'utf8', timeout: COMMAND_TIMEOUT });
     return result && result.stdout && result.stdout.trim();
   } catch(err) {
     //log(`ERROR: failed to get latest commit hash in ${cwd}`+err);
@@ -274,8 +274,57 @@ async function update(status, extra) {
   if (process.env.DEBUG) {
     log(`DEBUG: ${JSON.stringify(info,null,2)}`);
   }
-  socket.emit('update', info);
+  await rrWithErrHandling({
+    uri: firewallaDiagServerURL + 'heartbeat/update',
+    method: 'POST',
+    json: info,
+    timeout: 10000,
+    maxAttempts: 1 // updateWithRetry does the retries
+  });
+  if (info.booted) {
+    await execFile("touch", [fwHeartbeatFile]);
+  }
   return info;
+}
+
+let scheduleTimer = null;
+
+async function updateWithRetry(status, extra) {
+  clearTimeout(scheduleTimer);
+  let step = 10; // seconds
+  while (true) {
+    try {
+      await update(status, extra);
+      log("Heartbeat report accepted.");
+      break;
+    } catch (err) {
+      const code = err.statusCode;
+      if (code >= 400 && code < 500 && code != 404 && code != 429) {
+        log(`Heartbeat report refused, status ${code}`);
+        break;
+      }
+      // with a status code, the message holds the reply body, which must not be logged
+      const reason = code ? `status ${code}` : err.message.replace(/\n/g, ' ');
+      const retryAfter = code == 429 && Math.min(err.retryAfter, 3600);
+      const wait = retryAfter ? retryAfter + Math.random() * 300 : step * (0.5 + Math.random() / 2);
+      log(`Failed to send heartbeat report, ${reason}, retry in ${Math.round(wait)}s`);
+      await delay(wait * 1000);
+      if (!retryAfter) {
+        // only a report that arrives in the first 300s of uptime counts as a reboot, so keep trying often until then
+        step = Math.min(step * 2, os.uptime() < 300 ? 30 : 3600);
+      }
+    }
+  }
+  // random, so that boxes do not all report at the same time
+  const next = 23 * 3600 * 1000 + Math.random() * 1800 * 1000;
+  scheduleTimer = setTimeout(() => queueUpdate("schedule"), next);
+  log(`Next scheduled heartbeat report at ${new Date(Date.now() + next).toISOString()}`);
+}
+
+const job = new UpdateJob(updateWithRetry);
+
+function queueUpdate(status, extra) {
+  job.exec(status, extra).catch(err => log(`Failed to queue heartbeat report: ${err.message}`));
 }
 
 async function getOverheatedThresholds() {
@@ -373,45 +422,14 @@ async function monitorTemperature() {
   return ;
 }
 
-const job = setInterval(() => {
-  update("schedule");
-}, 24 * 3600 * 1000); // every day
-
-/* DEBUG
-const job2 = setTimeout(() => {
-  update("schedule");
-}, 3000); // every 3 sec
- */
-
-socket.on('connect', async () => {
-  log("Connected to heartbeat server.");
-  update('connect');
-});
-
-socket.on('disconnect', () => {
-  log("Disconnected from heartbeat server.");
-});
-
-socket.on('update', () => {
-  update("cloud");
-});
-
-socket.on('upgrade', () => {
-  log("Upgrade started via heartbeat");
-  execFile("/home/pi/firewalla/scripts/fireupgrade_check.sh", []);
-});
-
-socket.on('reconnect', () => {
-  log("Reconnected to heartbeat server.");
-  //update('reconnect');
-});
+setTimeout(() => queueUpdate('connect'), Math.random() * 10000);
 
 const eventName = "FIREWALLA:HEARTBEAT:UPDATE";
 sclient.on("message", (channel, message) => {
   if(channel === eventName) {
     try {
       const object = JSON.parse(message);
-      update('redis', object);
+      queueUpdate('redis', object);
     } catch(err) {
       log("Failed to parse redis message.");
     }
