@@ -659,7 +659,18 @@ class NewDeviceTagSensor extends Sensor {
     this.started = false;
   }
 
+  // expires within a day of a rollback, so fwapc goes back to creating host:mac for an older box
+  async setAssignedCap() {
+    await rclient.setAsync(Constants.REDIS_KEY_NEW_DEVICE_ASSIGNED_CAP, "1", "EX", 86400);
+  }
+
   run() {
+    const setCap = () => this.setAssignedCap().catch((err) => {
+      log.error("Failed to set the new device assigned capability", err.message);
+    });
+    setCap();
+    setInterval(setCap, 3600 * 1000);
+
     // ensure new devices found before IPTABLES_READY will be checked as well
     sem.on('NewDeviceFound', this.enqueueEvent)
 
