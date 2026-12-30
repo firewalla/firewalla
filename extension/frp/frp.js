@@ -145,57 +145,7 @@ module.exports = class {
   }
 
   async createConfigFile(config) {
-    if (this.name === "support") {
-      return this._prepareConfiguration(config);
-    }
-
-    if (!config) {
-      log.warn(`Missing config information for frp ${this.name}`);
-      return;
-    }
-
-    const genericTemplate = `${frpDirectory}/frpc.generic.ini.template`
-    const port = config.port || this._getRandomPort(config.portBase, config.portLength)
-    this.port = port;
-
-    let templateData = await readFile(genericTemplate, 'utf8');
-
-    if (config.name) {
-      templateData = templateData.replace(/FRP_SERVICE_NAME/g, config.name)
-    }
-
-    if (port) {
-      templateData = templateData.replace(/FRP_SERVICE_PORT/g, port)
-    }
-
-    if (config.token) {
-      templateData = templateData.replace(/FRP_SERVICE_TOKEN/g, config.token)
-    }
-
-    if (config.server) {
-      templateData = templateData.replace(/FRP_SERVER_ADDR/g, config.server)
-    }
-
-    if (config.serverPort) {
-      templateData = templateData.replace(/FRP_SERVER_PORT/g, config.serverPort)
-    }
-
-    if (config.internalPort) {
-      templateData = templateData.replace(/FRP_SERVICE_INTERNAL_PORT/g, config.internalPort)
-    }
-
-    if (config.protocol) {
-      templateData = templateData.replace(/FRP_SERVICE_PROTOCOL/g, config.protocol)
-    }
-
-    const filePath = this._getConfigPath();
-    await writeFile(filePath, templateData, 'utf8');
-
-    this.configComplete = true;
-    return {
-      filePath: filePath,
-      port: port
-    };
+    return this._prepareConfiguration(config);
   }
 
   _getConfigPath() {

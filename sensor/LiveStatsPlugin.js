@@ -106,7 +106,7 @@ class LiveStatsPlugin extends Sensor {
 
   async apiRun() {
     this.activeConnCount = await this.getActiveConnections();
-    this.streamingCache = {};
+    this.streamingCache = Object.create(null);
 
     sem.on('LiveStatsPlugin', message => {
       try {

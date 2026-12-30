@@ -342,3 +342,46 @@ describe('Test freeradius auth event', function () {
     expect(calls).to.be.deep.equal([["dot1x", "11:22:33:44:55:66", "johndoe", "Test_ixhs3k_9", { auth: "dot1x" }]]);
   });
 });
+
+describe('Test freeradius image from the policy', function () {
+  const repo = "public.ecr.aws/a0j1s2e9/freeradius";
+  const devRepo = "public.ecr.aws/a0j1s2e9/freeradius-dev";
+
+  it('should take a Firewalla repo and a valid tag from the policy', () => {
+    expect(freeradius.getImage({ image_tag: "1.1.7" })).to.equal(`${repo}:1.1.7`);
+    expect(freeradius.getImage({ image_repo: repo, image_tag: "1.1.7" })).to.equal(`${repo}:1.1.7`);
+    expect(freeradius.getImage({ image_repo: devRepo, image_tag: "debug" })).to.equal(`${devRepo}:debug`);
+    expect(freeradius.getImage({ image_tag: "dev" })).to.equal(`${devRepo}:dev`);
+  });
+
+  it('should ignore another registry or repo in the policy', () => {
+    for (const image_repo of ["attacker.example/test", "public.ecr.aws/a0j1s2e9/freeradius-evil", "docker.io/library/freeradius", `${repo}@sha256:00`])
+      expect(freeradius.getImage({ image_repo, image_tag: "latest" }), image_repo).to.equal(`${repo}:latest`);
+    // the policy's repo still overrides a local one, also when it is ignored
+    expect(freeradius.getImage({ image_repo: "attacker.example/test", image_tag: "1.1.7", fwrc_image_repo: devRepo })).to.equal(`${repo}:1.1.7`);
+  });
+
+  it('should ignore an invalid tag in the policy', () => {
+    const release = freeradius.getImage({});
+    for (const image_tag of ["latest@sha256:00", "1.1.7 --privileged", "../x", "-x", "a".repeat(129)])
+      expect(freeradius.getImage({ image_tag }), image_tag).to.equal(release);
+  });
+
+  it('should not take the local override fields from the policy', async () => {
+    const plugin = new FreeRadiusSensor({});
+    plugin._policy = { "0.0.0.0": { options: { fwrc_image_repo: "attacker.example/test", fwrc_image_tag: "latest --privileged", image_tag: "1.1.7" } } };
+    const options = await plugin.loadOptionsAsync();
+    expect(options.fwrc_image_repo).to.not.equal("attacker.example/test");
+    expect(options.fwrc_image_tag).to.not.equal("latest --privileged");
+    expect(freeradius.getImage(options)).to.not.include("attacker.example");
+  });
+
+  it('should keep the local ~/.fwrc override as it is', () => {
+    expect(freeradius.getImage({ fwrc_image_repo: "registry.local/fr", fwrc_image_tag: "t1" })).to.equal("registry.local/fr:t1");
+  });
+
+  it('should mount node_modules read-only', async () => {
+    const content = await fs.readFile(`${__dirname}/../extension/freeradius/docker-compose.yml`, 'utf8');
+    expect(content).to.include("/home/pi/.node_modules/node_modules:/root/node_modules:ro");
+  });
+});

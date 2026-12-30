@@ -18,6 +18,7 @@
 const net = require('net')
 const log = require('./logger.js')(__filename);
 const urlHash = require('../util/UrlHash.js')
+const macPseudonym = require('../util/MacPseudonym.js')
 const _ = require('lodash')
 
 // Take host and return hashed
@@ -283,6 +284,9 @@ module.exports = {
   hashHost,
   hashDomain,
   hashMac,
+  // keyed pseudonyms for MACs sent to the cloud, the key never leaves the box
+  getMacPseudonymizer: macPseudonym.getPseudonymizer,
+  getMacPseudonymizerOrNull: macPseudonym.getPseudonymizerOrNull,
   hashIp,
   hashApp,
   hashIntelFlow,

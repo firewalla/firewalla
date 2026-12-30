@@ -51,7 +51,9 @@ class AlarmSensor extends Sensor {
         return {err: "must specify alarm type"};
       }
 
-      await pclient.publishAsync("alarm:create", JSON.stringify(data));
+      // the box numbers its alarms, an aid from the message is dropped
+      const { aid, ...alarm } = data;
+      await pclient.publishAsync("alarm:create", JSON.stringify(alarm));
       return {ok: true};
     });
 

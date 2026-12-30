@@ -181,7 +181,10 @@ class FastIntelPlugin extends Sensor {
       const hashsetName = `bf:app.${part}`;
       let currentCacheItem = cc.getCacheItem(hashsetName);
       if (currentCacheItem) {
-        await currentCacheItem.download();
+        // a failed download leaves the local cache untouched, keep using it
+        await currentCacheItem.download().catch((err) => {
+          log.warn(`Failed to download fast_intel part ${part}, keep local cache`, err.message);
+        });
       } else {
         log.debug("Add fast_intel bf data item to cloud cache:", part);
         await cc.enableCache(hashsetName);

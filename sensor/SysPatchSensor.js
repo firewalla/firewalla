@@ -31,6 +31,24 @@ const lockSysPatch = 'LOCK_SYSPATCH'
 const assetFilePath = `${f.getHiddenFolder()}/config/assets.d/10_hotfix.lst`
 const featureName = 'sys_patch'
 
+// both fields end up in an assets.d line that update_assets.sh splits with eval
+const validName = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/
+const validRemotePath = /^\/[A-Za-z0-9._~%+\/-]+$/
+
+function isValidPatch(p) {
+  return p && typeof p.name == 'string' && validName.test(p.name)
+    && typeof p.remotePath == 'string' && validRemotePath.test(p.remotePath)
+}
+
+const debPrefix = '/data/patch/deb/'
+
+// a line this sensor writes, see writeAssetsFile() below
+function isValidLine(line) {
+  const params = line.split(' ')
+  if (params.length != 3 || !params[0].startsWith(debPrefix) || params[2] != '644') return false
+  return isValidPatch({name: params[0].substring(debPrefix.length), remotePath: params[1]})
+}
+
 /* How things work here
  * 1. gets hotfix list from cloudConfig
  * 2. convert the list to hotfix.lst under ~/.firewalla/config/assets.d
@@ -40,9 +58,25 @@ const featureName = 'sys_patch'
 
 class SysPatchSensor extends Sensor {
   async run() {
-    this.hookFeature(featureName)
     // save binded version for removeListener()
     this.eventListener = this.configListener.bind(this)
+    await this.removeInvalidAssetsFile()
+    this.hookFeature(featureName)
+  }
+
+  // a build from before the name/remotePath validation could have written an injected line here.
+  // the file outlives the upgrade and the daily cron keeps evaluating it, while writeAssetsFile()
+  // only rewrites it when the hotfix list is non-empty, so it survives an empty list and a disabled
+  // feature. drop any file holding a line this sensor would never write
+  async removeInvalidAssetsFile() {
+    const content = await fsp.readFile(assetFilePath, {encoding: 'utf8'}).catch(err => null)
+    if (content == null) return
+    if (content.split('\n').filter(line => line.length).every(isValidLine)) return
+
+    log.warn('Removing hotfix assets file with invalid entries')
+    await fsp.unlink(assetFilePath).catch(err => {
+      log.error('Error removing patch file', err)
+    })
   }
 
   configListener(channel, _) {
@@ -86,7 +120,13 @@ class SysPatchSensor extends Sensor {
       }
 
       const lines = list
-        .filter(p => p.remotePath.includes(this.releaseHash))
+        .filter(p => {
+          if (!isValidPatch(p)) {
+            log.error('Invalid hotfix entry, skipped', p)
+            return false
+          }
+          return p.remotePath.includes(this.releaseHash)
+        })
         .map(p => `/data/patch/deb/${p.name} ${p.remotePath} 644\n`)
 
       log.debug(lines)

@@ -57,7 +57,7 @@ const Message = require('../net2/Message.js');
 const sl = require('../sensor/SensorLoader.js');
 const mode = require('../net2/Mode.js')
 
-const linux = require('../util/linux.js');
+const ndpTrigger = require('../util/NDPTrigger.js');
 
 const l2 = require('../util/Layer2.js');
 
@@ -78,6 +78,9 @@ const APP_MAP_SIZE = 1000;
 const SIG_MAP_SIZE = 1000;
 const PROXY_CONN_SIZE = 100;
 const DNS_CACHE_SIZE = 100;
+// far above what a normal DNS response carries
+const MAX_DNS_ADDRESSES = 64;
+const MAX_DNS_NAMES = 16;
 // max age (seconds) of a bpid block marker, checked against its own write time (bpidts) rather
 // than the conn hash's TTL, which slides forward on every read and would otherwise let a stale
 // marker suppress a flow indefinitely
@@ -133,6 +136,20 @@ function ValidateIPaddress(ipaddress) {
     return (true)
   }
   return (false)
+}
+
+// every address is saved under every name, so an unlimited response could flood redis
+function limitDnsAnswers(answers) {
+  let addressCount = 0;
+  let nameCount = 0;
+  return answers.filter(answer => {
+    if (net.isIP(answer)) {
+      addressCount++;
+      return addressCount <= MAX_DNS_ADDRESSES;
+    }
+    nameCount++;
+    return nameCount <= MAX_DNS_NAMES;
+  });
 }
 
 class BroDetect {
@@ -581,7 +598,7 @@ class BroDetect {
       return;
     }
     if (obj.answers && obj.answers.length)
-      obj.answers = obj.answers.filter(a => !a.startsWith('<unknown type'))
+      obj.answers = limitDnsAnswers(obj.answers.filter(a => !a.startsWith('<unknown type')))
 
     // only logs request with answers at this moment
     if (!(obj["id.orig_h"] && obj.answers && obj.answers.length && obj.query && obj.query.length))
@@ -673,28 +690,21 @@ class BroDetect {
     }
   }
 
-  // We now seen a new flow coming ... which might have a new ip getting discovered, lets take care of this
+  // a new local IPv6 address in a flow triggers neighbor discovery, so ICMP6Sensor learns it from the advertisement;
+  // a datagram rather than a ping process per address, as a client may use many addresses
   indicateNewFlowSpec(flowspec) {
-    let ip = flowspec.lh;
+    const ip = flowspec.lh;
+    if (!net.isIPv6(ip)) return;
     if (!this.pingedIp) {
       this.pingedIp = new LRU({max: 10000, maxAge: 1000 * 60 * 60 * 24, updateAgeOnGet: false})
     }
-    if (!this.pingedIp.has(ip)) {
-      // probably issue ping here for ARP cache and later used in IPv6DiscoverySensor
-      if (net.isIPv6(ip)) {
-        // ip -6 neighbor may expire the ping pretty quickly, need to ping a few times to have sensors
-        // pick up the new data
-        log.debug("Conn:Learned:Ip", "ping ", ip, flowspec.uid);
-        linux.ping6(ip)
-        setTimeout(() => {
-          linux.ping6(ip)
-        }, 1000 * 60 * 4);
-        setTimeout(() => {
-          linux.ping6(ip)
-        }, 1000 * 60 * 8);
-        this.pingedIp.set(ip, true)
-      }
-    }
+    if (this.pingedIp.has(ip)) return;
+    this.pingedIp.set(ip, true)
+    log.debug("Conn:Learned:Ip", "trigger NDP", ip, flowspec.uid);
+    ndpTrigger.triggerNDP(ip).catch(() => {});
+    // the neighbor entry may be stale by then, so a send makes the kernel probe the device again
+    setTimeout(() => ndpTrigger.triggerNDP(ip).catch(() => {}), 1000 * 60 * 4);
+    setTimeout(() => ndpTrigger.triggerNDP(ip).catch(() => {}), 1000 * 60 * 8);
   }
 
   /*

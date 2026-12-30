@@ -213,7 +213,7 @@ class WGVPNClient extends VPNClient {
     await execFile("sudo", ["ip", "addr", "flush", "dev", intf]).catch((err) => {});
     await execFile("sudo", ["ip", "-6", "addr", "flush", "dev", intf]).catch((err) => {});
     await execFile("sudo", [this.wgCmd, "setconf", intf, this._getConfigPath()]).catch((err) => {
-      log.error(`Failed to set interface config ${this._getConfigPath()} on ${intf}`, err.message);
+      log.error(`Failed to set interface config ${this._getConfigPath()} on ${intf}, exit code ${err.code}`);
     });
     await exec(`sudo bash -c 'echo f > /sys/class/net/${intf}/queues/rx-0/rps_cpus'`).catch((err) => {});
     let config = null;

@@ -23,7 +23,6 @@ const extensionManager = require('./ExtensionManager.js')
 const rp = require('request-promise');
 
 const config = require('../net2/config.js').getConfig();
-const exec = require('child-process-promise').exec;
 const spawn = require('child_process').spawn;
 const rclient = require('../util/redis_manager.js').getRedisClient();
 const delay = require('../util/util.js').delay;
@@ -55,27 +54,9 @@ class VPNCheckPlugin extends Sensor {
     });
   }
 
-  async getTLSAuthKey() {
-    const cmd = "sudo cat /etc/openvpn/easy-rsa/keys/ta.key";
-    try {
-      const result = await exec(cmd);
-      if (result.stdout) {
-        return result.stdout;
-      } else {
-        return null;
-      }
-    } catch (err) {
-      log.error("Failed to get ta key:", err);
-      return null;
-    }
-  }
-
   async generateData(data) {
     let { type = 'openvpn', protocol, port } = data;
-    const taKey = await this.getTLSAuthKey();
-    if (!taKey) {
-      return null;
-    }
+    let localPort = port;
     const token = await rclient.hgetAsync("sys:ept", "token");
     if (!token) {
       return null;
@@ -86,14 +67,17 @@ class VPNCheckPlugin extends Sensor {
         vpnConfig = JSON.parse(vpnConfig) || {};
         protocol = vpnConfig.protocol;
         port = Number(vpnConfig.externalPort || 1194);
+        localPort = Number(vpnConfig.localPort || 1194);
       } catch (e) { }
       protocol = protocol ? protocol : platform.getVPNServerDefaultProtocol();
+      if (protocol == 'udp')
+        type = 'wireguard';
     }
     const option = {
       method: "POST",
       uri: api,
       json: {
-        tls_auth: taKey,
+        tls_auth: 'none',
         protocol: protocol,
         port: port,
         type: type
@@ -102,14 +86,14 @@ class VPNCheckPlugin extends Sensor {
         bearer: token
       }
     }
-    return { option, type, protocol, port }
+    return { option, type, protocol, localPort }
   }
 
   async check(data = {}) {
     const result = {};
     const dataMap = await this.generateData(data);
     if (!dataMap) return null;
-    const { option, type, port } = dataMap;
+    const { option, type, localPort } = dataMap;
     const bindIP = this.getLocalIP(4); // always use IPv4 to talk to cloud because cloud does not support IPv6
     if (bindIP)
       option["localAddress"] = bindIP;
@@ -126,10 +110,10 @@ class VPNCheckPlugin extends Sensor {
       let conntrack_check_result = false, conntrack_check_done = false;
       try {
         if (type == 'wireguard') {
-          const conntrackCP = spawn('sudo', ['timeout', '10s', 'conntrack', '-E', '-p', 'udp', `--dport=${port}`, '-d', localIP, '-e', 'NEW']);
+          const conntrackCP = spawn('sudo', ['timeout', '10s', 'conntrack', '-E', '-p', 'udp', `--dport=${localPort}`, '-d', localIP, '-e', 'NEW']);
           conntrackCP.on('error', () => { }); // killed by timeout
           conntrackCP.stdout.on('data', (data) => {
-            log.info(`Found connection to ${localIP} UDP port ${port}`, data.toString());
+            log.info(`Found connection to ${localIP} UDP port ${localPort}`, data.toString());
             conntrack_check_result = true;
           })
           conntrackCP.stderr.on('data', () => { });
@@ -150,7 +134,7 @@ class VPNCheckPlugin extends Sensor {
           cloud_check_result = false;
         }
       } catch (err) {
-        log.error("Failed to check vpn port forwarding:", err);
+        log.error("Failed to check vpn port forwarding:", err.message);
         cloud_check_result = null;
       }
       if (type == 'wireguard') {

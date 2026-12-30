@@ -24,7 +24,7 @@ const lock = new AsyncLock();
 
 const util = require('util');
 
-const { exec, execFile } = require('child-process-promise');
+const { execFile } = require('child-process-promise');
 const fsp = require('fs').promises;
 
 const RT_TYPE_VC = "RT_TYPE_VC";
@@ -142,34 +142,47 @@ async function createCustomizedRoutingTable(tableName, type = RT_TYPE_REG) {
   });
 }
 
-async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let cmd = `ip -${af} rule list`;
-  let result = await exec(cmd);
-  let rule = `from ${from} `;
+// run ip(8) without a shell: route and rule fields come from VPN profiles and servers, so they
+// must stay single arguments
+function runIp(sudo, args) {
+  return sudo ? execFile('sudo', ['ip', ...args]) : execFile('ip', args);
+}
+
+function policyRuleArgs(from, iif, tableName, fwmark) {
+  const rule = ['from', String(from || "all")];
   if (fwmark) {
     if (_.isString(fwmark) && fwmark.includes("/")) {
       const mark = Number(fwmark.split("/")[0]).toString(16);
       const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
+      rule.push('fwmark', `0x${mark}/0x${mask}`);
     } else {
       const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
+      rule.push('fwmark', `0x${mark}`);
     }
   }
   if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
-  result = result.stdout.replace(/\[detached\] /g, "");
-  if (result.includes(rule)) {
-    log.debug("Same policy routing rule already exists: ", rule);
+    rule.push('iif', String(iif));
+  rule.push('lookup', String(tableName));
+  return rule;
+}
+
+async function listPolicyRules(af) {
+  const result = await runIp(false, [`-${af}`, 'rule', 'list']);
+  return result.stdout.replace(/\[detached\] /g, "");
+}
+
+async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
+  const existing = await listPolicyRules(af);
+  const rule = policyRuleArgs(from, iif, tableName, fwmark);
+  if (existing.includes(rule.join(' '))) {
+    log.debug("Same policy routing rule already exists: ", rule.join(' '));
     return;
   }
   if (priority)
-    rule = `${rule} priority ${priority}`;
-  cmd = `sudo ip -${af} rule add ${rule}`;
-  log.info("Create new policy routing rule: ", cmd);
-  result = await exec(cmd);
+    rule.push('priority', String(priority));
+  const args = [`-${af}`, 'rule', 'add', ...rule];
+  log.info("Create new policy routing rule: ", `ip ${args.join(' ')}`);
+  const result = await runIp(true, args);
   if (result.stderr !== "") {
     log.error("Failed to create policy routing rule.", result.stderr);
     throw result.stderr;
@@ -177,31 +190,15 @@ async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let cmd = `ip -${af} rule list`;
-  let result = await exec(cmd);
-  result = result.stdout.replace(/\[detached\] /g, "");
-  let rule = `from ${from} `;
-  if (fwmark) {
-    if (_.isString(fwmark) && fwmark.includes("/")) {
-      const mark = Number(fwmark.split("/")[0]).toString(16);
-      const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
-    } else {
-      const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
-    }
-  }
-  if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
-  if (!result.includes(rule)) {
-    log.debug("Policy routing rule does not exist: ", rule);
+  const existing = await listPolicyRules(af);
+  const rule = policyRuleArgs(from, iif, tableName, fwmark);
+  if (!existing.includes(rule.join(' '))) {
+    log.debug("Policy routing rule does not exist: ", rule.join(' '));
     return;
   }
-  cmd = `sudo ip -${af} rule del ${rule}`;
-  log.info("Remove policy routing rule: ", cmd);
-  result = await exec(cmd);
+  const args = [`-${af}`, 'rule', 'del', ...rule];
+  log.info("Remove policy routing rule: ", `ip ${args.join(' ')}`);
+  const result = await runIp(true, args);
   if (result.stderr !== "") {
     log.error("Failed to remove policy routing rule.", result.stderr);
     throw result.stderr;
@@ -209,31 +206,27 @@ async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 4, type = "unicast") {
-  dest = dest || "default";
-  let route = `${type} ${dest}`;
-  tableName = tableName || "main";
+  const route = [String(type), String(dest || "default")];
   if (intf) {
-    if (gateway) {
-      route = `${route} via ${gateway} dev ${intf}`;
-    } else {
-      route = `${route} dev ${intf}`;
-    }
+    if (gateway)
+      route.push('via', String(gateway));
+    route.push('dev', String(intf));
   }
-  route = `${route} table ${tableName}`;
+  route.push('table', String(tableName || "main"));
   if (preference)
-    route = `${route} preference ${preference}`;
+    route.push('preference', String(preference));
 
   try {
-    const check = await exec(`ip -${af} route show type ${route}`)
+    const check = await runIp(false, [`-${af}`, 'route', 'show', 'type', ...route]);
     if (check.stdout.length != 0) {
-      log.debug('Route exists, ignored', route)
+      log.debug('Route exists, ignored', route.join(' '))
       return
     }
   } catch(err) {
     log.error('failed to check route presence', err)
   }
 
-  const result = await exec(`sudo ip -${af} route add ${route}`);
+  const result = await runIp(true, [`-${af}`, 'route', 'add', ...route]);
   if (result.stderr !== "") {
     log.error("Failed to add route to table.", result.stderr);
     throw result.stderr;
@@ -241,19 +234,15 @@ async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 
 }
 
 async function removeRouteFromTable(dest, gateway, intf, tableName, preference = null, af = 4, type = "unicast") {
-  dest = dest || "default";
-  tableName = tableName || "main";
-  let cmd = `sudo ip -${af} route del ${type} ${dest}`;
-  if (gateway) {
-    cmd = `${cmd} via ${gateway}`;
-  }
-  if (intf) {
-    cmd = `${cmd} dev ${intf}`;
-  }
-  cmd = `${cmd} table ${tableName}`;
+  const args = [`-${af}`, 'route', 'del', String(type), String(dest || "default")];
+  if (gateway)
+    args.push('via', String(gateway));
+  if (intf)
+    args.push('dev', String(intf));
+  args.push('table', String(tableName || "main"));
   if (preference)
-    cmd = `${cmd} preference ${preference}`;
-  let result = await exec(cmd);
+    args.push('preference', String(preference));
+  const result = await runIp(true, args);
   if (result.stderr !== "") {
     log.error("Failed to remove route from table.", result.stderr);
     throw result.stderr;
@@ -261,26 +250,24 @@ async function removeRouteFromTable(dest, gateway, intf, tableName, preference =
 }
 
 async function flushRoutingTable(tableName, dev = null, proto="boot", af = null, type = null) {
-  const cmds = [];
-  if (type) {
-    // flush by route type (e.g. "throw", "unreachable"); dev and proto are irrelevant in this mode
-    if (af === 4 || af === null) {
-      cmds.push(`sudo ip route flush type ${type} table ${tableName}`);
-    }
-    if (af === 6 || af === null) {
-      cmds.push(`sudo ip -6 route flush type ${type} table ${tableName}`);
-    }
-  } else {
-    if (af === 4 || af === null) {
-      cmds.push(`sudo ip route flush ${dev ? `dev ${dev}` : "" } proto ${proto} table ${tableName}`);
-    }
-    if (af === 6 || af === null) {
-      cmds.push(`sudo ip -6 route flush ${dev ? `dev ${dev}` : ""} proto ${proto} table ${tableName}`);
-    }
-  }
+  const families = [];
+  if (af === 4 || af === null)
+    families.push(4);
+  if (af === 6 || af === null)
+    families.push(6);
 
-  for (const cmd of cmds) {
-    await exec(cmd).catch((err) => {
+  for (const fam of families) {
+    const args = [`-${fam}`, 'route', 'flush'];
+    if (type) {
+      // flush by route type (e.g. "throw", "unreachable"); dev and proto are irrelevant in this mode
+      args.push('type', String(type));
+    } else {
+      if (dev)
+        args.push('dev', String(dev));
+      args.push('proto', String(proto));
+    }
+    args.push('table', String(tableName));
+    await runIp(true, args).catch((err) => {
       log.error(`Failed to flush routing table ${tableName}`, err.message);
     });
   }
@@ -288,8 +275,7 @@ async function flushRoutingTable(tableName, dev = null, proto="boot", af = null,
 
 async function testRoute(dstIp, srcIp, srcIntf) {
   try {
-    let cmd = util.format('ip route get to %s from %s iif %s', dstIp, srcIp, srcIntf);
-    let {stdout, stderr} = await exec(cmd);
+    let {stdout, stderr} = await runIp(false, ['route', 'get', 'to', String(dstIp), 'from', String(srcIp), 'iif', String(srcIntf)]);
     if (stderr !== "") {
       log.error(util.format("Failed to test route from %s %s to %s", srcIp, srcIntf, dstIp), stderr);
       return null;
@@ -320,23 +306,19 @@ async function testRoute(dstIp, srcIp, srcIntf) {
 }
 
 async function addMultiPathRouteToTable(dest, tableName, af = 4, metric, ...multipathDesc) {
-  let cmd = null;
-  dest = dest || "default";
-  cmd =  `sudo ip -${af} route add ${dest}`;
-  tableName = tableName || "main";
-  cmd = `${cmd} table ${tableName} metric ${metric}`;
+  const args = [`-${af}`, 'route', 'add', String(dest || "default"), 'table', String(tableName || "main"), 'metric', String(metric)];
   for (let desc of multipathDesc) {
     const nextHop = desc.nextHop;
     const dev = desc.dev;
     const weight = desc.weight;
     if (!dev || !weight)
       continue;
-    cmd = `${cmd} nexthop ${nextHop ? `via ${nextHop}` : ""}`;
-    if (dev)
-      cmd = `${cmd} dev ${dev}`;
-    cmd = `${cmd} weight ${weight}`;
+    args.push('nexthop');
+    if (nextHop)
+      args.push('via', String(nextHop));
+    args.push('dev', String(dev), 'weight', String(weight));
   }
-  let result = await exec(cmd);
+  const result = await runIp(true, args);
   if (result.stderr !== "") {
     log.error("Failed to add multipath route to table.", result.stderr);
     throw result.stderr

@@ -43,6 +43,7 @@ const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const VirtWanGroup = require('./VirtWanGroup.js');
 
 const getCanonicalizedDomainname = require('../util/getCanonicalizedURL').getCanonicalizedDomainname;
+const { getLocalDomainSuffix, isReservedLocalHostname } = require('../util/util.js');
 
 const TagManager = require('./TagManager.js');
 const Tag = require('./Tag.js');
@@ -531,10 +532,15 @@ class Host extends Monitorable {
   }
 
   hasBeenGivenName() {
-    if (!this.o.name) {
+    return Host.isGivenName(this.o);
+  }
+
+  // takes a host object, in memory or the raw host:mac hash
+  static isGivenName(hostObj) {
+    if (!hostObj.name) {
       return false;
     }
-    if (this.o.name == this.o.ipv4Addr || this.o.name.indexOf("(?)") != -1 || this.o.name == "undefined") {
+    if (hostObj.name == hostObj.ipv4Addr || hostObj.name.indexOf("(?)") != -1 || hostObj.name == "undefined" || hostObj.name == "null") {
       return false;
     }
     return true;
@@ -991,7 +997,8 @@ class Host extends Monitorable {
       this._hostsFileIPv4s().join(","),
       Host.hostsFileV6Key(this.ipv6Addr),
       this.o.localDomain,
-      this.o.userLocalDomain
+      this.o.userLocalDomain,
+      Host.isGivenName(this.o)
     ].join("|");
     if (this._hostsFileKey === key)
       return;
@@ -1058,6 +1065,19 @@ class Host extends Monitorable {
     return _.uniq(entries);
   }
 
+  // the names a device is published under, from its host:mac hash. A reserved name is only
+  // published when the user set it, never when the device claimed it for itself
+  static hostsFileAliases(macEntry) {
+    const canonicalize = (s) => getCanonicalizedDomainname(s.replace(/\s+/g, "."));
+    let localDomain = macEntry.localDomain || "";
+    const userLocalDomain = macEntry.userLocalDomain || "";
+    if (localDomain && isReservedLocalHostname(canonicalize(localDomain)) && !Host.isGivenName(macEntry))
+      localDomain = "";
+    return [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(canonicalize).filter((v, i, a) => {
+      return a.indexOf(v) === i;
+    });
+  }
+
   async updateHostsFile() {
     // serialize per device, _lastHostfileEntries is read and written across awaits below
     await lock.acquire(`HOSTSFILE_${this.o.mac}`, async () => {
@@ -1071,9 +1091,7 @@ class Host extends Monitorable {
           await this._removeHostsFile(true);
         return;
       }
-      const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX) || "lan";
-      const localDomain = macEntry.localDomain || "";
-      const userLocalDomain = macEntry.userLocalDomain || "";
+      const suffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
       // an address outside the monitored networks has no search domains to be named under
       const addrs = this._hostsFileIPv4s()
         .map((ip) => ({ ip, iface: sysManager.getInterfaceViaIP(ip) }))
@@ -1087,10 +1105,7 @@ class Host extends Monitorable {
       try {
         ipv6Addr = macEntry && macEntry.ipv6Addr && JSON.parse(macEntry.ipv6Addr);
       } catch (err) {}
-      const aliases = [userLocalDomain, localDomain].filter((d) => d.length !== 0).map(s => getCanonicalizedDomainname(s.replace(/\s+/g, "."))).filter((v, i, a) => {
-        return a.indexOf(v) === i;
-      })
-      const entries = Host.hostsFileEntries(addrs, aliases, ipv6Addr, suffix);
+      const entries = Host.hostsFileEntries(addrs, Host.hostsFileAliases(macEntry), ipv6Addr, suffix);
       if (entries.length !== 0) {
         if (this._lastHostfileEntries !== entries.sort().join("\n")) {
           await dnsmasq.writeConfig(hostsFile, entries).catch((err) => {
@@ -1230,7 +1245,7 @@ class Host extends Monitorable {
     };
   }
 
-  hashNeighbors(neighbors, local = false) {
+  hashNeighbors(neighbors, pseudonymize) {
     let _neighbors = JSON.parse(JSON.stringify(neighbors));
     let debug =  sysManager.isSystemDebugOn() || !f.isProduction();
     for (let i in _neighbors) {
@@ -1243,7 +1258,7 @@ class Host extends Monitorable {
           neighbor._nameFull = hashes[1]
       }
       if (neighbor.dmac)
-        neighbor._dmac = flowUtil.hashMac(neighbor.dmac);
+        neighbor._dmac = pseudonymize(neighbor.dmac);
       if (debug == false) {
         delete neighbor.neighbor;
         delete neighbor.name;
@@ -1300,11 +1315,15 @@ class Host extends Monitorable {
 
     await this.calculateDType();
 
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
+    // never fall back to the reversible sha256, the caller backs off and retries
+    if (!pseudonymizer) return null;
+
     let obj = {
       human: this.o.dtype,
       vendor: this.o.macVendor,
       ou: this.o.mac.slice(0,13),
-      uuid: flowUtil.hashMac(this.o.mac),
+      uuid: pseudonymizer.pseudonymize(this.o.mac),
       _ipv4: flowUtil.hashIp(this.o.ipv4),
       firstFoundTimestamp: this.o.firstFoundTimestamp,
       lastActiveTimestamp: this.o.lastActiveTimestamp,
@@ -1330,11 +1349,11 @@ class Host extends Monitorable {
 
       let neighbors = await this.packageTopNeighbors(60)
       if (neighbors) {
-        obj.neighbors = this.hashNeighbors(neighbors);
+        obj.neighbors = this.hashNeighbors(neighbors, pseudonymizer.pseudonymize);
       }
       let neighborsLocal = await this.packageTopNeighbors(60, true);
       if (neighborsLocal) {
-        obj.neighborsLocal = this.hashNeighbors(neighborsLocal, true);
+        obj.neighborsLocal = this.hashNeighbors(neighborsLocal, pseudonymizer.pseudonymize);
       }
       // old data clean sensor should have cleaned most of obsolated entries
       const results = await rclient.zrangeAsync(`host:user_agent2:${this.o.mac}`, 0, -1)

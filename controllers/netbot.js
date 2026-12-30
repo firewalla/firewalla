@@ -41,6 +41,7 @@ const EptCloudExtension = require('../extension/ept/eptcloud.js');
 
 const HostManager = require('../net2/HostManager.js');
 const Host = require('../net2/Host.js')
+const Monitorable = require('../net2/Monitorable.js');
 const sysManager = require('../net2/SysManager.js');
 const networkTool = require('../net2/NetworkTool.js')();
 const moment = require('moment-timezone/moment-timezone.js');
@@ -141,7 +142,7 @@ const fwapc = require('../net2/fwapc.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
-const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, gc } = require('../util/util.js');
+const { delay, difference, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc } = require('../util/util.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 const DNSMASQ = require('../extension/dnsmasq/dnsmasq.js');
@@ -227,20 +228,26 @@ class netBot extends ControllerBot {
           const json = {};
           await sysManager.updateAsync();
 
-          // fwapcOps, dapOps and vulcanOps are optional; individual .catch(() => null) already absorbs failures.
+          // fwapcOps and dapOps are optional; individual .catch(() => null) already absorbs failures.
+          // init is a read path, so only GET reaches the daemons
           const runOps = (ops, getDaemon) => (Array.isArray(ops) ? ops : []).map(async (op) => {
             if (!op || typeof op !== 'object') return;
             const daemon = getDaemon();
             if (!daemon) return;
             const { key, method, path, body } = op;
-            const result = await daemon.apiCall(method || "GET", path, body).catch(() => null);
+            // a non-string method is refused without coercion, so it cannot throw
+            if (method && (typeof method !== 'string' || method.toUpperCase() !== "GET")) {
+              const str = (v) => typeof v === 'string' ? v : typeof v;
+              log.warn("init: rejected non-GET daemon op", str(key), str(method), str(path));
+              return;
+            }
+            const result = await daemon.apiCall("GET", path, body).catch(() => null);
             if (result && result.code == 200)
               json[key] = result.body;
           });
           const optionalTasks = [
             ...runOps(data.fwapcOps, () => fwapc),
             ...runOps(data.dapOps, () => sl.getSensor('DapSensor')),
-            ...runOps(data.vulcanOps, () => sl.getSensor('OtaSensor')),
           ];
           await Promise.all(optionalTasks).catch((err) => {
             log.error("Failed to run optional tasks in init", err.message);
@@ -502,7 +509,8 @@ class netBot extends ControllerBot {
     const script = `${f.getFirewallaHome()}/scripts/encrypt-upload-s3.sh`;
     // reply before the upload: building the bundle outlasts the API request timeout.
     // timeout stops the job's process group; a nested timeout in techsupport may outlive it by 40s
-    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename, password, url.url])
+    const job = execFile('timeout', ['-k', '30', String(SENDLOG_TIMEOUT_SEC), script, filename],
+      { env: Object.assign({}, process.env, { SENDLOG_PASSWORD: password, SENDLOG_URL: url.url }) })
     job
       .then(() => {
         log.info("sendLog: uploaded", path)
@@ -647,7 +655,7 @@ class netBot extends ControllerBot {
 
       if (!notifMsg) return;
 
-      log.info("Sending notification: " + JSON.stringify(alarm));
+      log.info("Sending notification:", alarm);
       if (this.hostManager.policy && this.hostManager.policy["notify"]) {
         if (this.hostManager.policy['notify']['state'] == false) {
           log.info("ALARM_NOTIFY_GLOBALL_BLOCKED", alarm);
@@ -1048,6 +1056,15 @@ class netBot extends ControllerBot {
         }
         if (!monitorable) throw new Error(`Unknow target ${target}`)
 
+        // system level policy has a different format and only takes existing profiles
+        if (target !== "0.0.0.0") {
+          const vpnProfileId = _.get(value, ["vpnClient", "profileId"]);
+          // a missing, null or empty profileId means no VPN is selected
+          const isVPNSelected = !_.isNil(vpnProfileId) && vpnProfileId !== "";
+          if (isVPNSelected && !Monitorable.isVPNClientProfileIdValid(vpnProfileId))
+            throw { code: 400, msg: "invalid profileId" };
+        }
+
         const orig = await monitorable.loadPolicyAsync();
         await this._precedeRecord(msg.id, orig, value);
 
@@ -1145,6 +1162,9 @@ class netBot extends ControllerBot {
 
         if (macAddress == '0.0.0.0') {
           if (suffix) {
+            // the suffix ends up in a dnsmasq directive, so it is a domain name and nothing else
+            if (!isLocalDomainSuffixValid(suffix))
+              throw new Error("Invalid local domain suffix");
             await rclient.setAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX, suffix);
           }
           if (_.isBoolean(noForward)) {
@@ -2464,9 +2484,14 @@ class netBot extends ControllerBot {
       case "shutdown:cancel":
         await sysTool.cancelShutdown()
         return
-      case "reboot":
+      case "reboot": {
+        const otaSensor = sl.getSensor('OtaSensor');
+        const refusal = otaSensor && await otaSensor.rebootRefusal()
+        if (refusal)
+          throw new Error(refusal)
         sysTool.rebootSystem()
         return
+      }
       case "resetpolicy":
         sysTool.resetPolicy()
         return

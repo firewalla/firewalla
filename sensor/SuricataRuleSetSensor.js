@@ -32,6 +32,18 @@ const SOURCE_MSP = "msp";
 const basicPolicyKeyName = `${SOURCE_BASIC}_suricata`;
 const mspPolicyKeyName = `${SOURCE_MSP}_suricata`;
 
+// id and hashsetId end up in file paths and in an assets.d line that update_assets.sh splits with eval
+const validId = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function isValidName(name) {
+  return (_.isString(name) || _.isNumber(name)) && validId.test(String(name));
+}
+
+function isValidRuleSet(ruleSet) {
+  const {id, hashsetId} = ruleSet;
+  return isValidName(id) && (!hashsetId || isValidName(hashsetId));
+}
+
 class SuricataRuleSetSensor extends Sensor {
   async run() {
     this.mspEnabled = false;
@@ -43,6 +55,7 @@ class SuricataRuleSetSensor extends Sensor {
     await SuricataControl.prepareAssets();
     await SuricataControl.cleanupRules(SOURCE_BASIC).catch((err) => {});
     await SuricataControl.cleanupRules(SOURCE_MSP).catch((err) => {});
+    await this.cleanupInvalidRuleSetsFromAssets();
     this.hookFeature(basicPolicyKeyName);
     this.hookFeature(mspPolicyKeyName);
 
@@ -139,6 +152,10 @@ class SuricataRuleSetSensor extends Sensor {
           log.error(`"id" is not defined in rule set config`, ruleSet);
           continue;
         }
+        if (!isValidRuleSet(ruleSet)) {
+          log.error(`Invalid id or hashsetId in rule set config, skipped`, ruleSet);
+          continue;
+        }
         if (_.has(effectiveRuleSets, id) && _.isEqual(effectiveRuleSets[id], ruleSet)) {
           await this.refreshRuleSet(ruleSet).catch((err) => {
             log.error(`Failed to refresh rule set ${id}`, err.message);
@@ -168,6 +185,21 @@ class SuricataRuleSetSensor extends Sensor {
         delete effectiveRuleSets[ruleSetId];
       }
     });
+  }
+
+  // a build from before the id validation could have written sc_rule_<id>.lst for an injected id.
+  // the file outlives the upgrade and nothing else removes it: the loop above only walks the rule
+  // sets this process applied, so an id that is not in the current policy is never deleted. the
+  // content of such a file is derived from the id alone, so an id the validation now rejects marks
+  // a file this code would never write
+  async cleanupInvalidRuleSetsFromAssets() {
+    const ids = await SuricataControl.getRuleSetIdsFromAssets();
+    for (const id of ids.filter(id => !isValidName(id))) {
+      log.warn(`Removing stale rule set assets with invalid id`, id);
+      await SuricataControl.deleteRulesFromAssets(id).catch((err) => {
+        log.error(`Failed to remove stale rule set assets of ${id}`, err.message);
+      });
+    }
   }
 
   async refreshRuleSet(ruleSetObj) {

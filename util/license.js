@@ -25,11 +25,19 @@ const Promise = require('bluebird');
 const jsonfile = require('jsonfile')
 const jsWriteFile = Promise.promisify(jsonfile.writeFile);
 const jsReadFile = Promise.promisify(jsonfile.readFile);
+const { addMaskedIds } = require('./util.js');
+
+// the license uuid is masked by value in this process's logs once it is read or written here
+function addLicenseId(license) {
+  if (license && license.DATA)
+    addMaskedIds(license.DATA.UUID);
+  return license;
+}
 
 async function getLicenseAsync() {
   try {
     const content = await jsReadFile(licensePath);
-    return content;
+    return addLicenseId(content);
   } catch (err) {
     return null;
   }
@@ -41,7 +49,7 @@ function getLicense() {
 
 function getLicenseSync() {
   try {
-    return jsonfile.readFileSync(licensePath)
+    return addLicenseId(jsonfile.readFileSync(licensePath))
   } catch (err) {
     log.error(`Failed to read license from ${licensePath}, ERROR: ${err}`);
     return null;
@@ -58,6 +66,7 @@ function getLicenseLicense() {
 }
 
 function writeLicense(license) {
+  addLicenseId(license);
   return jsWriteFile(licensePath, license, {
     spaces: 2
   }) // ~/.firewalla/license

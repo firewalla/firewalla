@@ -31,6 +31,8 @@ const hostTool = new HostTool();
 const NetBotTool = require('../../net2/NetBotTool');
 const netBotTool = new NetBotTool();
 
+const flowUtil = require('../../net2/FlowUtil.js');
+
 router.get('/all',
   (req, res, next) => {
     let json = {};
@@ -41,6 +43,41 @@ router.get('/all',
         res.status(500).send('');
       });
   });
+
+const MAX_PSEUDONYM_MACS = 1000;
+
+// DAP checks this to learn the box pseudonymizes MACs (404 on older firewalla), then reads the key file itself
+router.get('/pseudonyms/keyId', async (req, res) => {
+  try {
+    const { keyId } = await flowUtil.getMacPseudonymizer();
+    res.json({ keyId });
+  } catch (err) {
+    res.status(503).json({ error: 'MAC pseudonym key unavailable' });
+  }
+});
+
+// MAC -> the pseudonym identify uploads, for support lookups and to cross-check DAP.
+// Local API only: the MAC to pseudonym mapping must not reach the cloud relay.
+router.post('/pseudonyms', async (req, res) => {
+  const macs = req.body && req.body.macs;
+  if (!Array.isArray(macs) || macs.length === 0 || macs.length > MAX_PSEUDONYM_MACS
+    || !macs.every(mac => typeof mac === 'string' && hostTool.isMacAddress(mac))) {
+    res.status(400).json({ error: `macs must be 1 to ${MAX_PSEUDONYM_MACS} MAC addresses` });
+    return;
+  }
+  let pseudonymizer;
+  try {
+    pseudonymizer = await flowUtil.getMacPseudonymizer();
+  } catch (err) {
+    res.status(503).json({ error: 'MAC pseudonym key unavailable' });
+    return;
+  }
+  const pseudonyms = {};
+  for (const mac of macs)
+    pseudonyms[mac.toUpperCase()] = pseudonymizer.pseudonymize(mac);
+  log.verbose('MAC pseudonyms served', macs.length);
+  res.json({ keyId: pseudonymizer.keyId, pseudonyms });
+});
 
 router.get('/:host',
            (req, res, next) => {

@@ -56,7 +56,7 @@ class Slack {
     try {
       await rp(options);
     } catch(err) {
-      log.error("Failed to submit slack message, err:", err);
+      log.error("Failed to submit slack message, err:", err.message);
     }
 
   }

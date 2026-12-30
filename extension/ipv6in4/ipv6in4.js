@@ -65,7 +65,7 @@ class IPV6In4 {
         let config = JSON.parse(json)
         this.config = config
       } catch (err) {
-        log.error("Failed to parse config:", json, err);
+        log.error("Failed to parse config", configKey);
       }
     }
   }

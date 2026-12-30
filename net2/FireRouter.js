@@ -1413,7 +1413,7 @@ class FireRouter {
             const time = recentConfig[i + 1];
             history.push({config, time});
           } catch (err) {
-            log.error(`Failed to parse config ${configStr}`);
+            log.error(`Failed to parse network config history entry ${i / 2}`);
           }
         }
       }

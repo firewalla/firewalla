@@ -130,7 +130,7 @@ class WGPeer extends Identity {
               }
             }
           } catch (err) {
-            log.error(`Failed to parse dump result ${line}`, err.message);
+            log.error(`Failed to parse dump result of a peer on ${intf}`, err.message);
           }
         })
       }

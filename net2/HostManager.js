@@ -36,7 +36,8 @@ const platform = platformLoader.getPlatform();
 const spoofer = require('./Spoofer')
 const sysManager = require('./SysManager.js');
 const { localDayStart } = require('../util/TimeSlot.js');
-const { omitSecrets } = require('../util/util.js');
+const { omitSecrets, getLocalDomainSuffix } = require('../util/util.js');
+const flowUtil = require('./FlowUtil.js');
 const DNSManager = require('./DNSManager.js');
 const dnsManager = new DNSManager('error');
 const FlowAggrTool = require('./FlowAggrTool');
@@ -146,6 +147,12 @@ const lock = new AsyncLock();
 // one expiry run can announce more devices than the default 1000 pending, bounded by its per-network cap
 const expiryLock = new AsyncLock({ maxPending: Infinity });
 const blockControl = require('../control/BlockControl.js');
+
+// Firewalla gear sends its MAC as the chassis ID, with type mac or local
+function isFirewallaLldpNeighbor(entry) {
+  return _.isPlainObject(entry) && ['mac', 'local'].includes(String(entry.chassis_type).toLowerCase())
+    && /^20:6d:31(:[0-9a-f]{2}){3}$/i.test(String(entry.chassis_id).trim());
+}
 
 module.exports = class HostManager extends Monitorable {
   constructor() {
@@ -451,9 +458,13 @@ module.exports = class HostManager extends Monitorable {
   }
 
   async hostsToJson(hosts, options = {}) {
+    // no key, no hmid
+    const pseudonymizer = await flowUtil.getMacPseudonymizerOrNull();
     let _hosts = [];
     for (const host of hosts) {
-      _hosts.push(host.toJson());
+      const json = host.toJson();
+      if (pseudonymizer && json.mac) json.hmid = pseudonymizer.pseudonymize(json.mac);
+      _hosts.push(json);
     }
     if (platform.isFireRouterManaged()) {
       await this.enrichSTAInfo(_hosts);
@@ -1294,6 +1305,16 @@ module.exports = class HostManager extends Monitorable {
     for (const section of ['freeradius_server', 'mspd'])
       if (json.policy && json.policy[section])
         json.policy = Object.assign({}, json.policy, { [section]: omitSecrets(json.policy[section]) });
+    // MACs of wired clients behind AP downlink ports stay off the cloud; app init keeps them.
+    // LLDP neighbors other than Firewalla gear (box, AP, switch) can be user devices
+    if (_.isPlainObject(json.assets))
+      json.assets = _.mapValues(json.assets, a => {
+        if (!_.isPlainObject(a)) return a;
+        const asset = _.omit(a, ['downlinkEtherMacs', 'downlinkEtherMacsMap']);
+        if (_.isPlainObject(asset.lldp) && Array.isArray(asset.lldp.entries))
+          asset.lldp = Object.assign({}, asset.lldp, { entries: asset.lldp.entries.filter(isFirewallaLldpNeighbor) });
+        return asset;
+      });
     return json;
   }
 
@@ -1596,6 +1617,10 @@ module.exports = class HostManager extends Monitorable {
           config.interface.wlan[key] = temp;
         }
       }
+      for (const asset of Object.values(_.get(config, ['apc', 'assets']) || {}))
+        for (const section of ['sysConfig', 'switchSysConfig'])
+          for (const field of ['seq', 'magicTelnet', 'magicDebug'])
+            _.unset(asset, [section, field]);
     }
     json.networkConfig = config;
   }
@@ -2150,8 +2175,7 @@ module.exports = class HostManager extends Monitorable {
 
     json.bootingComplete = await f.isBootingComplete()
 
-    const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
-    json.localDomainSuffix = suffix ? suffix : 'lan';
+    json.localDomainSuffix = getLocalDomainSuffix(await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX));
     const noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
     json.localDomainNoForward = noForward && JSON.parse(noForward) || false;
     json.cpuProfile = await this.getCpuProfile();

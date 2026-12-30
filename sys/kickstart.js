@@ -298,7 +298,7 @@ async function inviteAdmin(gid) {
 
   if (result.status == 'success') {
     log.forceInfo("EXIT KICKSTART AFTER JOIN");
-    log.info("some license stuff on device:", result.payload);
+    log.info("some license stuff on device");
     sem.sendEventToFireMain({
       type: Message.MSG_LICENSE_UPDATED,
       message: ""

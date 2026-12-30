@@ -19,7 +19,7 @@ const log = require('../net2/logger.js')(__filename);
 const uuid = require("uuid");
 
 
-const { delay } = require('../util/util.js');
+const { delay, addMaskedIds, maskId } = require('../util/util.js');
 const network = require('network');
 const qrcode = require('qrcode-terminal');
 
@@ -173,7 +173,7 @@ class FWInvitation {
         return null;
       }
     } catch(err) {
-      log.forceInfo("Invalid local payload:", payload)
+      log.forceInfo("Invalid local payload")
       await rclient.setAsync("firereset:error", "invalid_license");
       await rclient.delAsync(key); // this should always be used only once
       return null
@@ -192,7 +192,7 @@ class FWInvitation {
     }
 
     if(tempLicense !== targetLicense) {
-      log.forceInfo("Unmatched License:", tempLicense.substring(0,8), targetLicense.substring(0,8));
+      log.forceInfo("Unmatched License:", maskId(tempLicense), maskId(targetLicense));
       return false;
     }
 
@@ -201,7 +201,7 @@ class FWInvitation {
     }
 
     if(licenseString !== targetLicense) {
-      log.forceInfo("Unmatched License 2:", licenseString.substring(0,8), targetLicense.substring(0,8));
+      log.forceInfo("Unmatched License 2:", maskId(licenseString), maskId(targetLicense));
       return false;
     }
 
@@ -305,9 +305,10 @@ class FWInvitation {
         try {
           userInfo = JSON.parse(userInfoString);
         } catch(err) {
-          log.error(`Failed to parse userInfo ${userInfoString} from app side: ${err}`);
+          log.error("Failed to parse userInfo from app side");
         }
       }
+      addMaskedIds(userInfo && userInfo.license);
 
       if (userInfo && userInfo.license) {
         // validate license first
@@ -337,12 +338,12 @@ class FWInvitation {
               };
             } else {
               log.forceInfo("Got a new license");
-              log.info("Got a new license:", lic && lic.DATA && lic.DATA.UUID && lic.DATA.UUID.substring(0, 8));
+              log.info("Got a new license:", lic && lic.DATA && maskId(lic.DATA.UUID));
               await license.writeLicense(lic);
             }
           }
         } catch (err) {
-          log.error("Invalid license", err);
+          log.error("Invalid license", String(err && err.message).split(userInfo.license).join(maskId(userInfo.license)));
 
           await this.cleanupTempLicenseInfo();
 
@@ -419,6 +420,8 @@ class FWInvitation {
     this.leftCheckCount = this.checkCount;
 
     let obj = this.cloud.eptGenerateInvite();
+    // the invite id is the pairing secret: mask it in every log line of this process, request uris included
+    addMaskedIds(obj.r);
 
     let txtfield = {
       'gid': this.gid,

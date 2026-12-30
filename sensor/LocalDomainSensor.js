@@ -33,6 +33,7 @@ const HOSTS_DIR = f.getRuntimeInfoFolder() + "/hosts";
 const fs = require('fs');
 const Promise = require('bluebird');
 const Constants = require('../net2/Constants.js');
+const { getLocalDomainSuffix } = require('../util/util.js');
 Promise.promisifyAll(fs);
 const { execFile } = require('child-process-promise');
 
@@ -42,17 +43,8 @@ class LocalDomainSensor extends Sensor {
         sem.on('LocalDomainUpdate', async (event) => {
             const macArr = event.macArr || [];
             if (macArr.includes('0.0.0.0')) {
-                if (fc.isFeatureOn(featureName)) {
-                  const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX) || "lan";
-                  let noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
-                  noForward = noForward && JSON.parse(noForward) || false;
-                  // use the highest priority for this directive in case there is another server or server-high directive using another upstream
-                  if (noForward)
-                    await fs.writeFileAsync(LOCAL_DOMAIN_BLOCK_CONF, `server-uhigh=/${suffix}/${BLACK_HOLE}`);
-                  else
-                    await fs.unlinkAsync(LOCAL_DOMAIN_BLOCK_CONF).catch((err) => {});
-                  dnsmasq.scheduleRestartDNSService();
-                }
+                if (fc.isFeatureOn(featureName))
+                  await this.updateLocalDomainBlockConf();
                 await this.localDomainSuffixUpdate();
                 return;
             }
@@ -68,15 +60,31 @@ class LocalDomainSensor extends Sensor {
     async globalOn() {
         await execFile("mkdir", ["-p", HOSTS_DIR]);
         await dnsmasq.writeConfig(ADDN_HOSTS_CONF, "addn-hosts=" + HOSTS_DIR);
-        const suffix = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX) || "lan";
+        await this.updateLocalDomainBlockConf();
+        await this.localDomainSuffixUpdate();
+    }
+
+    // a suffix stored by an older build was never validated, so it is sanitized here too and
+    // not only where it is set: a value that is not a domain name would otherwise keep
+    // injecting directives into the config, or stop dnsmasq from starting
+    async getSuffix() {
+        const stored = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_SUFFIX);
+        const suffix = getLocalDomainSuffix(stored);
+        if (stored && suffix !== stored)
+            log.error(`Stored local domain suffix is not usable, serving`, suffix, `instead of`, stored);
+        return suffix;
+    }
+
+    async updateLocalDomainBlockConf() {
+        const suffix = await this.getSuffix();
         let noForward = await rclient.getAsync(Constants.REDIS_KEY_LOCAL_DOMAIN_NO_FORWARD);
         noForward = noForward && JSON.parse(noForward) || false;
+        // use the highest priority for this directive in case there is another server or server-high directive using another upstream
         if (noForward)
           await dnsmasq.writeConfig(LOCAL_DOMAIN_BLOCK_CONF, `server-uhigh=/${suffix}/${BLACK_HOLE}`);
         else
           await fs.unlinkAsync(LOCAL_DOMAIN_BLOCK_CONF).catch((err) => {});
         dnsmasq.scheduleRestartDNSService();
-        await this.localDomainSuffixUpdate();
     }
 
     async globalOff() {

@@ -39,21 +39,39 @@ class IPSecDockerClient extends DockerBaseVPNClient {
     return `${this.constructor.getConfigDirectory()}/${this.profileId}/files`;
   }
 
+  // files come from the app and may be prepared by someone else, returns the entries that are safe to write
+  _validateFiles(files) {
+    if (!_.isArray(files))
+      throw { code: 400, msg: "'files' should be an array" };
+
+    const filesDir = this._getFilesDir();
+    return files.map((file) => {
+      const { path, content } = file || {};
+      // the path is also used in a docker compose volume, where ":" and "$" have a special meaning
+      if (!_.isString(path) || /[\x00-\x1f\x7f:$]/.test(path))
+        throw { code: 400, msg: "invalid path in 'files'" };
+      const filename = PATH.join(filesDir, path);
+      if (!filename.startsWith(`${filesDir}/`) || filename.endsWith("/"))
+        throw { code: 400, msg: "invalid path in 'files'" };
+      if (!_.isString(content))
+        throw { code: 400, msg: "invalid content in 'files'" };
+      const permission = String(file.permission || "644");
+      if (!/^0?[0-7]{3}$/.test(permission))
+        throw { code: 400, msg: "invalid permission in 'files'" };
+      return { filename, content, permission };
+    });
+  }
+
   async checkAndSaveProfile(value) {
+    // validate everything first, so that a rejected profile does not affect the existing one
+    const files = this._validateFiles(value.files || []);
     await super.checkAndSaveProfile(value);
-    const files = value.files || [];
     // copy the file content to the same relative path under docker config directory, which will be mapped as volume into container
     await execFile("sudo", ["rm", "-rf", this._getFilesDir()]).catch((err) => {});
-    for (const file of files) {
-      const path = file.path;
-      const content = file.content;
-      const permission = file.permission || "644";
-      const filename = `${this._getFilesDir()}/${path}`;
-      const dirname = PATH.dirname(filename);
-      const basename = PATH.basename(filename);
-      await fs.mkdirAsync(dirname, {recursive: true, mode: 0o755});
-      await fs.writeFileAsync(`${dirname}/${basename}`, content, {encoding: "utf8"});
-      await execFile("chmod", [String(permission), `${dirname}/${basename}`]);
+    for (const { filename, content, permission } of files) {
+      await fs.mkdirAsync(PATH.dirname(filename), {recursive: true, mode: 0o755});
+      await fs.writeFileAsync(filename, content, {encoding: "utf8"});
+      await execFile("chmod", [permission, filename]);
     }
   }
 

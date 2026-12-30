@@ -427,6 +427,11 @@ class Identity extends Monitorable {
       return [];
     }
   }
+
+  // getIPs() returns [] both for an identity with no IP and for one whose IPs are not loaded yet
+  isIPLoaded() {
+    return _.isArray(this._ips);
+  }
 }
 
 module.exports = Identity;

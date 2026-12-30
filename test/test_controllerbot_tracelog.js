@@ -151,6 +151,11 @@ describe('Test ControllerBot.recordTracelog msp.data', function () {
       value: { type: 'ipsec', profileId: 'ip1', config: {}, files: [{ path: 'certs/client.key', content: '-----BEGIN PRIVATE KEY-----', permission: '600' }] },
       expected: { type: 'ipsec', profileId: 'ip1', config: {}, files: [{ path: 'certs/client.key', content: R, permission: '600' }] },
     },
+    {
+      name: 'ipsec client.p12',
+      value: { type: 'ipsec', profileId: 'ip2', config: { type: 'ikev2-p12', 'client.p12': 'MIIK', password: 'pw', identity: 'id', server: 'vpn.example.com' } },
+      expected: { type: 'ipsec', profileId: 'ip2', config: { type: 'ikev2-p12', 'client.p12': R, password: R, identity: 'id', server: 'vpn.example.com' } },
+    },
   ];
 
   // fields named as secrets are masked where each sink writes: Trace.log formats through redactLog

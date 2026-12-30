@@ -32,8 +32,8 @@ popd
 : ${FW_ENDPOINT:=$(get_cloud_endpoint)}
 FW_VERSION=$(cat $FIREWALLA_HOME/net2/config.json | jq .version)
 FW_URL="${FW_ENDPOINT}?type=box_update&model=${FIREWALLA_PLATFORM}&branch=${FW_BRANCH}&version=${FW_VERSION}"
-FWACMD="curl -s --max-time 5 -H 'Authorization: Bearer $(redis-cli hget sys:ept token)' '$FW_URL' | jq 'if (. | length) > 0 then .[0].pause else null end' "
-pause=$(eval $FWACMD)
+# printf is a shell builtin: the header reaches curl on stdin, never as a process argument
+pause=$(printf 'Authorization: Bearer %s\n' "$(redis-cli hget sys:ept token)" | curl -s --max-time 5 -H @- "$FW_URL" | jq 'if (. | length) > 0 then .[0].pause else null end')
 if [ "$pause" == "true" ];
 then
     echo "======= FIREWALLA CANARY NO UPGRADING FOR CLOUD DECISION (pause=$pause)======="
