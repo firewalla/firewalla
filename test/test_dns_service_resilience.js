@@ -231,6 +231,7 @@ describe('DNS service config resilience', () => {
       },
       'child-process-promise': { exec: async () => ({}) },
       '../../net2/Firewalla.js': { getFirewallaHome: () => '/tmp/firewalla', getRuntimeInfoFolder: () => '/tmp/runtime' },
+      '../../util/DNSUpstreamHealthCheck.js': { createCacheFlusher: () => async () => {} },
       '../../util/util.js': { fileRemove: async () => {} },
       mustache: { render: () => '' },
       '../vpnclient/VPNClient': { getRouteMarkKey: () => 'mark' },
