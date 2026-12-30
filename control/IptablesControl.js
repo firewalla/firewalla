@@ -15,7 +15,7 @@
 'use strict'
 
 const log = require('../net2/logger.js')(__filename);
-const { exec } = require('child-process-promise');
+const { exec, execFile } = require('child-process-promise');
 const { Rule } = require('../net2/Iptables.js');
 const f = require('../net2/Firewalla.js');
 const path = require('path');
@@ -125,14 +125,14 @@ class IptablesControl extends ModuleControl {
     });
   }
 
+  emptyQueue() {
+    return this._emptyState(true);
+  }
+
   /**
    * Process queued rules (called by BlockControl when ready)
    */
-  async processRules(fromInitialization = false) {
-    // snapshot & clear queue early (new requests will be handled in next round)
-    const queued = this.queuedRules;
-    this.queuedRules = this._emptyState(true);
-
+  async processRules(queued, fromInitialization = false) {
     // the setup script skeleton seeds the desired FW_ state, aggregatedRules is
     // maintained incrementally after that and never re-derived from the kernel. The
     // chain dump is only needed for the reap, which only runs at initialization.
@@ -238,8 +238,8 @@ class IptablesControl extends ModuleControl {
     log.debug('Dumping current iptables chains');
     try {
       const [v4Result, v6Result] = await Promise.all([
-        exec('sudo iptables-save', { timeout: 30000 }),
-        exec('sudo ip6tables-save', { timeout: 30000 })
+        execFile('sudo', ['iptables-save'], { timeout: 30000 }),
+        execFile('sudo', ['ip6tables-save'], { timeout: 30000 })
       ]);
 
       for (const [family, output] of [[4, v4Result.stdout], [6, v6Result.stdout]]) {
@@ -488,7 +488,9 @@ class IptablesControl extends ModuleControl {
       if (operation !== '-N') {
         const undeclared = [rule.chain, rule.jump].find(c => this.isFWChain(c) && !agg.chains[c]);
         if (undeclared) {
-          log.error(`v${family} ${table}: refers to undeclared chain ${undeclared}, skipped`, operation, essential);
+          // a delete from a chain that does not exist is a no-op, as -C && -D is in the autonomous phase
+          const logLevel = ['-D', '-F', '-X'].includes(operation) ? log.debug : log.error;
+          logLevel(`v${family} ${table}: refers to undeclared chain ${undeclared}, skipped`, operation, essential);
           continue;
         }
       }

@@ -196,6 +196,7 @@ class FlowAggregationSensor extends Sensor {
     // so top-flow queries can decode it instead of resolving intel:ip at read time
     const categoryCode = !local && flow.intel && flow.intel.category ?
       await intelTool.categoryToNumber(flow.intel.category) : undefined;
+    const cc = !local && intelTool.getIntelCategory(flow.intel);
     const key = `${mac}:${local ? dmac : ip}:${fd}${dp ? `:${dp}` : ""}${domain ? `:${domain}` : ""}`;
     for (const uidTickKey of uidTickKeys) {
       if (!this.trafficCache[uidTickKey])
@@ -231,8 +232,12 @@ class FlowAggregationSensor extends Sensor {
 
         this.trafficCache[uidTickKey][key] = t;
       }
-      if (categoryCode && !t.c)
+      // cc belongs to the record that supplied c
+      if (categoryCode && !t.c) {
         t.c = categoryCode;
+        if (cc)
+          t.cc = cc;
+      }
       t.upload += (fd === "out" ? rb : ob);
       t.download += (fd === "out" ? ob : rb);
 
@@ -313,7 +318,10 @@ class FlowAggregationSensor extends Sensor {
         } else {
           if (!dp)
             return;
-          const key = `${mac}:${dir=='L'?dmac:fd=="out"?flow.sh:flow.dh}:${fd}:${dp}`
+          // the host ACLAuditLogPlugin found for the blocked connection, the only name an ipB
+          // top flow can show once query-time intel lookups are skipped
+          const domain = flow.af && Object.keys(flow.af)[0];
+          const key = `${mac}:${dir=='L'?dmac:fd=="out"?flow.sh:flow.dh}:${fd}:${dp}${domain ? `:${domain}` : ""}`
           for (const uidTickKey of uidTickKeys) {
             if (!this.ipBlockCache[uidTickKey])
               this.ipBlockCache[uidTickKey] = {};
@@ -343,6 +351,10 @@ class FlowAggregationSensor extends Sensor {
               }
               if (flow.c)
                 t.c = flow.c;
+              if (flow.cc)
+                t.cc = flow.cc;
+              if (domain)
+                t.domain = domain;
               this.ipBlockCache[uidTickKey][key] = t;
             }
             t.count += flow.ct;
@@ -366,6 +378,8 @@ class FlowAggregationSensor extends Sensor {
               t.reason = reason;
             if (flow.c)
               t.c = flow.c;
+            if (flow.cc)
+              t.cc = flow.cc;
             this.dnsBlockCache[uidTickKey][key] = t;
           }
           t.count += flow.ct;

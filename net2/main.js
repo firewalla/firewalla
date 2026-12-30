@@ -31,6 +31,7 @@ const sem = require('../sensor/SensorEventManager.js').getInstance();
 const fs = require('fs');
 
 const platform = require('../platform/PlatformLoader.js').getPlatform();
+const { gc } = require('../util/util.js');
 
 function updateTouchFile() {
   const mainTouchFile = "/dev/shm/main.touch";
@@ -43,6 +44,7 @@ function updateTouchFile() {
 }
 
 const rclient = require('../util/redis_manager.js').getRedisClient()
+const pclient = require('../util/redis_manager.js').getPublishClient()
 rclient.del('sys:bone:url') // always try configured server for 1st checkin
 
 const bone = require("../lib/Bone.js");
@@ -119,6 +121,13 @@ async function run0() {
       log.error("Got error when checkin, err", err);
       // running firewalla in non-license mode if checkin failed, do not return, continue run()
     })
+
+    // mspd's own check-in at boot usually fails before the network is ready and is not retried for hours
+    if (platform.getName() === 'crystal') {
+      pclient.publishAsync('mspd_update', '').catch((err) => {
+        log.error("Failed to trigger mspd checkin", err);
+      })
+    }
 
     await run();
   } else {
@@ -261,7 +270,10 @@ async function run() {
     try {
       await policyManager.flush()
     } catch(err) {
-      log.error("Failed to setup iptables basic rules, skipping applying existing policy rules", err);
+      // without the basic rules IPTABLES_READY is never emitted, so its listeners never run:
+      // new devices are dropped and policies are not enforced. systemd restarts FireMain instead
+      log.error("Failed to setup iptables basic rules, exiting so FireMain restarts", err);
+      setTimeout(() => process.exit(1), 1000 * 5); // give the logger time to write the error
       return;
     }
 
@@ -314,10 +326,9 @@ async function run() {
 
     try {
       await pm2.cleanupPolicyData()
-      //await pm2.enforceAllPolicies()
-      await pm2.checkRunPolicies(true)
+      await pm2.enforceAllPolicies()
     } catch (err) {
-      log.error("Failed to cleanup policy & check run policy rules: ", err);
+      log.error("Failed to cleanup policy & enforce policy rules: ", err);
     }
     require('./UpgradeManager').finishUpgrade();
 
@@ -329,8 +340,7 @@ async function run() {
     const {rss, heapTotal, heapUsed, external, arrayBuffers} = process.memoryUsage();
     log.info(`Before GC, RSS is ${Math.floor(rss / 1000000)}, heapTotal is ${Math.floor(heapTotal / 1000000)}, heapUsed is ${Math.floor(heapUsed / 1000000)}, external is ${Math.floor(external / 1000000)}, arrayBuffers is ${Math.floor(arrayBuffers / 1000000)}`);
     try {
-      if (global.gc) {
-        global.gc();
+      if (gc()) {
         const {rss, heapTotal, heapUsed, external, arrayBuffers} = process.memoryUsage();
         log.info(`After GC, RSS is ${Math.floor(rss / 1000000)}, heapTotal is ${Math.floor(heapTotal / 1000000)}, heapUsed is ${Math.floor(heapUsed / 1000000)}, external is ${Math.floor(external / 1000000)}, arrayBuffers is ${Math.floor(arrayBuffers / 1000000)}`);
       }
@@ -346,8 +356,7 @@ async function run() {
     log.info(`Before GC, RSS is ${Math.floor(rss / 1000000)}, heapTotal is ${Math.floor(heapTotal / 1000000)}, heapUsed is ${Math.floor(heapUsed / 1000000)}, external is ${Math.floor(external / 1000000)}, arrayBuffers is ${Math.floor(arrayBuffers / 1000000)}`);
     if (rss / 1000000 >= platform.getGCMemoryForMain()) {
         try {
-          if (global.gc) {
-            global.gc();
+          if (gc()) {
             const {rss, heapTotal, heapUsed, external, arrayBuffers} = process.memoryUsage();
             log.info(`After GC protect, RSS is ${Math.floor(rss / 1000000)}, heapTotal is ${Math.floor(heapTotal / 1000000)}, heapUsed is ${Math.floor(heapUsed / 1000000)}, external is ${Math.floor(external / 1000000)}, arrayBuffers is ${Math.floor(arrayBuffers / 1000000)}`);
           }
