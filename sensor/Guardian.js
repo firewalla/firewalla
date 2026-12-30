@@ -433,7 +433,9 @@ module.exports = class {
     const region = await this.getRegion();
     const business = await this.getBusiness();
     if (business) delete business.jwtToken;
-    return { server, region, business, alias: this.name };
+    // whether the session is on: a signed-out session keeps its server, stop() and reset() turn this off
+    const adminStatus = await this.isAdminStatusOn();
+    return { server, region, business, alias: this.name, adminStatus };
   }
 
   isSocketConnected() {
