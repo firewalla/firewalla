@@ -34,7 +34,7 @@ const config = require('../../net2/config.js');
 const fConfig = require('../../net2/config.js').getConfig();
 const { delay } = require('../../util/util.js')
 const { rrWithErrHandling } = require('../../util/requestWrapper.js')
-const { encodeFields, verifyMessage } = require('../../util/signedMessage.js')
+const { encodeFields, verifyMessage, checkMemberKey } = require('../../util/signedMessage.js')
 const rclient = require('../../util/redis_manager.js').getRedisClient()
 // const sem = require('../../sensor/SensorEventManager.js').getInstance();
 const era = require('../../event/EventRequestApi.js')
@@ -1721,7 +1721,7 @@ let legoEptCloud = class {
   }
 
   reKeyForEpt(skey, eid, ept, gid) {
-    const publicKey = ept.publicKey;
+    const publicKey = checkMemberKey(ept.publicKey, eid);
 
     log.debug("rekeying with symmetriKey for ept", eid);
     const symmetricKey = this.privateDecrypt(this.myPrivateKey, skey.key);
@@ -1805,12 +1805,20 @@ let legoEptCloud = class {
     const ts = new Date() / 1;
     const ttl = options.ttl || 3600 * 24 * 7;
 
-    const pubkeys = await this.getPublicKeys(gid);
+    // its own key is at hand, so that the box never misses a key that the others get
+    const pubkeys = Object.assign({}, await this.getPublicKeys(gid), {[this.eid]: this.mypubkeyfile});
 
     const rkeyPayload = {};
 
     for(const eid in pubkeys) {
-      const pubkey = pubkeys[eid];
+      let pubkey;
+      try {
+        pubkey = checkMemberKey(pubkeys[eid], eid);
+      } catch (err) {
+        // the others still get the new key
+        log.error("No new key for member", eid, err.message);
+        continue;
+      }
 
       const {key, sign} = this.encryptedAndSign(ts, ttl, newKey, pubkey);
 
