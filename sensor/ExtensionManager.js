@@ -16,6 +16,7 @@
 
 const Constants = require('../net2/Constants.js');
 const log = require('../net2/logger.js')(__filename)
+const ActionOpData = require('../lib/ActionOpData.js');
 const Promise = require('bluebird')
 const rclient = require('../util/redis_manager.js').getRedisClient();
 
@@ -83,7 +84,7 @@ class ExtensionManager {
   }
 
   get(key, msg, data) {
-    log.verbose('get', key, msg, data)
+    log.verbose('get', key, ActionOpData.forLog(msg), data)
     if(this.hasGet(key)) {
       return this.onGets[key](msg, data)
     }
@@ -92,7 +93,7 @@ class ExtensionManager {
   }
 
   set(key, msg, data) {
-    log.verbose('set', key, msg, data)
+    log.verbose('set', key, ActionOpData.forLog(msg), data)
     if(this.hasSet(key)){
       return this.onSets[key](msg, data)
     }
@@ -101,7 +102,7 @@ class ExtensionManager {
   }
 
   cmd(key, msg, data) {
-    log.verbose('cmd', key, msg, data)
+    log.verbose('cmd', key, ActionOpData.forLog(msg), data)
     if(this.hasCmd(key)){
       return this.onCmds[key](msg, data)
     }
@@ -115,7 +116,8 @@ class ExtensionManager {
 
   async _precedeRecord(msgid, data) {
     await rclient.setAsync(Constants.REDIS_KEY_HISTORY_MSG_PREFIX + msgid, JSON.stringify(data));
-    rclient.expireAsync(Constants.REDIS_KEY_HISTORY_MSG_PREFIX + msgid, 120); // expire in 2 min
+    // a failed expiry is the caller's recording failure, never an unhandled rejection
+    await rclient.expireAsync(Constants.REDIS_KEY_HISTORY_MSG_PREFIX + msgid, 120); // expire in 2 min
   }
 }
 
