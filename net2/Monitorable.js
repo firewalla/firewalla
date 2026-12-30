@@ -26,6 +26,7 @@ const lock = new AsyncLock();
 
 const util = require('util')
 const _ = require('lodash');
+const ActionOpData = require('../lib/ActionOpData.js');
 const Constants = require('./Constants.js');
 const uuid = require('uuid');
 const POLICY_KEYS_SYNC_TO_MSP = ["tags", "userTags"];
@@ -151,7 +152,7 @@ class Monitorable {
       };
       if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {
         await gs.enqueueOpToMsp(msg).catch((err) => {
-          log.error("Failed to enqueue op to msp", err);
+          log.error("Failed to enqueue op to msp", ActionOpData.errText(err));
         });
       }
     }

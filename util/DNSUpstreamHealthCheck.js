@@ -302,11 +302,47 @@ function summarizeProbeResults(results) {
   };
 }
 
+const CONTROL_TIMEOUT_MS = 1000;
+
+// Returns a function that drops names from a local caching resolver's cache
+// through its control channel, so a health probe that follows has to reach the
+// upstream instead of being answered from the cache (or from a stale entry once
+// the upstream is gone). The returned function never throws: when the channel
+// is not there (skipCode, e.g. the resolver is not running) the cache is left as
+// it is. connect: net.connect options; prefix: protocol prefix of the command.
+function createCacheFlusher({ connect, prefix = '', skipCode, label }) {
+  let failing = false;
+  return async function flushCache(names) {
+    for (const name of names) {
+      const reply = await new Promise((resolve) => {
+        let data = '';
+        const socket = net.connect(connect);
+        socket.setTimeout(CONTROL_TIMEOUT_MS);
+        socket.on('connect', () => socket.end(`${prefix}flush ${name}\n`));
+        socket.on('data', (chunk) => { data += chunk; });
+        socket.on('timeout', () => { socket.destroy(); resolve('error timeout'); });
+        socket.on('error', (err) => resolve(err.code === skipCode ? 'skip' : `error ${err.message}`));
+        socket.on('close', () => resolve(data.trim()));
+      });
+      if (reply === 'skip')
+        return;
+      // health checks run every minute; report a failure once, not every time
+      const failed = !reply.startsWith('ok');
+      if (failed && !failing)
+        log.warn(`Failed to flush ${name} from ${label} cache:`, reply);
+      else if (!failed && failing)
+        log.info(`Flushing ${label} cache works again`);
+      failing = failed;
+    }
+  };
+}
+
 module.exports = {
   DEFAULT_TIMEOUT,
   DEFAULT_TRIES,
   DEFAULT_VERIFICATION_DOMAINS,
   buildDigArgs,
+  createCacheFlusher,
   encodeQuery,
   getVerificationDomains,
   normalizeServerSpec,
