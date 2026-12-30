@@ -90,8 +90,10 @@ class UnboundPlugin extends HealthCheckMixin(DnsServicePluginBase) {
   }
 
   async probeHealth() {
+    const domains = dnsHealth.getVerificationDomains(this.getHealthCheckDomains());
+    await unbound.flushCache(domains);
     const result = await dnsHealth.probeLocalServer(Constants.LOCALHOST, unbound.getLocalPort(), {
-      domains: this.getHealthCheckDomains(),
+      domains,
       timeout: this.healthCheckTimeout,
       tries: this.healthCheckTries
     });

@@ -25,6 +25,8 @@ const log = require('../net2/logger.js')(__filename);
 const asyncNative = require('../util/asyncNative.js');
 
 const ControllerBot = require('../lib/ControllerBot.js');
+const ActionOp = require('../lib/ActionOp.js');
+const ActionOpData = require('../lib/ActionOpData.js');
 
 const sem = require('../sensor/SensorEventManager.js').getInstance();
 
@@ -146,6 +148,7 @@ const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const conncheck = require('../diagnostic/conncheck.js');
 const { delay, difference, networkChanges, withoutNewUuids, versionCompare, isValidCommonName, isCategoryDomainValid, isLocalDomainSuffixValid, gc, getPreferredName, alarmRef } = require('../util/util.js');
+const { policyDifference, storedForm, ruleUpdateDifference, portForwardChange } = require('../lib/PolicyDiff.js');
 const { localDayStart } = require('../util/TimeSlot.js');
 const FRPSUCCESSCODE = 0;
 // copied from the alarm or traffic a rule was made from (AlarmManager2.buildPolicyFromAlarm, SuricataDetect) or its hits, not what the rule
@@ -395,7 +398,7 @@ class netBot extends ControllerBot {
           ts: Date.now() / 1000
         };
         await gs.enqueueOpToMsp(op).catch((err) => {
-          log.error("Failed to enqueue op to msp", err);
+          log.error("Failed to enqueue op to msp", ActionOpData.errText(err));
         });
       }
     }
@@ -592,13 +595,14 @@ class netBot extends ControllerBot {
     }
   }
 
-  // recordedOrigin replaces the changed fields as the recorded origin, the diff is still taken from orig
-  async _precedeRecord(msgid, orig, value, recordedOrigin) {
+  // recordedOrigin replaces the changed fields as the recorded origin, the diff is still taken from orig.
+  // policy: a set policy request's { defaults, merged, decided }, see PolicyDiff policyDifference()
+  async _precedeRecord(msgid, orig, value, recordedOrigin, policy) {
     try {
       const data = {};
       if (value !== undefined && _.isObject(orig) && _.isObject(value)) {
         data.origin = _.pick(orig, Object.keys(value));
-        data.diff = difference(value, data.origin);
+        data.diff = policy ? policyDifference(value, orig, policy.defaults, policy) : difference(value, data.origin);
         if (recordedOrigin) data.origin = recordedOrigin;
       } else {
         data.origin = orig;
@@ -606,6 +610,14 @@ class netBot extends ControllerBot {
       await extMgr._precedeRecord(msgid, data);
     } catch (err) {
       log.debug("Failed to record preceding state for", msgid, err.message);
+    }
+  }
+
+  async _precedeRuleUpdate(msgid, origin, diff) {
+    try {
+      await extMgr._precedeRecord(msgid, { origin, diff });
+    } catch (err) {
+      log.debug("Failed to record preceding rule for", msgid, err.message);
     }
   }
 
@@ -1115,16 +1127,39 @@ class netBot extends ControllerBot {
             throw { code: 400, msg: "invalid profileId" };
         }
 
+        // tag id lists as the loop below stores them, so the diff compares like with like
+        value = storedForm(value);
+        // also refreshes the cached policy the setters compare against (Monitorable setPolicyAsync())
         const orig = await monitorable.loadPolicyAsync();
-        await this._precedeRecord(msg.id, orig, value);
-        // a port forward request looks the same added or edited: the forwarder's own match tells
-        if (target === "0.0.0.0" && _.isPlainObject(value.portforward)) {
-          const pf = value.portforward;
-          const PortForward = require('../extension/portforward/portforward.js');
-          const config = await rclient.getAsync('extension.portforward.config').then(JSON.parse).catch(() => null);
-          const found = PortForward.prototype.find.call({ config: config || { maps: [] } }, pf) >= 0;
-          this.noteRequestChange(msg, pf.state === false || pf.state === 0 ? "deleted" : found ? "updated" : "created");
+        // the rest only records the request: a failure here loses the record, never the change
+        let pfChange = null;
+        try {
+          let recorded = orig;
+          // _notify() writes the system's notify whatever the target: diff and record against that one
+          if (_.has(value, "notify") && monitorable !== this.hostManager) {
+            const systemPolicy = await this.hostManager.loadPolicyAsync();
+            recorded = _.has(systemPolicy, "notify") ? Object.assign({}, orig, { notify: systemPolicy.notify }) : _.omit(orig, "notify");
+          }
+          // a port forward request looks the same added or edited: the forwarder's own match tells
+          if (_.isPlainObject(value.portforward)) {
+            const PortForward = require('../extension/portforward/portforward.js');
+            const config = await rclient.getAsync('extension.portforward.config').then(JSON.parse).catch(() => null);
+            const maps = _.isArray(_.get(config, "maps")) ? config.maps : [];
+            pfChange = portForwardChange(value.portforward, maps, pf => PortForward.prototype.find.call({ config: { maps } }, pf));
+          }
+          // origin is recorded as stored; a key never stored is no change when the request sends its default.
+          // The system setter merges some keys into the stored object (HostManager setPolicyAsync()); the forwards
+          // live in extension.portforward.config, not in the policy
+          await this._precedeRecord(msg.id, recorded, value, undefined, {
+            defaults: monitorable.constructor.defaultPolicy(),
+            merged: monitorable === this.hostManager ? HostManager.mergedPolicyKeys() : [],
+            decided: pfChange ? { portforward: pfChange.changed } : {},
+          });
+        } catch (err) {
+          log.debug("Failed to record preceding policy for", msg.id, err.message);
         }
+        if (target === "0.0.0.0" && pfChange)
+          this.noteRequestChange(msg, pfChange.change);
 
         let skipBgSave = false;
         const valueKeys = Object.keys(value);
@@ -1148,11 +1183,7 @@ class netBot extends ControllerBot {
             if (target != '0.0.0.0' && !_.has(monitorable.policy, o)) continue
           }
 
-          for (const type of Object.keys(Constants.TAG_TYPE_MAP)) {
-            const config = Constants.TAG_TYPE_MAP[type];
-            if (o === config.policyKey && _.isArray(policyData))
-              policyData = policyData.map(String);
-          }
+          // tag id lists come as strings, storedForm() above
           await monitorable.setPolicyAsync(o, policyData);
         }
 
@@ -1165,7 +1196,7 @@ class netBot extends ControllerBot {
       }
       case "host": {
         let data = msg.data;
-        log.info("Setting Host", msg);
+        log.info("Setting Host", ActionOpData.forLog(msg));
 
         const { name } = data.value
         if (!name) {
@@ -1196,7 +1227,7 @@ class netBot extends ControllerBot {
       }
       case "tag": {
         let data = msg.data;
-        log.info("Setting tag", msg);
+        log.info("Setting tag", ActionOpData.forLog(msg));
 
         if (!data.value.name) {
           throw new Error("tag name required for setting name")
@@ -2831,11 +2862,15 @@ class netBot extends ControllerBot {
           throw { code: 409, msg: "policy already exists", data: samePolicies[0] }
         } else {
           // the whole rule, so the record still names it after the rule is deleted (#11892),
-          // without the raw flow of its last hit
-          await this._precedeRecord(msg.id, oldPolicy, policy, oldPolicy && _.omit(oldPolicy, ALARM_DERIVED_RULE_FIELDS));
+          // without the raw flow of its last hit. Nothing is stored yet: an update that fails changed no field
+          const origin = oldPolicy && _.omit(oldPolicy, ALARM_DERIVED_RULE_FIELDS);
+          await this._precedeRuleUpdate(msg.id, origin, []);
           policy.updatedTime = Date.now() / 1000;
           await pm2.updatePolicyAsync(policy)
           const newPolicy = await pm2.getPolicy(pid)
+          // the fields the update changed, read back as the box stores them: the App sends numbers for what
+          // redis keeps as strings, and the whole rule with the fields the box sets itself
+          if (newPolicy) await this._precedeRuleUpdate(msg.id, origin, ruleUpdateDifference(policy, oldPolicy, newPolicy));
           pm2.tryPolicyEnforcement(newPolicy, 'reenforce', oldPolicy)
           sem.emitEvent({
             type: "Policy:Updated",
@@ -4468,6 +4503,9 @@ class netBot extends ControllerBot {
 
     if (rawmsg.mtype === "msg" && rawmsg.message.type === 'jsondata') {
       let msg = rawmsg.message.obj;
+      // first thing, so every reply below (refusals included), the handler, the MSP queue and the trace log
+      // see it; each batch child comes through here too
+      if (msg && msg.data) msg.data = ActionOp.normalize(msg.data);
       try {
         const appInfo = _.get(rawmsg, ['message', 'appInfo'])
         const { eid, version } = appInfo
@@ -4487,7 +4525,7 @@ class netBot extends ControllerBot {
               ? _.get(rawmsg, 'message.obj.data.value', []).map(c => `mtype: ${c.mtype} item: ${c.data && c.data.item} target: ${c.target}, msgid: ${c.id}`)
               : `mtype: ${mtype} item: ${item} target: ${msg.target}, msgid: ${msg.id}`
           );
-          log.verbose(rawmsg.message)
+          log.verbose(ActionOpData.forLog(rawmsg.message))
         }
 
         // record api stats asynchronously
@@ -4647,7 +4685,7 @@ class netBot extends ControllerBot {
                 if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {
                   const op = Object.assign({response: result}, msg);
                   await gs.enqueueOpToMsp(op).catch((err) => {
-                    log.error("Failed to enqueue op to msp", err);
+                    log.error("Failed to enqueue op to msp", ActionOpData.errText(err));
                   });
                 }
               }
@@ -4692,7 +4730,7 @@ class netBot extends ControllerBot {
                   if (gs && fc.isFeatureOn(Constants.FEATURE_MSP_SYNC_OPS)) {
                     const op = Object.assign({response: result}, msg);
                     await gs.enqueueOpToMsp(op).catch((err) => {
-                      log.error("Failed to enqueue op to msp", err);
+                      log.error("Failed to enqueue op to msp", ActionOpData.errText(err));
                     });
                   }
                 }
@@ -4712,7 +4750,7 @@ class netBot extends ControllerBot {
           }
         }
       } catch(err) {
-        log.error('Error process message', err)
+        log.error('Error process message', ActionOpData.errText(err))
         return this.simpleTxData(msg, {}, err, cloudOptions);
       }
     } else {
@@ -4770,7 +4808,7 @@ class netBot extends ControllerBot {
         result = await this.msgHandlerAsync(gid, copyRawmsg);
       } catch (err) {
         error = err;
-        log.info(`batch handler error`, obj, err);
+        log.info(`batch handler error`, ActionOpData.forLog(obj), ActionOpData.errText(err));
       }
       results.push({
         msg: obj,

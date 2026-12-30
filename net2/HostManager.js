@@ -57,6 +57,7 @@ const sensorLoader = require('../sensor/SensorLoader.js');
 const { countUniqueDests, countUniqueDestFields, effectiveBlockStatsSettings } = require('../sensor/BlockStatsFilter.js');
 
 const AlarmManager2 = require('../alarm/AlarmManager2.js');
+const ActionOpData = require('../lib/ActionOpData.js');
 const alarmManager2 = new AlarmManager2();
 
 const PolicyManager2 = require('../alarm/PolicyManager2.js');
@@ -372,7 +373,8 @@ module.exports = class HostManager extends Monitorable {
       archiveAlarm: true,
       alarmMoreItems: true,
       ignoreAlarm: true,
-      reportAlarm: true
+      reportAlarm: true,
+      [ActionOpData.APP_FEATURE]: true
     }
 
     json.runtimeFeatures = fc.getFeatures()
@@ -2737,9 +2739,12 @@ module.exports = class HostManager extends Monitorable {
     return { multiClients: [ ...dropped.map(c => HostManager._vpnClientStop(c)), ...HostManager.vpnClientsOf(value) ] };
   }
 
+  // the policy keys setPolicyAsync() merges into the stored object, a sub-key the request leaves out stays
+  static mergedPolicyKeys() { return ['dnsmasq', 'vpn'] }
+
   async setPolicyAsync(name, policy, syncToMsp = false) {
     if (!this.policy) await this.loadPolicyAsync();
-    if (name == 'dnsmasq' || name == 'vpn') {
+    if (HostManager.mergedPolicyKeys().includes(name)) {
       policy = Object.assign({}, this.policy[name], policy)
     }
 
