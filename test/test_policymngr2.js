@@ -1426,3 +1426,54 @@ describe('Test one time rule with a future start time', function() {
     });
   });
 });
+
+describe('Test OSI update on rule changes', function() {
+  const sem = require('../sensor/SensorEventManager.js').getInstance();
+  const Message = require('../net2/Message.js');
+  const pm2 = new PolicyManager2();
+  const saved = {};
+  let updates;
+
+  beforeEach(() => {
+    updates = 0;
+    Object.assign(saved, { send: sem.sendEventToFireMain, _enforce: pm2._enforce, _unenforce: pm2._unenforce,
+      activated: pm2.notifyPolicyActivated, deactivated: pm2.notifyPolicyDeactivated });
+    sem.sendEventToFireMain = (event) => { if (event.type === Message.MSG_OSI_UPDATE_NOW) updates++; };
+    pm2._enforce = pm2._unenforce = async () => {};
+    pm2.notifyPolicyActivated = pm2.notifyPolicyDeactivated = () => {};
+  });
+  afterEach(() => {
+    sem.sendEventToFireMain = saved.send;
+    pm2._enforce = saved._enforce;
+    pm2._unenforce = saved._unenforce;
+    pm2.notifyPolicyActivated = saved.activated;
+    pm2.notifyPolicyDeactivated = saved.deactivated;
+  });
+
+  const updatesOf = async (rule) => {
+    const policy = new Policy(Object.assign({ pid: 'testOSI' }, rule));
+    updates = 0;
+    await pm2.enforce(policy);
+    await pm2.unenforce(policy);
+    return updates;
+  };
+
+  it('asks for one when a rule OSI holds targets for is added and removed', async () => {
+    for (const rule of [
+      { action: 'block', type: 'mac', target: 'TAG', direction: 'bidirection', tag: ['tag:1'] },
+      { action: 'block', type: 'mac', target: 'TAG', direction: 'outbound', scope: ['20:6D:31:00:00:01'] },
+      { action: 'block', type: 'intranet', direction: 'bidirection', tag: ['tag:1'] },
+      { action: 'route', type: 'mac', target: 'TAG', routeType: 'hard', wanUUID: 'VC:test', tag: ['tag:1'] },
+    ])
+      expect(await updatesOf(rule)).to.equal(2);
+  });
+
+  it('does not ask for one on other block and allow rules', async () => {
+    for (const rule of [
+      { action: 'block', type: 'dns', target: 'example.com', direction: 'bidirection' },
+      { action: 'block', type: 'mac', target: 'TAG', direction: 'inbound' },
+      { action: 'allow', type: 'mac', target: 'TAG', direction: 'bidirection' },
+    ])
+      expect(await updatesOf(rule)).to.equal(0);
+  });
+});

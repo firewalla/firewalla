@@ -1245,11 +1245,7 @@ class PolicyManager2 {
 
   async getHighImpactfulRules() {
     const policies = await this.loadActivePoliciesAsync();
-    return policies.filter((x) => {
-      return x.isRouteRuleToVPN() ||
-        x.isBlockingInternetRule() ||
-        x.isBlockingIntranetRule();
-    });
+    return policies.filter(x => x.isHighImpactful());
   }
 
   async enforceAllPolicies() {
@@ -1488,16 +1484,20 @@ class PolicyManager2 {
       const action = policy.action || "block";
       if (action === "block" || action === "app_block") {
         blockControl.scheduleRefreshConnmark();
-      } else if (action === "route") {
-        sem.sendEventToFireMain({
-          type: Message.MSG_OSI_UPDATE_NOW,
-          message: ""
-        });
       }
+      this._requestOSIUpdate(policy);
     }
   }
 
-
+  // the targets OSI holds at the next startup have to be listed again when such a rule comes or goes
+  _requestOSIUpdate(policy) {
+    if (policy.action === "route" || policy.isHighImpactful())
+      sem.sendEventToFireMain({
+        type: Message.MSG_OSI_UPDATE_NOW,
+        message: "",
+        suppressEventLogging: true
+      });
+  }
 
   async _enforceBypass(bypassPolicy) {
     await this._applyBypass(bypassPolicy, "enforce");
@@ -2587,12 +2587,8 @@ class PolicyManager2 {
     } finally {
       if (policy.action === "allow") {
         blockControl.scheduleRefreshConnmark();
-      } else if (policy.action === "route") {
-        sem.sendEventToFireMain({
-          type: Message.MSG_OSI_UPDATE_NOW,
-          message: ""
-        });
       }
+      this._requestOSIUpdate(policy);
     }
   }
 

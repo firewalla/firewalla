@@ -35,6 +35,7 @@ const tagManager = require('../net2/TagManager');
 const networkProfileManager = require('../net2/NetworkProfileManager.js');
 const identityManager = require('../net2/IdentityManager.js');
 const virtWanGroupManager = require('../net2/VirtWanGroupManager.js');
+const Ipset = require('../net2/Ipset.js');
 
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
@@ -122,6 +123,7 @@ class OSIPlugin extends Sensor {
     this.appliedTags = {};
     this.tagsTrackingForMac = {};
     this.tagsTrackingForSubnet = {};
+    this.heldMembers = {};
 
     sem.once(Message.MSG_OSI_NETWORK_PROFILE_INITIALIZED, async () => {
       // once this message is received, c_lan_set and monitored_net_set is fully populated, VPN client, PBR and intranet/internet rules can work properly
@@ -181,7 +183,7 @@ class OSIPlugin extends Sensor {
       if (event.phase !== 'autonomous' || this.queuesDrained)
         return;
       this.queuesDrained = true;
-      await this.waitForHeldPeers();
+      await this.waitForHeldTargets();
       await lock.acquire(LOCK_INIT_STATE, async () => {
         this.heldTargetsReady = true;
         await this.checkInitState();
@@ -345,28 +347,49 @@ class OSIPlugin extends Sensor {
     });
   }
 
-  // the rules of a peer match its ipset, which IdentityManager fills on its own schedule, maybe after the
-  // queues are drained. Until then the rules are in the kernel but don't match the peer
-  async waitForHeldPeers() {
+  // the rules of a peer match its ipset, which IdentityManager fills on its own schedule, and the rules of a group
+  // match the set its members join when their own policy is applied. Both may come after the queues are drained,
+  // until then the rules are in the kernel but don't match the target
+  async waitForHeldTargets() {
+    // process.uptime() and not Date.now(): the clock may be set during the startup
+    const start = process.uptime();
+    const memberWait = this.config.memberWait || 30; // seconds
     let logged = false;
     const isReady = async () => {
       try {
         // nothing to hold for once OSI is stopped, also when it is stopped during the wait
-        return await this.shouldStop() || await this.areHeldPeersReady();
+        if (await this.shouldStop())
+          return true;
+        if (!await this.areHeldPeersReady())
+          return false;
+        const missing = await this.getMembersNotJoined();
+        // bounded, one device that fails to initialize must not keep every held target offline
+        if (missing.length && process.uptime() - start >= memberWait) {
+          log.warn(`${missing.length} group members have not joined their group in ${memberWait}s, not waiting for them`);
+          return true;
+        }
+        return !missing.length;
       } catch (err) {
         if (!logged)
-          log.error("Failed to check the addresses of held peers", err.message);
+          log.error("Failed to check the held targets", err.message);
         return false;
       }
     };
     while (!await isReady()) {
       if (!logged)
-        log.info("Rule queues are drained, waiting for the addresses of held peers");
+        log.info("Rule queues are drained, waiting for the held peers and group members");
       logged = true;
       await delay(500);
     }
     if (logged)
-      log.info("Done waiting for the addresses of held peers");
+      log.info(`Done waiting for the held peers and group members in ${(process.uptime() - start).toFixed(1)}s`);
+  }
+
+  // the members of groups with a held rule that are not in the set of the group yet. One that left the group since
+  // the pool was built is done once its policy is applied. getTags() can't tell, it is empty until the policy is loaded
+  async getMembersNotJoined() {
+    const entries = (await rclient.smembersAsync(OSI_RULES_KEY)).map(item => this.parseMemberEntry(item)).filter(Boolean);
+    return entries.filter(({ target, tagId }) => target && !target.init && !target.getAllAppliedTags().includes(tagId));
   }
 
   async areHeldPeersReady() {
@@ -377,7 +400,7 @@ class OSIPlugin extends Sensor {
         uids.add(entry.uid);
     }
     for (const uid of uids) {
-      const identities = Object.values(identityManager.getAllIdentities()).map(ids => ids[uid]).filter(Boolean);
+      const identities = this.getIdentitiesByUid(uid);
       // not found is a deleted peer, unless the peers are not loaded yet
       if (!identities.length && !identityManager.isInitialized())
         return false;
@@ -445,6 +468,11 @@ class OSIPlugin extends Sensor {
       }, 15 * 1000);
     });
 
+    // before the first update, which replaces the entries the ipsets were loaded from
+    await this.trackHeldMembers().catch((err) => {
+      log.error("Failed to read the held group members", err.message);
+    });
+
     // DO NOT UPDATE OSI Pool too soon, only after knob off is triggered
     this.updateOSIPool();
 
@@ -454,6 +482,32 @@ class OSIPlugin extends Sensor {
     setInterval(() => {
       this.updateOSIPool();
     }, updateInterval);
+  }
+
+  // a target held only as a member of groups assigned to a VPN client. If it has left them since the pool was built,
+  // nothing marks it as verified and it would stay offline until its ipset entry expires
+  async trackHeldMembers() {
+    const itemsByElement = _.groupBy(await rclient.smembersAsync(OSI_KEY), item => item.split(',').pop());
+    this.heldMembers = _.pickBy(itemsByElement, items => items.every(item => this.parseMemberEntry(item)));
+  }
+
+  async releaseLeftMembers() {
+    // the groups they are in now may be assigned to a VPN client too, wait for the rules of all groups
+    if (!Object.values(tagManager.tags).every(tag => tag.init))
+      return;
+    for (const element of Object.keys(this.heldMembers)) {
+      const entries = this.heldMembers[element].map(item => this.parseMemberEntry(item));
+      // not loaded or its policy is not applied yet, checked again on the next update
+      if (!entries.every(({ target }) => target && target.init))
+        continue;
+      delete this.heldMembers[element];
+      // still a member, marked as verified along with its group
+      if (entries.some(({ target, tagId }) => target.getAllAppliedTags().includes(tagId)))
+        continue;
+      const { setName } = entries[0];
+      log.info(`${element} has left the groups it was held for, removing it from ${setName}`);
+      await Ipset.del(setName, element);
+    }
   }
 
   // disable this feature at all, no more osi
@@ -535,6 +589,22 @@ class OSIPlugin extends Sensor {
     if (fields[0] === "identityTag")
       return { tagId: fields[1], uid: fields[2], subnet: fields[3] };
     return null;
+  }
+
+  // the group entries written by processTagId() with the device or peer they name, null for any other entry.
+  // no target if it is not loaded, i.e. deleted or inactive for long
+  parseMemberEntry(item) {
+    const [type, tagId, mac] = item.split(',');
+    if (type === "tag")
+      return { tagId, target: hostManager.getHostFastByMAC(mac), setName: "osi_mac_set" };
+    const peer = this.parsePeerEntry(item);
+    if (peer && peer.tagId)
+      return { tagId, target: this.getIdentitiesByUid(peer.uid)[0], setName: "osi_subnet_set" };
+    return null;
+  }
+
+  getIdentitiesByUid(uid) {
+    return Object.values(identityManager.getAllIdentities()).map(ids => ids[uid]).filter(Boolean);
   }
 
   async processIdentity(identity, key) {
@@ -636,7 +706,10 @@ class OSIPlugin extends Sensor {
   // tag the other already cached, or leave a live key deleted when the swap finds its temp key
   // gone. Serialize them so "a single update session" actually means one.
   async updateOSIPool() {
-    return lock.acquire(LOCK_UPDATE_POOL, () => this._updateOSIPool());
+    return lock.acquire(LOCK_UPDATE_POOL, async () => {
+      await this._updateOSIPool();
+      await this.releaseLeftMembers();
+    });
   }
 
   async _updateOSIPool() {

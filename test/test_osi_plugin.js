@@ -20,6 +20,8 @@ const { expect } = require('chai');
 const OSIPlugin = require('../sensor/OSIPlugin.js');
 const identityManager = require('../net2/IdentityManager.js');
 const hostManager = new (require('../net2/HostManager.js'))();
+const tagManager = require('../net2/TagManager');
+const Ipset = require('../net2/Ipset.js');
 const rclient = require('../util/redis_manager.js').getRedisClient();
 
 const KEY = 'osi:rules:active:test';
@@ -90,7 +92,7 @@ describe('Test OSIPlugin release at startup', function() {
   const Message = require('../net2/Message.js');
   const path = require.resolve('../sensor/OSIPlugin.js');
   const saved = {};
-  let plugin, handlers, flushed, pools, kernel, adminStop;
+  let plugin, handlers, flushed, pools, kernel, adminStop, hosts, tags;
 
   beforeEach(() => {
     flushed = [];
@@ -98,12 +100,17 @@ describe('Test OSIPlugin release at startup', function() {
     pools = {};
     kernel = {};
     adminStop = false;
-    Object.assign(saved, { smembers: rclient.smembersAsync, type: rclient.typeAsync, identities: identityManager.allIdentities,
+    hosts = {};
+    tags = {};
+    Object.assign(saved, { getHost: hostManager.getHostFastByMAC, tags: tagManager.tags, del: Ipset.del, smembers: rclient.smembersAsync, type: rclient.typeAsync, identities: identityManager.allIdentities,
       execFile: cp.execFile, on: sem.on, once: sem.once, module: require.cache[path] });
     // a copy of the plugin that records its ipset commands instead of running them on the box
     rclient.smembersAsync = async (key) => pools[key] || [];
     rclient.typeAsync = async () => adminStop ? 'string' : 'none';
     identityManager.isInitialized = () => true;
+    hostManager.getHostFastByMAC = (mac) => hosts[mac];
+    tagManager.tags = tags;
+    Ipset.del = async (setName, element) => { flushed.push(element); };
     cp.execFile = async (cmd, args) => {
       if (args[1] === 'test') { // ipset test <set> <subnet>
         if (!(kernel[args[2]] || []).includes(args[3])) throw new Error('is NOT in set');
@@ -125,6 +132,9 @@ describe('Test OSIPlugin release at startup', function() {
     rclient.smembersAsync = saved.smembers;
     rclient.typeAsync = saved.type;
     identityManager.allIdentities = saved.identities;
+    hostManager.getHostFastByMAC = saved.getHost;
+    tagManager.tags = saved.tags;
+    Ipset.del = saved.del;
     delete identityManager.isInitialized;
     cp.execFile = saved.execFile;
     sem.on = saved.on;
@@ -248,5 +258,106 @@ describe('Test OSIPlugin release at startup', function() {
     flushed = [];
     await handlers[Message.MSG_OSI_TARGET_TAGS_APPLIED]({ targetType: 'WGPeer', uid: PEER, tags: [7] });
     expect(flushed).to.deep.equal(['10.1.0.4/32']);
+  });
+
+  // a device or peer: the groups joined, and whether its own policy is applied
+  const member = (joined = [], init = false) => ({ joined, init, getAllAppliedTags() { return this.joined; } });
+  const MAC = '20:6D:31:00:00:01', MAC2 = '20:6D:31:00:00:02';
+
+  // resolves to false if the held targets are not released within ms
+  const releasedIn = (released, ms) => Promise.race([released.then(() => true), new Promise(resolve => setTimeout(resolve, ms, false))]);
+
+  it('holds until the members of a group with a rule have joined it, device and peer', async () => {
+    const peer = Object.assign(new HeldPeer('peer', ['10.1.0.2/32']), member());
+    setAddress(peer);
+    hosts[MAC] = member(['8']); // in another group only
+    identityManager.allIdentities = { awg_peer: { peer } };
+    pools = { 'osi:rules:active': [`tag,7,${MAC}`, 'identityTag,7,peer,10.1.0.2/32'] };
+    await firstBatchApplied();
+    flushed = [];
+    const released = handlers['Control:StateChanged']({ phase: 'autonomous' });
+    hosts[MAC].joined = ['8', '7'];
+    expect(await releasedIn(released, 700)).to.be.false; // the peer is still missing
+    expect(flushed).to.deep.equal([]);
+    peer.joined = ['7'];
+    await released;
+    expect(flushed).to.include.members(['osi_match_all_knob', 'released']);
+  });
+
+  it('waits for a listed member that left the group only until its policy is applied', async () => {
+    hosts[MAC] = member(); // no group and no policy loaded yet looks the same as having left
+    pools = { 'osi:rules:active': [`tag,7,${MAC}`] };
+    expect(await plugin.getMembersNotJoined()).to.have.lengthOf(1);
+    hosts[MAC].init = true;
+    expect(await plugin.getMembersNotJoined()).to.have.lengthOf(0);
+  });
+
+  it('does not wait for a device that is not loaded, a group without members, or a group assigned to a VPN', async () => {
+    hosts[MAC2] = member();
+    pools = { 'osi:rules:active': [`tag,7,${MAC}`, `mac,${MAC2}`], 'osi:active': [`tag,8,${MAC2}`] };
+    expect(await plugin.getMembersNotJoined()).to.have.lengthOf(0);
+  });
+
+  it('stops waiting for members after the limit, but not for the address of a peer', async () => {
+    const peer = Object.assign(new HeldPeer('peer', ['10.1.0.2/32']), member(['7']));
+    hosts[MAC] = member();
+    identityManager.allIdentities = { awg_peer: { peer } };
+    pools = { 'osi:rules:active': [`tag,7,${MAC}`, 'identityTag,7,peer,10.1.0.2/32'] };
+    plugin.config = { memberWait: 0.1 };
+    await firstBatchApplied();
+    const released = handlers['Control:StateChanged']({ phase: 'autonomous' });
+    expect(await releasedIn(released, 700)).to.be.false;
+    setAddress(peer);
+    await released;
+    expect(flushed).to.include.members(['osi_match_all_knob', 'released']);
+  });
+
+  const releaseLeft = async () => {
+    flushed = [];
+    await plugin.releaseLeftMembers();
+    return flushed;
+  };
+
+  it('removes a device and a peer that left their group from the held ones, once', async () => {
+    hosts[MAC] = member([], true);
+    const peer = Object.assign(new HeldPeer('peer', ['10.1.0.2/32']), member([], true));
+    identityManager.allIdentities = { awg_peer: { peer } };
+    pools = { 'osi:active': [`tag,7,${MAC}`, 'identityTag,7,peer,10.1.0.2/32'] };
+    await plugin.trackHeldMembers();
+    expect(await releaseLeft()).to.have.members([MAC, '10.1.0.2/32']);
+    expect(await releaseLeft()).to.deep.equal([]);
+  });
+
+  it('keeps a target held while it is a member of one of the groups or assigned to a VPN itself', async () => {
+    hosts[MAC] = member(['8'], true);
+    hosts[MAC2] = member([], true);
+    pools = { 'osi:active': [`tag,7,${MAC}`, `tag,8,${MAC}`, `tag,7,${MAC2}`, `mac,${MAC2}`, 'network,n1,10.9.0.0/24'] };
+    await plugin.trackHeldMembers();
+    expect(await releaseLeft()).to.deep.equal([]);
+  });
+
+  it('keeps a subnet of two peers held until both have left', async () => {
+    const wg = Object.assign(new HeldPeer('wg', ['192.168.9.0/24']), member([], true));
+    const awg = Object.assign(new HeldPeer('awg', ['192.168.9.0/24']), member());
+    identityManager.allIdentities = { wg_peer: { wg }, awg_peer: { awg } };
+    pools = { 'osi:active': ['identityTag,7,wg,192.168.9.0/24', 'identityTag,8,awg,192.168.9.0/24'] };
+    await plugin.trackHeldMembers();
+    expect(await releaseLeft()).to.deep.equal([]);
+    awg.init = true;
+    expect(await releaseLeft()).to.deep.equal(['192.168.9.0/24']);
+  });
+
+  it('keeps a target that left held until its policy and the ones of all groups are applied', async () => {
+    pools = { 'osi:active': [`tag,7,${MAC}`] };
+    await plugin.trackHeldMembers();
+    expect(await releaseLeft()).to.deep.equal([]); // not loaded
+    hosts[MAC] = member();
+    expect(await releaseLeft()).to.deep.equal([]);
+    hosts[MAC] = member(['9'], true);
+    tags['9'] = { init: true };
+    tags['10'] = { init: false }; // may be the parent of the new group
+    expect(await releaseLeft()).to.deep.equal([]);
+    tags['10'].init = true;
+    expect(await releaseLeft()).to.deep.equal([MAC]);
   });
 });
