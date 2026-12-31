@@ -1046,6 +1046,12 @@ let legoEptCloud = class {
     return found();
   }
 
+  _encryptAs(scheme, text, key) {
+    if (scheme === 'gcm') return this._encryptGcm(text, key);
+    if (scheme === 'cbc-iv') return this.encrypt(text, key, crypto.randomBytes(16));
+    return this.encrypt(text, key); // legacy zero IV
+  }
+
   // IV-aware response encryption for the netbot req/response path. Encrypts body
   // with the given IV (Buffer or base64) and returns a promise of the base64
   // ciphertext. When iv is absent, the legacy zero IV is used.
@@ -1061,12 +1067,7 @@ let legoEptCloud = class {
           return;
         }
         try {
-          if (scheme === 'gcm')
-            resolve(this._encryptGcm(body, key));
-          else if (scheme === 'cbc-iv')
-            resolve(this.encrypt(body, key, crypto.randomBytes(16)));
-          else
-            resolve(this.encrypt(body, key)); // legacy zero IV
+          resolve(this._encryptAs(scheme, body, key));
         } catch (e) {
           reject(e);
         }
@@ -1112,7 +1113,8 @@ let legoEptCloud = class {
   // VALID MTYPE:  jsondata
 
 
-  _send(gid, msgstr, _beep, mtype, fid, mid, ttl, callback) {
+  // scheme: see _encryptAs, legacy if not given
+  _send(gid, msgstr, _beep, mtype, fid, mid, ttl, callback, scheme) {
 
     if(typeof ttl == 'function') {
       callback = ttl
@@ -1134,7 +1136,9 @@ let legoEptCloud = class {
         return;
       }
       log.debug('tag is', self.tag);
-      let crypted = self.encrypt(msgstr, key);
+      let crypted = self._encryptAs(scheme, msgstr, key);
+      // apps only recognize an envelope that is sent as an object, the cloud encodes strings once more
+      if (crypted[0] === '{') crypted = JSON.parse(crypted);
 
       if (_beep && 'encrypted' in _beep) {
         _beep.encrypted = self.encrypt(JSON.stringify(_beep.encrypted), key);
@@ -1167,7 +1171,7 @@ let legoEptCloud = class {
             let stack = new Error().stack;
             log.error("Error while requesting ", err2, stack);
             if(ttl > 1) {
-              this._send(gid, msgstr, _beep, mtype, fid, mid, ttl - 1, callback)
+              this._send(gid, msgstr, _beep, mtype, fid, mid, ttl - 1, callback, scheme)
             } else {
               callback(err2, null);
             }
@@ -1192,7 +1196,8 @@ let legoEptCloud = class {
           _beep: _beep,
           mtype: mtype,
           fid: fid,
-          mid: mid
+          mid: mid,
+          scheme: scheme
         }
         const jsonStr = JSON.stringify(jsonObj);
         const now = Math.floor(new Date() / 1000)
@@ -1202,7 +1207,7 @@ let legoEptCloud = class {
     });
   }
 
-  sendMsgToGroup(gid, msg, _beep, mtype, fid, mid, callback) {
+  sendMsgToGroup(gid, msg, _beep, mtype, fid, mid, callback, scheme) {
     log.debug(msg);
     let mpackage = {
       'random': this.keygen(),
@@ -1243,10 +1248,10 @@ let legoEptCloud = class {
           log.debug(`Compression enabled, size is reduced by ${compressRatio}%`);
         }
 
-        this._send(gid, compressedPayload, _beep, mtype, fid, mid, 5, callback)
+        this._send(gid, compressedPayload, _beep, mtype, fid, mid, 5, callback, scheme)
       })
     } else {
-      this._send(gid, msgstr, _beep, mtype, fid, mid, 5, callback)
+      this._send(gid, msgstr, _beep, mtype, fid, mid, 5, callback, scheme)
     }
 
   }
@@ -1364,6 +1369,7 @@ let legoEptCloud = class {
             'obj': message, // decoded message
             'fromEid': obj.fromUid,
             'signature': message.signature,
+            'scheme': self._schemeOf(self._parseEnvelope(obj.message)), // for the reply
           });
         }
         callback(err, messages);
@@ -1514,7 +1520,7 @@ let legoEptCloud = class {
                 const fid = jsonObj.fid;
                 const mid = jsonObj.mid;
                 const callback = function(e, r) {}
-                this._send(gid, msgstr, _beep, mtype, fid, mid, 5, callback)
+                this._send(gid, msgstr, _beep, mtype, fid, mid, 5, callback, jsonObj.scheme)
               } catch (error) {
                 log.error("resend notification error", error)
               }
@@ -1696,7 +1702,7 @@ let legoEptCloud = class {
     });
   }
 
-  sendDataToGroup(gid, _msg, obj, type, from, beepmsg, whisper, callback) {
+  sendDataToGroup(gid, _msg, obj, type, from, beepmsg, whisper, callback, scheme) {
     let msg = {
       msg: _msg,
       type: type,
@@ -1717,7 +1723,7 @@ let legoEptCloud = class {
       if (callback) {
         callback(e);
       }
-    });
+    }, scheme);
   }
 
   reKeyForEpt(skey, eid, ept, gid) {
