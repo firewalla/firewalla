@@ -145,6 +145,13 @@ const simpleRuleSetMap = {
   'dns': 'domain_set'
 }
 
+function sharedRuleSetName(type, action, direction, security) {
+  return (security ? 'sec_' : '')
+    + (action === "allow" ? 'allow_' : 'block_')
+    + (direction === "inbound" ? "ib_" : (direction === "outbound" ? "ob_" : ""))
+    + simpleRuleSetMap[type];
+}
+
 const validActions = ["block", "allow", "qos", "route", "match_group", "alarm", "resolve", "address", "snat", "bypass"];
 const DEVICE_RESOLVER_ERROR = "Resolver must be an IP address, optionally #port";
 
@@ -1849,10 +1856,7 @@ class PolicyManager2 {
         } else {
           if (["allow", "block"].includes(action)) {
             // apply to global without specified src/dst port, directly add to global ip or net allow/block set
-            const set = (security ? 'sec_' : '')
-              + (action === "allow" ? 'allow_' : 'block_')
-              + (direction === "inbound" ? "ib_" : (direction === "outbound" ? "ob_" : ""))
-              + simpleRuleSetMap[type];
+            const set = sharedRuleSetName(type, action, direction, security);
             // Block.block will distribute IPv4/IPv6 to corresponding ipset, additional '6' will be added to set name for IPv6 ipset
             await Block.block(target, set);
             return;
@@ -2573,6 +2577,38 @@ class PolicyManager2 {
     }
   }
 
+  // whether another active rule is still enforced into the same box-wide shared set for target
+  async _hasOtherActiveSharedRule(policy, set, target) {
+    if (!target)
+      return false;
+    const policies = await this.loadActivePoliciesAsync();
+    return policies.some(p => {
+      if (!p || p.pid == policy.pid || String(p.target) !== String(target))
+        return false;
+      let action = p.action || "block";
+      if (action === "app_block")
+        action = "block";
+      const type = p["i.type"] || p["type"];
+      if (!["allow", "block"].includes(action) || !["ip", "net"].includes(type) || p.needPolicyDisturb())
+        return false;
+      const security = p.isSecurityBlockPolicy();
+      let direction = p.direction;
+      if (p.upnp)
+        direction = "inbound";
+      if (sharedRuleSetName(type, action, direction, security) !== set)
+        return false;
+      // a rule past its end, a scheduled rule outside its window, or one enforced per device by the time usage manager is not in the shared set
+      if (p.isExpired() || p.appTimeUsage || (p.cronTime && !scheduler.shouldPolicyBeRunning(p)))
+        return false;
+      const { intfs, tags } = this.parseTags(p.tag);
+      if (p.tag && p.tag.length && !tags.length && !intfs.length)
+        return false;
+      return _.isEmpty(tags) && _.isEmpty(intfs) && _.isEmpty(p.scope) && _.isEmpty(p.guids)
+        && !p.parentRgId && !p.localPort && !p.remotePort && !p.owanUUID && !p.origDst && !p.origDport
+        && (p.getSeq() === Constants.RULE_SEQ_REG || security);
+    });
+  }
+
   // lifecycle: as in enforce(), only a call for the rule as a whole clears its timers
   async unenforce(policy, { lifecycle = false } = {}) {
     try {
@@ -2724,11 +2760,9 @@ class PolicyManager2 {
           await Block.unblock(target, Block.getDstSet(pid));
         } else {
           if (["allow", "block"].includes(action)) {
-            const set = (security ? 'sec_' : '')
-              + (action === "allow" ? 'allow_' : 'block_')
-              + (direction === "inbound" ? "ib_" : (direction === "outbound" ? "ob_" : ""))
-              + simpleRuleSetMap[type];
-            await Block.unblock(target, set);
+            const set = sharedRuleSetName(type, action, direction, security);
+            if (!await this._hasOtherActiveSharedRule(policy, set, target))
+              await Block.unblock(target, set);
             return;
           }
         }
