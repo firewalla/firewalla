@@ -15,6 +15,7 @@
 'use strict';
 
 const _ = require('lodash');
+const { delay } = require('../util/util.js');
 const { Address4 } = require('ip-address');
 const { execFile } = require('child-process-promise');
 const log = require('../net2/logger.js')(__filename);
@@ -112,6 +113,8 @@ class OSIPlugin extends Sensor {
     this.inboundRulesDone = false;
     this.networkInitialized = false;
     this.enforcementApplied = false;
+    this.queuesDrained = false;
+    this.heldTargetsReady = false;
 
     this.knob1Lifted = false;
     this.knob2Lifted = false;
@@ -172,6 +175,21 @@ class OSIPlugin extends Sensor {
       });
     });
 
+    sem.on('Control:StateChanged', async (event) => {
+      // the event above only covers the first batch of rules. A target may be reported as verified while its
+      // rule waits for a later one, the autonomous phase means that nothing is queued any more
+      if (event.phase !== 'autonomous' || this.queuesDrained)
+        return;
+      this.queuesDrained = true;
+      await this.waitForHeldPeers();
+      await lock.acquire(LOCK_INIT_STATE, async () => {
+        this.heldTargetsReady = true;
+        await this.checkInitState();
+      }).catch((err) => {
+        log.error("Failed to process Control:StateChanged", err.message);
+      });
+    });
+
     sem.on(Message.MSG_OSI_TARGET_TAGS_APPLIED, async (event) => {
       switch (event.targetType) {
         case "Host": {
@@ -221,10 +239,8 @@ class OSIPlugin extends Sensor {
             log.error("Failed to read OSI active set", err.message);
             return [];
           });
-          const getPeerTagSubnets = (tag) => {
-            const prefix = `identityTag,${tag},${event.uid},`;
-            return activeItems.filter(item => item.startsWith(prefix)).map(item => item.substring(prefix.length));
-          };
+          const peerEntries = activeItems.map(item => this.parsePeerEntry(item)).filter(entry => entry && entry.uid === event.uid);
+          const getPeerTagSubnets = (tag) => peerEntries.filter(entry => entry.tagId === tag).map(entry => entry.subnet);
 
           for (const tag of tags) {
             if (this.appliedTags[tag]) {
@@ -309,8 +325,9 @@ class OSIPlugin extends Sensor {
           case "WGPeer": {
             const activeItems = await rclient.smembersAsync(OSI_KEY);
             for (const item of activeItems) {
-              if (item.startsWith(`identity,${event.uid},`)) {
-                const ip = item.replace(`identity,${event.uid},`, "");
+              const entry = this.parsePeerEntry(item);
+              if (entry && !entry.tagId && entry.uid === event.uid) {
+                const ip = entry.subnet;
                 log.info(`Marked WireGuard ${event.uid} ip ${ip} as verified`);
                 execFile("sudo", ["ipset", "add", "-!", "osi_verified_subnet_set", ip]).catch((err) => { });
                 // execFile("sudo", ["ipset", "add", "-!", "osi_verified_subnet6_set", ip]).catch((err) => { });
@@ -328,6 +345,60 @@ class OSIPlugin extends Sensor {
     });
   }
 
+  // the rules of a peer match its ipset, which IdentityManager fills on its own schedule, maybe after the
+  // queues are drained. Until then the rules are in the kernel but don't match the peer
+  async waitForHeldPeers() {
+    let logged = false;
+    const isReady = async () => {
+      try {
+        // nothing to hold for once OSI is stopped, also when it is stopped during the wait
+        return await this.shouldStop() || await this.areHeldPeersReady();
+      } catch (err) {
+        if (!logged)
+          log.error("Failed to check the addresses of held peers", err.message);
+        return false;
+      }
+    };
+    while (!await isReady()) {
+      if (!logged)
+        log.info("Rule queues are drained, waiting for the addresses of held peers");
+      logged = true;
+      await delay(500);
+    }
+    if (logged)
+      log.info("Done waiting for the addresses of held peers");
+  }
+
+  async areHeldPeersReady() {
+    const uids = new Set();
+    for (const item of [...await rclient.smembersAsync(OSI_KEY), ...await rclient.smembersAsync(OSI_RULES_KEY)]) {
+      const entry = this.parsePeerEntry(item);
+      if (entry)
+        uids.add(entry.uid);
+    }
+    for (const uid of uids) {
+      const identities = Object.values(identityManager.getAllIdentities()).map(ids => ids[uid]).filter(Boolean);
+      // not found is a deleted peer, unless the peers are not loaded yet
+      if (!identities.length && !identityManager.isInitialized())
+        return false;
+      for (const identity of identities)
+        if (!identity.isIPLoaded() || !await this.areAddressesInKernel(identity))
+          return false;
+    }
+    return true;
+  }
+
+  // an address counts as loaded once it is handed to the ipset process, which may not have applied it yet
+  async areAddressesInKernel(identity) {
+    const setName = identity.constructor.getEnforcementIPsetName(identity.getUniqueId());
+    for (const subnet of this.getIdentitySubnets(identity)) {
+      const isMember = await execFile("sudo", ["ipset", "test", setName, subnet]).then(() => true, () => false);
+      if (!isMember)
+        return false;
+    }
+    return true;
+  }
+
   async checkInitState() {
     if (!this.networkInitialized)
       return;
@@ -340,6 +411,9 @@ class OSIPlugin extends Sensor {
       await execFile("sudo", ["ipset", "flush", "-!", "osi_wan_inbound_set"]).catch((err) => { });
       await execFile("sudo", ["ipset", "flush", "-!", "osi_wan_inbound_set6"]).catch((err) => { });
     }
+    // inbound block rules are all in the first batch, the rules of the held targets may not be
+    if (!this.heldTargetsReady)
+      return;
     if (this.vpnClientDone) {
       if (!this.knob1Lifted) {
         log.info("Flushing osi_match_all_knob & osi_match_all_knob6");
@@ -451,6 +525,16 @@ class OSIPlugin extends Sensor {
       const addr = new Address4(ip);
       return addr.isValid() && addr.subnetMask > 0;
     });
+  }
+
+  // the peer entries written by processIdentity() and processTagId(), null for any other entry
+  parsePeerEntry(item) {
+    const fields = item.split(',');
+    if (fields[0] === "identity")
+      return { uid: fields[1], subnet: fields[2] };
+    if (fields[0] === "identityTag")
+      return { tagId: fields[1], uid: fields[2], subnet: fields[3] };
+    return null;
   }
 
   async processIdentity(identity, key) {

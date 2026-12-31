@@ -42,6 +42,7 @@ const Constants = require('../net2/Constants.js');
 const sysManager = require('../net2/SysManager.js');
 const mode = require('../net2/Mode.js');
 const fc = require('../net2/config.js');
+const Message = require('../net2/Message.js');
 
 class DataMigrationSensor extends Sensor {
   async run() {
@@ -58,6 +59,7 @@ class DataMigrationSensor extends Sensor {
           await this._migrate(codeName);
           await this._set_migration_done(codeName);
           log.info("Migration complete: " + codeName);
+          this._notifyMigrated(codeName);
         } catch (err) {
           log.error("Failed to migrate, code name: " + codeName, err);
         }
@@ -90,10 +92,7 @@ class DataMigrationSensor extends Sensor {
   }
 
   async _is_migration_done(codeName) {
-    // value is the epoch seconds when the migration ran (legacy value was "1"); any
-    // non-empty value means done
-    const result = await rclient.getAsync("migration:" + codeName);
-    return result ? true : false;
+    return fc.isMigrationRecorded(codeName);
   }
 
   async _set_migration_done(codeName) {
@@ -237,8 +236,21 @@ class DataMigrationSensor extends Sensor {
       case "new_device_tag_undecided":
         await this.followQuarantinedDevices();
         break;
+      case "virt_wan_group_index":
+        await require('../net2/VirtWanGroupManager.js').rebuildIndex();
+        break;
       default:
         log.warn("Unrecognized code name: " + codeName);
+    }
+  }
+
+  // tells the processes reading data a migration rebuilt to read it again, once it is recorded as done
+  _notifyMigrated(codeName) {
+    switch (codeName) {
+      case "virt_wan_group_index":
+        // VirtWanGroupManager lists the groups from the uuid set from now on
+        sem.sendEventToAll({ type: Message.MSG_VIRT_WAN_GROUP_UPDATED });
+        break;
     }
   }
 
