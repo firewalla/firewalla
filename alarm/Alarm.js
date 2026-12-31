@@ -811,16 +811,20 @@ const VPN_PROTOCOL_SUFFIX_MAPPING = {
   "amneziawg": "awgvpn"
 };
 
+function setVpnAlarmFields(alarm, info) {
+  if (info && info["p.vpn.subtype"]) {
+    let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
+    alarm['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
+  }
+  if (alarm.timestamp) {
+    alarm["p.timestampTimezone"] = moment(alarm.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
+  }
+}
+
 class VPNRestoreAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_RESTORE", timestamp, device, info);
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
   }
 
   keysToCompareForDedup() {
@@ -884,13 +888,7 @@ class VPNRestoreAlarm extends Alarm {
 class VPNDisconnectAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_DISCONNECT", timestamp, device, info);
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
   }
 
   getI18NCategory() {
@@ -1794,13 +1792,7 @@ class VWGConnAlarm extends DualWanAlarm {
     super(timestamp, device, info);
     this.type = "ALARM_VWG_CONN";
     this['p.showMap'] = false;
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
   }
 
   getExpirationTime() {
