@@ -14,7 +14,6 @@
  */
 
 'use strict';
-'use strict';
 
 const { expect } = require('chai');
 const EventEmitter = require('events');
@@ -32,7 +31,7 @@ const logger = () => log;
 
 describe('Pcap plugin restart', function () {
   this.timeout(10000);
-  let sem, monitored, startsOk, calls, retryDelays, plugin;
+  let sem, monitored, startsOk, duringRestart, calls, retryDelays, plugin;
 
   // a systemctl that only starts brofish when the last written config has an interface
   function loadBroControl() {
@@ -49,6 +48,8 @@ describe('Pcap plugin restart', function () {
           if (action !== 'restart' && action !== 'stop')
             return { stdout: '' };
           calls.push(action);
+          if (action === 'restart')
+            await duringRestart();
           if (action === 'restart' && !(startsOk && written.length))
             throw new Error('Command failed');
         }
@@ -121,6 +122,7 @@ describe('Pcap plugin restart', function () {
     sem = new EventEmitter();
     monitored = ['br0', 'br1'];
     startsOk = true;
+    duringRestart = async () => {};
     calls = [];
     retryDelays = [];
     global.setTimeout = (f, ms, ...args) => {
@@ -198,5 +200,22 @@ describe('Pcap plugin restart', function () {
     calls = [];
     await delay(100);
     expect(calls).to.eql([]);
+  });
+
+  it('does not schedule a retry when the feature goes off during a restart', async () => {
+    startsOk = false;
+    duringRestart = () => plugin.globalOff();
+    networkChanged();
+    await waitFor(() => !plugin.restartJob.isRunning());
+    expect(calls).to.include('restart');
+    expect(retryDelays).to.eql([]);
+  });
+
+  it('starts over with the shortest delay once the feature is on again', async () => {
+    startsOk = false;
+    plugin.failedRestarts = 6;
+    await plugin.globalOff();
+    await plugin.globalOn();
+    expect(retryDelays).to.eql([5000]);
   });
 });

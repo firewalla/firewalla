@@ -136,6 +136,9 @@ class PcapPlugin extends Sensor {
       await this.restartGate.run(() => this.restart());
       this.failedRestarts = 0;
     } catch (err) {
+      // switched off meanwhile, stopping the service may be what failed the restart
+      if (!this.roleOn())
+        return;
       log.error(`Failed to restart ${this.getFeatureName()}`, err.message);
       this.retryFailedRestart();
     }
@@ -183,6 +186,7 @@ class PcapPlugin extends Sensor {
 
   async globalOn() {
     this.enabled = true;
+    this.failedRestarts = 0;
     log.info(`Pcap plugin ${this.getFeatureName()} is enabled`);
     this.restartGate.requestForce();
     await this.restartJob.exec().catch((err) => {
