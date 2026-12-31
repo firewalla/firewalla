@@ -821,10 +821,43 @@ function setVpnAlarmFields(alarm, info) {
   }
 }
 
+const isTrue = (value) => value === true || value === 'true';
+
+// event label -> usage field under p.vpn.* or p.vwg.*, the fields come from HostManager.getVpnUsage
+const VPN_USAGE_LABELS = { devices: 'devicecount', hardRoutes: 'hardRoutes', softRoutes: 'softRoutes', doh: 'dohApplied', unbound: 'unboundApplied' };
+
+function vpnUsageFields(prefix, usage) {
+  const fields = {};
+  for (const field of Object.values(VPN_USAGE_LABELS))
+    fields[`p.${prefix}.${field}`] = usage[field];
+  return fields;
+}
+
+// a usage field missing on an alarm from an older version is left out, not reported as 0
+function vpnActionEvent(alarm, actionType, prefix, idLabels) {
+  const labels = Object.assign({ aid: String(alarm.aid) }, idLabels);
+  for (const [label, field] of Object.entries(VPN_USAGE_LABELS)) {
+    const value = alarm[`p.${prefix}.${field}`];
+    if (!_.isNil(value))
+      labels[label] = Number(value);
+  }
+  labels.strictVPN = isTrue(alarm[`p.${prefix}.strictvpn`]) ? 1 : 0;
+  return { action_type: actionType, action_value: 1, labels };
+}
+
 class VPNRestoreAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_RESTORE", timestamp, device, info);
     setVpnAlarmFields(this, info);
+  }
+
+  // an MSP-synced alarm is not checked against the knob before it gets here
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(Constants.FEATURE_VPN_RESTORE);
+  }
+
+  toActionEvent() {
+    return vpnActionEvent(this, 'alarm_vpn_restore', 'vpn', { vpn: this['p.vpn.profileid'], name: this['p.vpn.displayname'] });
   }
 
   keysToCompareForDedup() {
@@ -889,6 +922,14 @@ class VPNDisconnectAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_DISCONNECT", timestamp, device, info);
     setVpnAlarmFields(this, info);
+  }
+
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(Constants.FEATURE_VPN_DISCONNECT);
+  }
+
+  toActionEvent() {
+    return vpnActionEvent(this, 'alarm_vpn_disconnect', 'vpn', { vpn: this['p.vpn.profileid'], name: this['p.vpn.displayname'] });
   }
 
   getI18NCategory() {
@@ -1014,6 +1055,8 @@ const NOTICE_TYPES_WITH_TITLE = new Set([
 // redis stores every field as a string, jsonToAlarm turns these back into numbers
 const numberKeys = new Set([
   'p.dest.asn',
+  'p.vpn.hardRoutes', 'p.vpn.softRoutes', 'p.vpn.dohApplied', 'p.vpn.unboundApplied',
+  'p.vwg.hardRoutes', 'p.vwg.softRoutes', 'p.vwg.dohApplied', 'p.vwg.unboundApplied',
 ]);
 
 class BroNoticeAlarm extends Alarm {
@@ -1797,6 +1840,26 @@ class VWGConnAlarm extends DualWanAlarm {
     setVpnAlarmFields(this, info);
   }
 
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(isTrue(this["p.ready"]) ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT);
+  }
+
+  // the action type does not tell the direction, ready does
+  toActionEvent() {
+    const idLabels = {
+      vwg: this['p.vwg.uuid'],
+      name: this['p.vwg.name'],
+      vpn: this['p.vpn.profileid'],
+      ready: isTrue(this['p.ready']) ? 1 : 0,
+      switched: isTrue(this['p.wan.switched']) ? 1 : 0,
+    };
+    // left out, not 0, when the alarm has no wan list
+    const wans = this.getActiveWans();
+    if (Array.isArray(wans))
+      idLabels.activeWans = wans.length;
+    return vpnActionEvent(this, 'alarm_vwg_conn', 'vwg', idLabels);
+  }
+
   getExpirationTime() {
     return fc.getTimingConfig('alarm.vwg_conn.cooldown') || super.getExpirationTime();
   }
@@ -2099,5 +2162,6 @@ module.exports = {
   NetworkMonitorLossrateAlarm,
   alarmType2alias, alias2alarmType, isSecurityAlarm,
   numberKeys,
+  vpnUsageFields,
   mapping: classMapping
 }

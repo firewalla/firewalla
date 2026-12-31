@@ -570,18 +570,19 @@ class VirtWanGroup {
       return vc && vc.getDisplayName();
     }).filter(n => !_.isEmpty(n));
     const total = Object.keys(this.connState).filter(profileId => VPNClient.getInstance(profileId)).length;
-    const HostManager = require('./HostManager.js');
-    const hostManager = new HostManager();
-    const deviceCount = await hostManager.getVpnActiveDeviceCount(`${Constants.ACL_VIRT_WAN_GROUP_PREFIX}${this.uuid}`);
     const alarmFeatureName = _.get(this.connState, [e.profileId, "ready"]) ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT;
     if (Config.isFeatureOn(alarmFeatureName)) {
+      const HostManager = require('./HostManager.js');
+      const hostManager = new HostManager();
+      // read in the routing lock, so alarms of one group keep the transition order
+      const usage = await hostManager.getVpnUsage(`${Constants.ACL_VIRT_WAN_GROUP_PREFIX}${this.uuid}`);
       const Alarm = require('../alarm/Alarm.js');
       const AM2 = require('../alarm/AlarmManager2.js');
       const am2 = new AM2();
       const alarm = new Alarm.VWGConnAlarm(
         Date.now() / 1000,
         name,
-        {
+        Object.assign(Alarm.vpnUsageFields('vwg', usage), {
           "p.iface.name": name,
           "p.active.wans": activeVPNs,
           "p.wan.switched": wanSwitched,
@@ -591,12 +592,11 @@ class VirtWanGroup {
           "p.vwg.uuid": this.uuid,
           "p.vwg.strictvpn": this.strictVPN,
           "p.wan.total": total,
-          "p.vwg.devicecount": deviceCount,
           "p.vpn.protocol": protocol,
           "p.vpn.subtype": subtype,
           "p.vpn.profileid": e.profileId,
           "p.vpn.displayname": vpnClient.getDisplayName(),
-        }
+        })
       );
       am2.enqueueAlarm(alarm);
     }

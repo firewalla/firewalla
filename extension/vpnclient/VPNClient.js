@@ -623,17 +623,17 @@ class VPNClient {
     const alarmManager2 = new AlarmManager2();
     const HostManager = require('../../net2/HostManager.js');
     const hostManager = new HostManager();
-    const deviceCount = await hostManager.getVpnActiveDeviceCount(this.profileId);
+    // only what is bound to this client, a group it is in reports its own on the group alarm
+    const usage = await hostManager.getVpnUsage(this.profileId);
     const AlarmClass = restore ? Alarm.VPNRestoreAlarm : Alarm.VPNDisconnectAlarm;
-    const alarm = new AlarmClass(new Date() / 1000, null, {
+    const alarm = new AlarmClass(new Date() / 1000, null, Object.assign(Alarm.vpnUsageFields('vpn', usage), {
       'p.vpn.profileid': this.profileId,
       'p.vpn.subtype': this.settings && this.settings.subtype,
-      'p.vpn.devicecount': deviceCount,
       'p.vpn.displayname': this.getDisplayName(),
       'p.vpn.overrideDefaultRoute': this.settings && this.settings.overrideDefaultRoute,
       'p.vpn.strictvpn': this.settings && this.settings.strictVPN || false,
       'p.vpn.protocol': this.constructor.getProtocol()
-    });
+    }));
     alarmManager2.enqueueAlarm(alarm);
   }
 
