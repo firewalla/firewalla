@@ -4692,6 +4692,7 @@ class netBot extends ControllerBot {
               return this.simpleTxData(msg, result, null, cloudOptions);
             }
             case "get": {
+              this.noteRecordedGet(msg);
               const result = await this.getHandler(gid, msg, appInfo);
               return this.simpleTxData(msg, result, null, cloudOptions);
             }
