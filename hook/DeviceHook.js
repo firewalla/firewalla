@@ -350,6 +350,13 @@ class DeviceHook extends Hook {
           if (!sysManager.isMyMac(mac)) {
             await h.spoof(true);
           }
+          // RADIUS accepted it before discovery: its group goes on before the alarm and quarantine
+          // checks, which run after Device:Create, and also when both are off
+          const radius = require('../sensor/SensorLoader.js').getSensor('FreeRadiusSensor');
+          if (radius)
+            await radius.applyNewDeviceTag(mac).catch((err) => {
+              log.error(`Failed to apply the radius group of new device ${mac}`, err.message);
+            });
           if (!event.suppressAlarm) {
             await this.createAlarm(enrichedHost);
           } else {
