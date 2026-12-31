@@ -841,7 +841,9 @@ function vpnActionEvent(alarm, actionType, prefix, idLabels) {
     if (!_.isNil(value))
       labels[label] = Number(value);
   }
-  labels.strictVPN = isTrue(alarm[`p.${prefix}.strictvpn`]) ? 1 : 0;
+  // same loose check as the alarm's own kill switch content
+  const strictVPN = alarm[`p.${prefix}.strictvpn`];
+  labels.strictVPN = (strictVPN == true || strictVPN == 'true') ? 1 : 0;
   return { action_type: actionType, action_value: 1, labels };
 }
 
