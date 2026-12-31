@@ -1,6 +1,9 @@
 [Unit]
 Description=Firewalla OpenVPN Client Service using profile %i
 After=network.target
+# Restart=always alone relaunches a client that cannot start every 3s forever: stop it after 5 tries a minute
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Restart=always
