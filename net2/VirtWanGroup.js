@@ -64,19 +64,25 @@ class VirtWanGroup {
       instances[uuid] = this;
       if (f.isMain()) {
         this._linkStateEventListener = async (event) => {
-          if (this.wans.some(wan => wan.profileId === event.profileId)) {
+          if (this._hasMember(event.profileId)) {
             await this.processLinkStateEvent(event);
           }
         };
         sem.on("link_state_change", this._linkStateEventListener);
         this._refreshRTListener = async (event) => {
-          if (this.wans.some(wan => wan.profileId === event.profileId)) {
+          if (this._hasMember(event.profileId)) {
             await this.refreshRT().catch((err) => {
               log.error(`Failed to refresh routing table of virtual wan group ${this.uuid}`, err.message);
             });
           }
         }
         sem.on("VPNClient:Started", this._refreshRTListener);
+        this._memberEstablishedListener = async (event) => {
+          if (this._hasMember(event.profileId)) {
+            await this.processMemberEstablished(event.profileId);
+          }
+        };
+        sem.on("VPNClient:Established", this._memberEstablishedListener);
         sem.on("VPNClient:Stopped", this._refreshRTListener);
         sem.on("VPNClient:SettingsChanged", this._refreshRTListener);
       }
@@ -106,7 +112,11 @@ class VirtWanGroup {
   }
 
   static hasMember(profileId) {
-    return Object.values(instances).some(group => group.wans.some(wan => wan.profileId === profileId));
+    return Object.values(instances).some(group => group._hasMember(profileId));
+  }
+
+  _hasMember(profileId) {
+    return this.wans.some(wan => wan.profileId === profileId);
   }
 
   static getRedisKeyName(uuid) {
@@ -167,8 +177,12 @@ class VirtWanGroup {
 
   // one refresh at a time per group: refreshes started by events close together (two members stopped by one
   // policy apply) could otherwise finish out of order and leave the state an earlier one read
-  async refreshRT() {
-    await lock.acquire(`VWG_REFRESH_RT_${this.uuid}`, () => this._refreshRT());
+  // condition is checked under the lock, so a rebuild that just ran is not repeated
+  async refreshRT(condition) {
+    await lock.acquire(`VWG_REFRESH_RT_${this.uuid}`, async () => {
+      if (!condition || await condition())
+        await this._refreshRT();
+    });
   }
 
   async _refreshRT() {
@@ -177,7 +191,10 @@ class VirtWanGroup {
       log.info(`Virtual wan group ${this.uuid} is removed, skip refreshing its routing table`);
       return;
     }
-    await routing.flushRoutingTable(this._getRTName()).catch((err) => { });
+    // the unreachable defaults stay, so marked traffic can't leak to the WAN while the table is rebuilt;
+    // throw routes go too, a reused table may still hold a deleted VPN client's
+    for (const type of ["unicast", "throw"])
+      await routing.flushRoutingTable(this._getRTName(), null, null, null, type).catch((err) => { });
     // Unreachable default (lowest priority) drops VWG-marked traffic when no member is up. Added regardless of
     // strictVPN so a hard (Static) PBR rule keeps blocking on disconnect instead of leaking to the default WAN.
     await routing.addRouteToTable("default", null, null, this._getRTName(), 65536, 4, "unreachable").catch((err) => { });
@@ -446,17 +463,13 @@ class VirtWanGroup {
     let inDefaultRoute = false;
     for (const line of lines) {
       const trimmed = line.trim();
-      if (trimmed.startsWith('default ')) {
-        inDefaultRoute = !trimmed.includes(' unreachable ');
-        if (inDefaultRoute && trimmed.includes(` dev ${intf}`))
-          return true;
-      } else if (inDefaultRoute) {
-        if (trimmed.includes(` dev ${intf}`))
-          return true;
-        // non-indented line ends a multipath default block
-        if (trimmed && line === trimmed)
-          inDefaultRoute = false;
-      }
+      if (!trimmed)
+        continue;
+      // a non-indented line starts a route, an indented one is a nexthop of a multipath default; ip ends each line with a space
+      if (!/^\s/.test(line))
+        inDefaultRoute = trimmed.startsWith('default ') && !trimmed.includes(' unreachable ');
+      if (inDefaultRoute && ` ${trimmed} `.includes(` dev ${intf} `))
+        return true;
     }
     return false;
   }
@@ -473,18 +486,25 @@ class VirtWanGroup {
       return false;
     const tableName = this._getRTName();
     try {
-      for (const af of [4, 6]) {
-        const { stdout } = await execFile("ip", [`-${af}`, "route", "show", "table", tableName]);
-        if (!stdout || !stdout.trim())
-          continue;
-        if (this._hasValidDefaultForDev(stdout, intf))
-          return false;
-      }
-      return true;
+      // IPv4 alone: refreshRT adds an IPv4 default for every member, an IPv6 one only for some,
+      // so a leftover IPv6 route must not count
+      const { stdout } = await execFile("ip", ["-4", "route", "show", "table", tableName]);
+      return !this._hasValidDefaultForDev(stdout, intf);
     } catch (err) {
       log.error(`Failed to check routing table of virtual wan group ${this.uuid} for ${profileId}`, err.message);
       return false;
     }
+  }
+
+  // a (re)built tunnel interface takes the member's routes out of this table, a start while it stays ready brings no other event
+  async processMemberEstablished(profileId) {
+    await lock.acquire(`${LOCK_REFRESH}_${this.uuid}`, async () => {
+      // a member that is not ready gets its routes back when it turns ready
+      if (_.get(this.connState, [profileId, "ready"]) === true)
+        await this.refreshRT(() => this._memberRoutesMissing(profileId));
+    }).catch((err) => {
+      log.error(`Failed to refresh routing table of virtual wan group ${this.uuid} after ${profileId} established`, err.message);
+    });
   }
 
   async processLinkStateEvent(e) {
@@ -719,6 +739,10 @@ class VirtWanGroup {
       sem.removeListener("VPNClient:Stopped", this._refreshRTListener);
       sem.removeListener("VPNClient:SettingsChanged", this._refreshRTListener);
       this._refreshRTListener = null;
+    }
+    if (this._memberEstablishedListener) {
+      sem.removeListener("VPNClient:Established", this._memberEstablishedListener);
+      this._memberEstablishedListener = null;
     }
     await this._disableDNSRoute("hard");
     await this._disableDNSRoute("soft");

@@ -36,6 +36,18 @@ function restart_bluetooth_service() {
   return
 }
 
+# installs etc/rsyslog.d/<name> and restarts rsyslog, only when /etc/rsyslog.d does not have it already
+function install_rsyslog_conf {
+  local src="${FIREWALLA_HOME:-/home/pi/firewalla}/etc/rsyslog.d/$1"
+  if [[ ! -f $src ]]; then
+    echo "[$(date +'%Y-%m-%dT%H:%M:%S%z')]: $src not found, skip" >&2
+    return
+  fi
+  cmp -s "$src" "/etc/rsyslog.d/$1" && return
+  sudo cp "$src" /etc/rsyslog.d/
+  sudo systemctl restart rsyslog
+}
+
 # distribution codename ("jammy") and major version ("22") read from /etc/os-release, or from
 # the vendor file /usr/lib/os-release when that is missing, the same values as "lsb_release -cs"
 # and "lsb_release -rs | cut -d. -f1" without starting python

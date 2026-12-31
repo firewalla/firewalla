@@ -83,3 +83,170 @@ describe('Test OSIPlugin identity entries', function() {
     expect(added).to.deep.equal(['identityTag,99,dual,10.2.0.3/32', 'identityTag,99,dual,192.168.9.0/24']);
   });
 });
+
+describe('Test OSIPlugin release at startup', function() {
+  const cp = require('child-process-promise');
+  const sem = require('../sensor/SensorEventManager.js').getInstance();
+  const Message = require('../net2/Message.js');
+  const path = require.resolve('../sensor/OSIPlugin.js');
+  const saved = {};
+  let plugin, handlers, flushed, pools, kernel, adminStop;
+
+  beforeEach(() => {
+    flushed = [];
+    handlers = {};
+    pools = {};
+    kernel = {};
+    adminStop = false;
+    Object.assign(saved, { smembers: rclient.smembersAsync, type: rclient.typeAsync, identities: identityManager.allIdentities,
+      execFile: cp.execFile, on: sem.on, once: sem.once, module: require.cache[path] });
+    // a copy of the plugin that records its ipset commands instead of running them on the box
+    rclient.smembersAsync = async (key) => pools[key] || [];
+    rclient.typeAsync = async () => adminStop ? 'string' : 'none';
+    identityManager.isInitialized = () => true;
+    cp.execFile = async (cmd, args) => {
+      if (args[1] === 'test') { // ipset test <set> <subnet>
+        if (!(kernel[args[2]] || []).includes(args[3])) throw new Error('is NOT in set');
+        return;
+      }
+      flushed.push(args[args.length - 1]);
+    };
+    delete require.cache[path];
+    const FreshPlugin = require(path);
+    sem.on = sem.once = (type, handler) => { handlers[type] = handler; };
+    plugin = Object.create(FreshPlugin.prototype);
+    plugin.config = {};
+    plugin.releaseBrake = async () => { flushed.push('released'); };
+    plugin.run();
+  });
+
+  afterEach(() => {
+    plugin._stop = true; // ends a wait that is still running
+    rclient.smembersAsync = saved.smembers;
+    rclient.typeAsync = saved.type;
+    identityManager.allIdentities = saved.identities;
+    delete identityManager.isInitialized;
+    cp.execFile = saved.execFile;
+    sem.on = saved.on;
+    sem.once = saved.once;
+    require.cache[path] = saved.module;
+  });
+
+  const firstBatchApplied = async () => {
+    for (const type of [Message.MSG_OSI_NETWORK_PROFILE_INITIALIZED, Message.MSG_OSI_INBOUND_BLOCK_RULES_DONE,
+      Message.MSG_OSI_GLOBAL_VPN_CLIENT_POLICY_DONE, Message.MSG_OSI_RULES_DONE, 'Policy:AllInitialized'])
+      await handlers[type]({ type });
+  };
+
+  it('opens only the WAN inbound side while rules are still queued', async () => {
+    await firstBatchApplied();
+    for (const phase of ['init', 'queuing', 'processing'])
+      await handlers['Control:StateChanged']({ phase });
+    expect(flushed).to.deep.equal(['osi_wan_inbound_set', 'osi_wan_inbound_set6']);
+  });
+
+  it('releases the held targets once when the queues are drained', async () => {
+    await firstBatchApplied();
+    flushed = [];
+    await handlers['Control:StateChanged']({ phase: 'autonomous' });
+    expect(flushed).to.include.members(['osi_match_all_knob', 'osi_match_all_knob6', 'released']);
+    flushed = [];
+    await handlers['Control:StateChanged']({ phase: 'autonomous' });
+    expect(flushed).to.deep.equal([]);
+  });
+
+  it('releases nothing when the queues are drained before the first batch is reported', async () => {
+    await handlers['Control:StateChanged']({ phase: 'autonomous' });
+    expect(flushed).to.deep.equal([]);
+    await firstBatchApplied();
+    expect(flushed).to.include.members(['osi_wan_inbound_set', 'osi_match_all_knob', 'released']);
+  });
+
+  class HeldPeer extends FakeAWGPeer {
+    static getEnforcementIPsetName(uid) { return `set_${uid}`; }
+    isIPLoaded() { return Boolean(this.loaded); }
+  }
+  // both steps of IdentityManager: the address is known, and it is applied by the ipset process
+  const setAddress = (peer) => { peer.loaded = true; kernel[`set_${peer.uid}`] = peer.ips; };
+
+  it('holds until the addresses of the peers in both pools are set', async () => {
+    const direct = new HeldPeer('direct', ['10.1.0.2/32']), byTag = new HeldPeer('byTag', ['10.2.0.2/32']);
+    identityManager.allIdentities = { wg_peer: { direct }, awg_peer: { byTag, other: new HeldPeer('other', ['10.2.0.3/32']) } };
+    pools = { 'osi:rules:active': ['identity,direct,10.1.0.2/32', 'mac,20:6D:31:00:00:01'], 'osi:active': ['identityTag,7,byTag,10.2.0.2/32'] };
+    await firstBatchApplied();
+    flushed = [];
+    const released = handlers['Control:StateChanged']({ phase: 'autonomous' });
+    setAddress(direct);
+    await new Promise(resolve => setTimeout(resolve, 700));
+    expect(flushed).to.deep.equal([]); // the peer of the group is still missing
+    setAddress(byTag);
+    await released; // a peer in no pool is not waited for
+    expect(flushed).to.include.members(['osi_match_all_knob', 'released']);
+  });
+
+  it('holds while an address is known but not in the kernel yet', async () => {
+    const peer = new HeldPeer('peer', ['10.1.0.2/32', '192.168.9.0/24', 'fd00::2/128']);
+    identityManager.allIdentities = { awg_peer: { peer } };
+    pools = { 'osi:active': ['identity,peer,10.1.0.2/32'] };
+    peer.loaded = true;
+    expect(await plugin.areHeldPeersReady()).to.be.false;
+    kernel.set_peer = ['10.1.0.2/32'];
+    expect(await plugin.areHeldPeersReady()).to.be.false;
+    kernel.set_peer = ['10.1.0.2/32', '192.168.9.0/24']; // ipv6 is not held
+    expect(await plugin.areHeldPeersReady()).to.be.true;
+  });
+
+  it('does not wait for peers when OSI is stopped by the admin, also during the wait', async () => {
+    identityManager.allIdentities = { awg_peer: { peer: new HeldPeer('peer', ['10.1.0.2/32']) } };
+    pools = { 'osi:active': ['identity,peer,10.1.0.2/32'] };
+    await firstBatchApplied();
+    flushed = [];
+    const released = handlers['Control:StateChanged']({ phase: 'autonomous' });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(flushed).to.deep.equal([]);
+    adminStop = true;
+    await released;
+    expect(flushed).to.include.members(['osi_match_all_knob', 'released']);
+  });
+
+  it('does not wait for a deleted peer, but does while the peers are not loaded', async () => {
+    identityManager.allIdentities = { wg_peer: {}, awg_peer: {} };
+    pools = { 'osi:active': ['identity,gone,10.1.0.2/32'] };
+    expect(await plugin.areHeldPeersReady()).to.be.true;
+    identityManager.isInitialized = () => false;
+    expect(await plugin.areHeldPeersReady()).to.be.false;
+  });
+
+  it('stays held and keeps trying when the pools cannot be read', async () => {
+    let failures = 2;
+    rclient.smembersAsync = async () => { if (failures-- > 0) throw new Error('redis is loading'); return []; };
+    await firstBatchApplied();
+    flushed = [];
+    const released = handlers['Control:StateChanged']({ phase: 'autonomous' });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(flushed).to.deep.equal([]);
+    await released;
+    expect(flushed).to.include.members(['osi_match_all_knob', 'released']);
+  });
+
+  const PEER = 'I1kq9nSVIMnIwZmtNV17TQshU5+O4JkrrKKy/fl9I00=';
+  const peerPool = [`identity,${PEER},10.1.0.2/32`, `identity,${PEER},192.168.9.0/24`, 'identity,other,10.1.0.3/32',
+    `identityTag,7,${PEER},10.1.0.4/32`, `identityTag,8,${PEER},10.1.0.5/32`, 'identityTag,7,other,10.1.0.6/32', 'mac,20:6D:31:00:00:01'];
+
+  it('marks only the direct entries of a verified peer', async () => {
+    pools = { 'osi:active': peerPool };
+    await handlers[Message.MSG_OSI_VERIFIED]({ targetType: 'AWGPeer', uid: PEER });
+    expect(flushed).to.deep.equal(['10.1.0.2/32', '192.168.9.0/24']);
+  });
+
+  it('marks only the entries of the applied group, whichever of the peer and the group comes first', async () => {
+    pools = { 'osi:active': peerPool };
+    await handlers[Message.MSG_OSI_TARGET_TAGS_APPLIED]({ targetType: 'WGPeer', uid: PEER, tags: [7] });
+    expect(flushed).to.deep.equal([]);
+    await handlers[Message.MSG_OSI_VERIFIED]({ targetType: 'Tag', uid: '7' });
+    expect(flushed).to.deep.equal(['10.1.0.4/32']);
+    flushed = [];
+    await handlers[Message.MSG_OSI_TARGET_TAGS_APPLIED]({ targetType: 'WGPeer', uid: PEER, tags: [7] });
+    expect(flushed).to.deep.equal(['10.1.0.4/32']);
+  });
+});
