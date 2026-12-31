@@ -571,7 +571,9 @@ class VirtWanGroup {
       return vc && vc.getDisplayName();
     }).filter(n => !_.isEmpty(n));
     const total = Object.keys(this.connState).filter(profileId => VPNClient.getInstance(profileId)).length;
-    const alarmFeatureName = _.get(this.connState, [e.profileId, "ready"]) ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT;
+    // read once, connState can change during the usage read below
+    const ready = _.get(this.connState, [e.profileId, "ready"]);
+    const alarmFeatureName = ready ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT;
     if (Config.isFeatureOn(alarmFeatureName)) {
       const HostManager = require('./HostManager.js');
       const hostManager = new HostManager();
@@ -588,7 +590,7 @@ class VirtWanGroup {
           "p.active.wans": activeVPNs,
           "p.wan.switched": wanSwitched,
           "p.wan.type": this.type,
-          "p.ready": _.get(this.connState, [e.profileId, "ready"]),
+          "p.ready": ready,
           "p.vwg.name": this.name,
           "p.vwg.uuid": this.uuid,
           "p.vwg.strictvpn": this.strictVPN,
