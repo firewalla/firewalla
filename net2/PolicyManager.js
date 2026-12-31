@@ -353,6 +353,13 @@ class PolicyManager {
     // established connections skip the block chains via the connmark fast path, clear it so the new group's rules apply to them
     blockControl.scheduleRefreshConnmark();
 
+    // also when the last group is left: the members OSI holds at the next startup have to be listed again
+    sem.sendEventToFireMain({
+      type: Message.MSG_OSI_UPDATE_NOW,
+      message: "",
+      suppressEventLogging: true
+    });
+
     // one event per type, as OSIPlugin takes one already applied tag of an event as enough
     for (const config of Object.values(tagsByType || {})) {
       const tags = (_.isArray(config) ? config : []).map(String);

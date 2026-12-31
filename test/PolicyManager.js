@@ -21,6 +21,7 @@ const expect = chai.expect;
 const policyManager = require('../net2/PolicyManager.js');
 const loggerManager = require('../net2/LoggerManager.js');
 const sem = require('../sensor/SensorEventManager.js').getInstance();
+const Message = require('../net2/Message.js');
 
 // stands in for a monitorable (Host, NetworkProfile, Tag, Identity) and records which policies were
 // actually applied, so a skipped one can be told apart from an applied one
@@ -226,5 +227,25 @@ describe('Test PolicyManager policy value validation', function() {
     expect(keysOf(applied)).to.include('acl');
     expect(keysOf(applied)).to.include('qos');
     expect(target.oper.acl).to.be.true;
+  });
+});
+
+describe('Test PolicyManager tags OSI update', function() {
+  let origSend, events;
+  beforeEach(() => {
+    events = [];
+    origSend = sem.sendEventToFireMain;
+    sem.sendEventToFireMain = (event) => { events.push(event.type); };
+  });
+  afterEach(() => { sem.sendEventToFireMain = origSend; });
+
+  it('asks OSI for an update once when a target joins groups', async () => {
+    await policyManager.tags(stubMonitorable([]), { group: ['1', '2'], user: ['3'] });
+    expect(events.filter(type => type === Message.MSG_OSI_UPDATE_NOW)).to.have.lengthOf(1);
+  });
+
+  it('asks OSI for an update when a target leaves its last group', async () => {
+    await policyManager.tags(stubMonitorable([]), { group: [] });
+    expect(events).to.deep.equal([Message.MSG_OSI_UPDATE_NOW]);
   });
 });
