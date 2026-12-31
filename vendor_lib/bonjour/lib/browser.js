@@ -12,13 +12,17 @@ var TLD = '.local'
 var WILDCARD = '_services._dns-sd._udp' + TLD
 // keeps a query well under one ethernet frame, some devices drop fragmented multicast
 var MAX_QUESTIONS_PER_QUERY = 20
-// learned service types expire and are capped, in total and per announcing source
+// learned service types expire and are capped per announcing source; a full list evicts the least
+// recently seen, unconfirmed first
 var MAX_TYPES = 512
 var MAX_TYPES_PER_SOURCE = 64
 // seconds; the floor outlives a few 5-minute re-query rounds
 var TYPE_TTL_MIN = 15 * 60
 var TYPE_TTL_MAX = 2 * 3600
 var TYPE_SWEEP_INTERVAL = 10 * 1000
+// questions/s and burst for new types, about one query per second
+var NEW_TYPE_QUERY_RATE = 20
+var NEW_TYPE_QUERY_BURST = 20
 var MAX_SERVICES = 1024
 var WARN_INTERVAL = 60 * 1000
 
@@ -99,10 +103,10 @@ Browser.prototype.start = function () {
         // a type is queried once here, some devices repeat the type list in every response
         if (self._learnType(answer.data, answer.ttl, rinfo && rinfo.address, now)) newTypes.push(answer.data)
       })
-      self._query(newTypes)
     }
 
     self._handleRecords(packet.answers.concat(packet.additionals), rinfo, now)
+    if (newTypes && newTypes.length) self._queryNewTypes(newTypes, now)
   }
 
   this._mdns.on('response', this._onresponse)
@@ -126,6 +130,25 @@ Browser.prototype.update = function () {
   this._query(names)
 }
 
+// A full list accepts every new type, so queries for them share one budget instead of
+// one per packet; a type over budget is asked in the next update(). A type whose
+// instance came in the same packet is already confirmed and needs no query.
+Browser.prototype._queryNewTypes = function (names, now) {
+  var self = this
+  this._newTypeTokens = Math.min(NEW_TYPE_QUERY_BURST,
+    (this._newTypeTokens === undefined ? NEW_TYPE_QUERY_BURST : this._newTypeTokens) +
+    (now - (this._newTypeTokensAt || now)) * NEW_TYPE_QUERY_RATE / 1000)
+  this._newTypeTokensAt = now
+  var pending = names.filter(function (name) {
+    var entry = self._nameMap.get(normalizeFqdn(name))
+    return entry && !entry.confirmed
+  })
+  var n = Math.min(pending.length, Math.floor(this._newTypeTokens))
+  if (n <= 0) return
+  this._newTypeTokens -= n
+  this._query(pending.slice(0, n))
+}
+
 Browser.prototype._query = function (names) {
   for (var i = 0; i < names.length; i += MAX_QUESTIONS_PER_QUERY) {
     this._mdns.query(names.slice(i, i + MAX_QUESTIONS_PER_QUERY).map(function (name) { return { name: name, type: 'PTR' } }))
@@ -139,41 +162,71 @@ function typeExpiry (ttl, now) {
 // returns true when the type is new and accepted
 Browser.prototype._learnType = function (name, ttl, src, now) {
   var key = normalizeFqdn(name)
-  var expires = typeExpiry(ttl, now)
   var entry = this._nameMap.get(key)
   if (entry) {
-    if (expires > entry.expires) entry.expires = expires
+    this._touchType(key, entry, ttl, now)
     return false
   }
 
-  if (this._nameMap.size >= MAX_TYPES && now - this._lastTypeSweep >= TYPE_SWEEP_INTERVAL) this._expireTypes(now)
   var count = this._typesBySource.get(src) || 0
-  if (this._nameMap.size >= MAX_TYPES || count >= MAX_TYPES_PER_SOURCE) {
-    this._warnDropped('type', 'mDNS service types dropped, ' + this._nameMap.size + ' known, ' + count + ' from ' + src)
+  if (count >= MAX_TYPES_PER_SOURCE) {
+    this._warnDropped('type', 'mDNS service types dropped, ' + count + ' from ' + src)
     return false
   }
+  if (this._nameMap.size >= MAX_TYPES && now - this._lastTypeSweep >= TYPE_SWEEP_INTERVAL) this._expireTypes(now)
+  // a source address is easy to fake, so a full list makes room instead of locking out new types
+  if (this._nameMap.size >= MAX_TYPES) this._evictType()
 
-  this._nameMap.set(key, { name: name, expires: expires, src: src })
+  this._nameMap.set(key, { name: name, expires: typeExpiry(ttl, now), src: src, confirmed: false })
   this._typesBySource.set(src, count + 1)
   return true
 }
 
-// an answered instance keeps its type alive
-Browser.prototype._refreshType = function (name, ttl, now) {
-  var entry = this._nameMap.get(normalizeFqdn(name))
-  if (!entry) return
+// keeps _nameMap in least recently seen order
+Browser.prototype._touchType = function (key, entry, ttl, now) {
   var expires = typeExpiry(ttl, now)
   if (expires > entry.expires) entry.expires = expires
+  this._nameMap.delete(key)
+  this._nameMap.set(key, entry)
+}
+
+// an answered instance keeps its type alive
+Browser.prototype._refreshType = function (name, ttl, now) {
+  var key = normalizeFqdn(name)
+  var entry = this._nameMap.get(key)
+  if (entry) this._touchType(key, entry, ttl, now)
+}
+
+// a type is confirmed once one of its instances came with an SRV, i.e. a real service
+Browser.prototype._confirmType = function (name) {
+  var entry = this._nameMap.get(normalizeFqdn(name))
+  if (entry) entry.confirmed = true
+}
+
+// least recently seen unconfirmed type first, else least recently seen type
+Browser.prototype._evictType = function () {
+  var victim = null
+  for (const item of this._nameMap) {
+    if (!victim) victim = item
+    if (!item[1].confirmed) { victim = item; break }
+  }
+  if (!victim) return
+  this._deleteType(victim[0], victim[1])
+  this._warnDropped('evict', 'mDNS service type evicted, ' + MAX_TYPES + ' known, ' +
+    victim[1].name + (victim[1].confirmed ? ' confirmed' : ' unconfirmed') + ' from ' + victim[1].src)
+}
+
+Browser.prototype._deleteType = function (key, entry) {
+  this._nameMap.delete(key)
+  var count = (this._typesBySource.get(entry.src) || 1) - 1
+  if (count > 0) this._typesBySource.set(entry.src, count)
+  else this._typesBySource.delete(entry.src)
 }
 
 Browser.prototype._expireTypes = function (now) {
   this._lastTypeSweep = now
   for (const [key, entry] of this._nameMap) {
-    if (entry.expires > now) continue
-    this._nameMap.delete(key)
-    var count = (this._typesBySource.get(entry.src) || 1) - 1
-    if (count > 0) this._typesBySource.set(entry.src, count)
-    else this._typesBySource.delete(entry.src)
+    if (entry.expires <= now) this._deleteType(key, entry)
   }
 }
 
@@ -227,6 +280,7 @@ Browser.prototype._handleRecords = function (records, referer, now) {
     if (!deviceInfo) deviceInfo = deviceInfoTxts(records, self._txt)
     var service = buildService(ptr, byName.get(key) || [], deviceInfo, byName, self._txt, referer)
     if (!service) return
+    self._confirmType(ptr.name)
 
     if (self._servicesByFqdn.has(normalizeFqdn(service.fqdn)))
       self._updateService(service)
