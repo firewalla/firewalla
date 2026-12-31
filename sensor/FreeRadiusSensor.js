@@ -241,35 +241,55 @@ class FreeRadiusSensor extends Sensor {
     });
     if (!_.isObject(staStatus))
       return;
-    for (const [mac, staInfo] of Object.entries(staStatus)) {
-      if (staInfo.dot1xUserName) {
-        const options = { wpax: staInfo.wpax, auth: "dot1x" };
-        if (staInfo.dvlanVlanId != null)
-          options.dvlanId = String(staInfo.dvlanVlanId);
-        await this.setDeviceTag(mac, staInfo.dot1xUserName, staInfo.ssid, options);
-      }
-    }
+    for (const [mac, staInfo] of Object.entries(staStatus))
+      await this._setStationDeviceTag(mac, staInfo);
+  }
+
+  // false when the station has no 802.1X user
+  async _setStationDeviceTag(mac, staInfo) {
+    if (!staInfo || !staInfo.dot1xUserName)
+      return false;
+    const options = { wpax: staInfo.wpax, auth: "dot1x" };
+    if (staInfo.dvlanVlanId != null)
+      options.dvlanId = String(staInfo.dvlanVlanId);
+    await this.setDeviceTag(mac, staInfo.dot1xUserName, staInfo.ssid, options);
+    return true;
+  }
+
+  // a device RADIUS accepted before discovery gets its group now, not at the next refresh. The station's
+  // 802.1X user also covers an Access-Accept missed while FireMain restarted
+  async applyNewDeviceTag(mac) {
+    if (!this.featureOn)
+      return;
+    const staInfo = await fwapc.getSTAStatus(mac).catch((err) => {
+      log.verbose(`No STA status of ${mac} from fwapc`, err.message); // a wired device has none
+      return null;
+    });
+    if (!await this._setStationDeviceTag(mac, staInfo))
+      await this._retryMabDeviceTag(mac);
   }
 
   // MAB auth is sent once, retry candidates of devices unknown at auth time
   async refreshMabDeviceTags() {
     const keys = await rclient.scanResults(`${Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE}*`);
-    for (const key of keys) {
-      const mac = key.substring(Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE.length);
-      await this._withDeviceTagLock(mac, async () => {
-        // a newer auth event may have removed or replaced the candidate while waiting for the lock
-        if (!await hostTool.getWirelessDeviceTagCandidate(mac))
-          return;
-        const parsed = await this._loadAutoGroup(mac);
-        if (!parsed || parsed.auth !== "mab" || !parsed.tag)
-          return;
-        if (!await hostManager.getHostAsync(mac))
-          return;
-        const { tag, ssid, ts, ...options } = parsed;
-        log.info(`retry set mab device tag ${mac} to ${tag}`);
-        await this._setDeviceTagByUid(mac, tag, ssid, options);
-      });
-    }
+    for (const key of keys)
+      await this._retryMabDeviceTag(key.substring(Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE.length));
+  }
+
+  async _retryMabDeviceTag(mac) {
+    await this._withDeviceTagLock(mac, async () => {
+      // a newer auth event may have removed or replaced the candidate while waiting for the lock
+      if (!await hostTool.getWirelessDeviceTagCandidate(mac))
+        return;
+      const parsed = await this._loadAutoGroup(mac);
+      if (!parsed || parsed.auth !== "mab" || !parsed.tag)
+        return;
+      if (!await hostManager.getHostAsync(mac))
+        return;
+      const { tag, ssid, ts, ...options } = parsed;
+      log.info(`retry set mab device tag ${mac} to ${tag}`);
+      await this._setDeviceTagByUid(mac, tag, ssid, options);
+    });
   }
 
   // serialize tag assignment and removal of one device
@@ -369,6 +389,8 @@ class FreeRadiusSensor extends Sensor {
     const monitorable = await hostManager.getHostAsync(mac);
     if (!userTag) {
       log.info(`skip set device tag ${mac} with ${desc}, user tag not found`);
+      // the latest auth has no group: a candidate from an earlier one would skip the new device alarm
+      await hostTool.deleteWirelessDeviceTagCandidate(mac);
       if (monitorable) {
         await monitorable.resetAutoGroupAsync();
       }

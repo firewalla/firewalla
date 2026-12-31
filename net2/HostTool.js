@@ -856,6 +856,9 @@ class HostTool {
   // the raw cached value, "null" for an SSID without a group
   async getAssignedGroups(hostObj) {
     const TagManager = require('./TagManager.js');
+    const radius = require('../sensor/SensorLoader.js').getSensor('FreeRadiusSensor');
+    if (radius)
+      await radius.applyNewDeviceTag(hostObj.o.mac);
     if (!_.isEmpty(await TagManager.getPolicyTags(Constants.POLICY_KEY_SSID_PSK)))
       // fwapc updates a new station's SSID status every 2 s in its first 10 minutes
       await delay(10000);
