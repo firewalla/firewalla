@@ -362,6 +362,8 @@ class OpenVPNClient extends VPNClient {
     } else {
       cmd = util.format("sudo systemctl start \"%s@%s\"", SERVICE_NAME, this.profileId);
     }
+    // a unit that hit StartLimitBurst refuses start until its counter is reset
+    await exec(util.format("sudo systemctl reset-failed \"%s@%s\"", SERVICE_NAME, this.profileId)).catch((err) => {});
     await exec(cmd);
   }
 
@@ -370,7 +372,8 @@ class OpenVPNClient extends VPNClient {
     await exec(cmd).catch((err) => {
       log.error(`Failed to stop openvpn client ${this.profileId}`, err.message);
     });
-    cmd = util.format("sudo systemctl disable \"%s@%s\"", SERVICE_NAME, this.profileId);
+    // disable reloads systemd even on a unit that is not enabled, which nothing does now
+    cmd = util.format("systemctl is-enabled --quiet \"%s@%s\" && sudo systemctl disable \"%s@%s\"", SERVICE_NAME, this.profileId, SERVICE_NAME, this.profileId);
     await exec(cmd).catch((err) => {});
   }
 

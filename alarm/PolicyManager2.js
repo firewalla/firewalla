@@ -28,6 +28,7 @@ const tm = require('./TrustManager.js');
 let instance = null;
 
 const policyActiveKey = "policy_active";
+const MAX_TIMEOUT_MS = 2147483647;
 const activeBypassPolicyKey = "active_bypass_policy";
 const policyIDKey = "policy:id";
 const policyPrefix = "policy:";
@@ -251,7 +252,14 @@ class PolicyManager2 {
 
     this.queue.process(async (job) => {
       const event = job.data;
-      const policy = new Policy(event.policy);
+      let policy = new Policy(event.policy);
+      if (event.booting) {
+        // loaded before the queue got to it: a change queued since may already be applied, and enforcing the
+        // snapshot would replace that version's timers with its own
+        const current = await this.getPolicy(policy.pid);
+        if (!current) return;
+        policy = current;
+      }
       const oldPolicy = event.oldPolicy ? new Policy(event.oldPolicy) : null;
       const action = event.action
 
@@ -263,7 +271,7 @@ class PolicyManager2 {
         case "enforce": {
           try {
             log.verbose("START ENFORCING POLICY", policy.pid, action);
-            await this.enforce(policy)
+            await this.enforce(policy, { lifecycle: true })
           } catch (err) {
             // deleted while the job was queued, expected when a delete races an enable
             if (err.message === "Policy not exist")
@@ -284,7 +292,7 @@ class PolicyManager2 {
               this.invalidateExpireTimer(policy);
               log.info("Policy is disabled, skip unenforce", policy.pid);
             } else {
-              await this.unenforce(policy)
+              await this.unenforce(policy, { lifecycle: true })
             }
             await this.removeBypassChainForPolicy(policy);
           } catch (err) {
@@ -303,19 +311,19 @@ class PolicyManager2 {
               // if oldPolicy is disabled, skip unenforce
               let oldPolicyUnenforced = false;
               if (oldPolicy.isDisabled()) {
-                //still need to clear timer for policy(example idle policy)
-                this.invalidateExpireTimer(oldPolicy);
+                // its timers (e.g. resume from pause) are replaced by enforce() below
                 log.info("Old policy is disabled, skip unenforce", oldPolicy.pid);
               } else {
-                await this.unenforce(oldPolicy);
+                await this.unenforce(oldPolicy, { lifecycle: true });
                 oldPolicyUnenforced = true;
               }
 
-              await this.enforce(policy).catch(async (err) => {
+              await this.enforce(policy, { lifecycle: true }).catch(async (err) => {
                 // a deleted policy has nothing to restore
                 if (oldPolicyUnenforced && err.message !== "Policy not exist") {
                   // replacement failed after the old policy was already torn down; restore it so
                   // runtime enforcement doesn't diverge from the still-persisted old policy state
+                  // without lifecycle: the timers stay those of the rule saved in redis, the new one
                   await this.enforce(oldPolicy).catch(rollbackErr => {
                     log.error("Failed to restore old policy after failed reenforcement", oldPolicy.pid, rollbackErr.message);
                   });
@@ -1430,117 +1438,51 @@ class PolicyManager2 {
     return policy && policy.appTimeUsage;
   }
 
-  async enforce(policy) {
+  // lifecycle: the call is for the rule as a whole (the policy queue), which owns the rule's timers (resume from
+  // pause, expire, auto delete): they are replaced to follow this version of the rule. the managers that enforce
+  // part of a rule from a copy (scheduler windows, disturb, time usage) leave them alone
+  async enforce(policy, { lifecycle = false } = {}) {
+    if (lifecycle)
+      this.invalidateExpireTimer(policy);
     try {
       if (policy.disabled == 1) {
-        const idleInfo = policy.getIdleInfo();
-        if (idleInfo) {
-          const idleTs = Number(policy.idleTs);
-          this.setPolicyTimer(policy, idleInfo.idleTsFromNow, 'resume',
-            current => current.disabled == '1' && Number(current.idleTs) === idleTs,
-            async current => {
-              if (await this.dropIfWindowEnded(current))
-                return;
-              log.info(`Re-enable policy ${current.pid} as it's idle expired`);
-              await this.enablePolicy(current);
-            });
-        } else {
-          // expire (relative, one time only rule) and idleTs (pause until a specific time) used to be
-          // mutually exclusive. a rule with a future start time now carries idleTs (start) together with
-          // expireTs (end): idleTs is handled above and the window is applied once the rule is enabled,
-          // so the two keys still never need to be timed against each other here
-          // only need to handle timeout of a manually disabled one-time only policy here
-          // for a policy that is natually expired when enabled, it will be auto removed in another timeout created in enforce function
-          if ((policy.expire || policy.expireTs) && policy.autoDeleteWhenExpires) {
-            const end = policy.getWhenExpired();
-            log.info(`Will auto delete paused policy ${policy.pid} in ${Math.max(Math.floor(policy.getExpireDiffFromNow()), 0)} seconds`);
-            this.setPolicyTimer(policy, policy.getExpireDiffFromNow(), 'auto delete',
-              current => current.disabled == '1' && current.getWhenExpired() === end,
-              async current => {
-                await this.deletePolicy(current.pid);
-                await this.removeBypassChainForPolicy(current);
-              });
-          }
-        }
+        if (lifecycle)
+          this._setDisabledPolicyTimer(policy);
         return // ignore disabled policy rules
       }
 
-      if (policy.cronTime) {
-        return scheduler.registerPolicy(policy);
-      } else if (this.needDisturbRegister(policy)) {
-        // this is a disturb policy, use DisturbManager to manage it
-        return PolicyDisturbManager.registerPolicy(policy);
-      } else if (policy.expire || policy.expireTs) {
-        const p = Object.assign(Object.create(Policy.prototype), policy);
-        delete p.expire;
-        delete p.expireTs;
+      const expiring = policy.expire || policy.expireTs;
+      if (expiring && this._endClock(policy).willExpireSoon()) {
+        // skip enforce as it's already expired or expiring
+        log.info(`Skip policy ${policy.pid} as it's already expired or expiring`)
+        if (lifecycle)
+          this._setExpiredPolicyTimer(policy);
+        return;
+      }
 
-        // auto unenforce if expire time is set
-        if (policy.willExpireSoon()) {
-          // skip enforce as it's already expired or expiring
-          const end = policy.getWhenExpired();
-          log.info(`Skip policy ${policy.pid} as it's already expired or expiring`)
-          this.setPolicyTimer(policy, policy.getExpireDiffFromNow(), 'expire',
-            current => current.getWhenExpired() === end,
-            async current => {
-              if (this.needAppTimeUsageRegister(current)) {
-                const q = Object.assign(Object.create(Policy.prototype), current);
-                delete q.expire;
-                delete q.expireTs;
-                await AppTimeUsageManager.deregisterPolicy(q);
-              } else {
-                await this._disablePolicy(current);
-              }
-              if (current.autoDeleteWhenExpires && current.autoDeleteWhenExpires == "1") {
-                await this.deletePolicy(current.pid);
-                await this.removeBypassChainForPolicy(current);
-              }
-            });
+      try {
+        if (policy.cronTime) {
+          await scheduler.registerPolicy(policy);
+        } else if (this.needDisturbRegister(policy)) {
+          // this is a disturb policy, use DisturbManager to manage it
+          await PolicyDisturbManager.registerPolicy(policy);
+        } else if (this.needAppTimeUsageRegister(policy)) {
+          // this is an app time usage policy, use AppTimeUsageManager to manage it. its copy has no expiry: the
+          // rule's end is timed below, the copy is enforced per device until then
+          await AppTimeUsageManager.registerPolicy(this._timeUsageCopy(policy));
+        } else if (expiring) {
+          await this._enforce(policy);
+          this.notifyPolicyActivated(policy);
         } else {
-          if (this.needAppTimeUsageRegister(policy)) {
-            await AppTimeUsageManager.registerPolicy(p);
-          } else {
-            await this._enforce(policy);
-            this.notifyPolicyActivated(policy);
-          }
-          log.info(`Will auto revoke policy ${policy.pid} in ${Math.floor(policy.getExpireDiffFromNow())} seconds`)
-          const pid = policy.pid;
-          const policyTimer = setTimeout(async () => {
-            log.info(`About to revoke policy ${pid} `)
-            // make sure policy is still enabled before disabling it
-            const policy = await this.getPolicy(pid);
-
-            // do not do anything if policy doesn't exist any more or it's disabled already
-            if (!policy || policy.isDisabled()) {
-              return
-            }
-
-            log.info(`Revoke policy ${policy.pid}, since it's expired`)
-            await this.unenforce(policy);
-
-            if (policy.autoDeleteWhenExpires && policy.autoDeleteWhenExpires == "1") {
-              // unenforce() may have already deleted the policy (e.g. expired bypass rule),
-              // so do not _disablePolicy here as updatePolicyAsync would throw "Policy not exist".
-              // deletePolicy is idempotent, so calling it again is safe.
-              await this.deletePolicy(pid);
-              await this.removeBypassChainForPolicy(policy);
-            } else {
-              await this._disablePolicy(policy);
-            }
-          }, policy.getExpireDiffFromNow() * 1000); // in milli seconds, will be set to 1 if it is a negative number
-
-          this.invalidateExpireTimer(policy); // remove old one if exists
-          this.enabledTimers[pid] = policyTimer;
+          this.notifyPolicyActivated(policy);
+          await this._enforce(policy); // regular enforce
         }
-      } else if (this.needAppTimeUsageRegister(policy)) {
-        // this is an app time usage policy, use AppTimeUsageManager to manage it
-        return AppTimeUsageManager.registerPolicy(policy);
-      } else {
-        this.notifyPolicyActivated(policy);
-
-        const action = policy.action || "block";
-        const type = policy["i.type"] || policy["type"]; //backward compatibility
-        await this._enforce(policy); // regular enforce
+      } finally {
+        // the end is timed here rather than by the managers above, which only enforce part of the rule. after
+        // enforcement, as a first activation sets activatedTime, which a relative expire counts from, and also
+        // when it failed: the rule is saved and still ends
+        if (expiring && lifecycle)
+          this._setRevokeTimer(policy);
       }
     } finally {
       const action = policy.action || "block";
@@ -2468,8 +2410,7 @@ class PolicyManager2 {
       return false;
     log.info(`Scheduled window of policy ${policy.pid} has already ended, skip activation`);
     if (policy.autoDeleteWhenExpires == "1") {
-      await this.deletePolicy(policy.pid);
-      await this.removeBypassChainForPolicy(policy);
+      await this._deleteExpired(policy);
     } else {
       // keep it paused, but drop the stale start time so it is not re-evaluated on every restart
       await this.updatePolicyAsync({ pid: policy.pid, idleTs: '' });
@@ -2477,15 +2418,129 @@ class PolicyManager2 {
     return true;
   }
 
+  // what AppTimeUsageManager registers and enforces per device: the rule without its end, which is timed here
+  _timeUsageCopy(policy) {
+    const p = Object.assign(Object.create(Policy.prototype), policy);
+    delete p.expire;
+    delete p.expireTs;
+    return p;
+  }
+
+  // a rule handed to the scheduler, disturb or time usage, which enforce it through copies
+  _isDelegated(policy) {
+    return !!(policy.cronTime || this.needDisturbRegister(policy) || this.needAppTimeUsageRegister(policy));
+  }
+
+  // the rule as its end is timed. a delegated rule's copies write and clear its activatedTime as they come and go,
+  // e.g. one left in redis by a restart within a window, so its relative expire counts from when it was saved
+  _endClock(policy) {
+    if (policy.expireTs || !policy.activatedTime || !this._isDelegated(policy))
+      return policy;
+    const p = Object.assign(Object.create(Policy.prototype), policy);
+    delete p.activatedTime;
+    return p;
+  }
+
+  // whether a rule read back still has the end a timer was set for. the stored fields, not getWhenExpired():
+  // activatedTime, which a relative expire counts from, is moved by unenforce and by the managers enforcing
+  // part of the rule
+  _sameEnd(policy) {
+    const { expire, expireTs, activatedTime, timestamp } = policy;
+    if (expireTs)
+      return current => current.expireTs == expireTs;
+    // a relative end counts from timestamp for a delegated rule or one not activated, else from activatedTime,
+    // which teardown clears: only a different one is a different end
+    if (this._isDelegated(policy) || !activatedTime)
+      return current => !current.expireTs && current.expire == expire && current.timestamp == timestamp;
+    return current => !current.expireTs && current.expire == expire
+      && (!current.activatedTime || current.activatedTime == activatedTime);
+  }
+
+  // the end of a one-time rule: deleted if it asks for it, disabled otherwise
+  async _deleteExpired(policy) {
+    await this.deletePolicy(policy.pid);
+    await this.removeBypassChainForPolicy(policy);
+  }
+
+  async _finishExpired(policy) {
+    if (policy.autoDeleteWhenExpires && policy.autoDeleteWhenExpires == "1") {
+      await this._deleteExpired(policy);
+    } else {
+      await this._disablePolicy(policy);
+    }
+  }
+
+  // a disabled rule: back on when its pause ends, or deleted when its one-time window would have ended
+  _setDisabledPolicyTimer(policy) {
+    const idleInfo = policy.getIdleInfo();
+    if (idleInfo) {
+      const idleTs = Number(policy.idleTs);
+      this.setPolicyTimer(policy, idleInfo.idleTsFromNow, 'resume',
+        current => current.disabled == '1' && Number(current.idleTs) === idleTs,
+        async current => {
+          if (await this.dropIfWindowEnded(current))
+            return;
+          log.info(`Re-enable policy ${current.pid} as it's idle expired`);
+          await this.enablePolicy(current);
+        });
+    } else if ((policy.expire || policy.expireTs) && policy.autoDeleteWhenExpires == "1") {
+      // expire (relative, one time only rule) and idleTs (pause until a specific time) used to be
+      // mutually exclusive. a rule with a future start time now carries idleTs (start) together with
+      // expireTs (end): idleTs is handled above and the window is applied once the rule is enabled,
+      // so the two keys still never need to be timed against each other here
+      const sameEnd = this._sameEnd(policy);
+      const seconds = this._endClock(policy).getExpireDiffFromNow();
+      log.info(`Will auto delete paused policy ${policy.pid} in ${Math.max(Math.floor(seconds), 0)} seconds`);
+      this.setPolicyTimer(policy, seconds, 'auto delete',
+        current => current.disabled == '1' && sameEnd(current),
+        current => this._deleteExpired(current));
+    }
+  }
+
+  // a rule already expired or about to: not enforced by this call, wound up when it ends
+  _setExpiredPolicyTimer(policy) {
+    this.setPolicyTimer(policy, this._endClock(policy).getExpireDiffFromNow(), 'expire', this._sameEnd(policy),
+      async current => {
+        // a manager may hold it from an earlier enforce, e.g. one applied before the startup replay got to this
+        // rule, and deregistering one it does not hold does nothing. a regular rule is not torn down: this call did
+        // not enforce it, and its kernel entries can be shared with another rule
+        if (this._isDelegated(current))
+          await this.unenforce(current);
+        await this._finishExpired(current);
+      });
+  }
+
+  // an enforced rule with an end: unenforced then, and disabled or deleted
+  _setRevokeTimer(policy) {
+    const seconds = this._endClock(policy).getExpireDiffFromNow();
+    log.info(`Will auto revoke policy ${policy.pid} in ${Math.floor(seconds)} seconds`)
+    const sameEnd = this._sameEnd(policy);
+    this.setPolicyTimer(policy, seconds, 'revoke',
+      current => !current.isDisabled() && sameEnd(current),
+      async current => {
+        log.info(`Revoke policy ${current.pid}, since it's expired`)
+        await this.unenforce(current);
+        await this._finishExpired(current);
+      });
+  }
+
   // Runs fn on a rule after a delay from a timer, never by waiting in the policy queue job: such a
   // wait holds back every rule change queued behind it, then acts on the rule as it was when the job
-  // started. The timer sits in enabledTimers, so reenforce/unenforce replace or clear it, and fn gets
-  // the rule read back from redis, only if stillSame() says it is the one the timer was set for
+  // started. The timer sits in enabledTimers, so the queue's enforce/unenforce replace or clear it, and fn
+  // gets the rule read back from redis, only if stillSame() says it is the one the timer was set for
   setPolicyTimer(policy, seconds, what, stillSame, fn) {
     const pid = policy.pid;
+    const dueAt = Date.now() + Math.max(seconds, 0) * 1000;
+    // setTimeout fires at once for a delay over 2^31-1 ms (24.8 days), a longer one is waited for in steps
+    const wait = Math.min(Math.max(seconds, 0) * 1000, MAX_TIMEOUT_MS);
     const timer = setTimeout(async () => {
-      if (this.enabledTimers[pid] === timer)
-        delete this.enabledTimers[pid];
+      if (this.enabledTimers[pid] !== timer)
+        return;
+      if (Date.now() < dueAt) {
+        this.setPolicyTimer(policy, (dueAt - Date.now()) / 1000, what, stillSame, fn);
+        return;
+      }
+      delete this.enabledTimers[pid];
       try {
         const current = await this.getPolicy(pid);
         if (!current || !stillSame(current)) {
@@ -2496,7 +2551,7 @@ class PolicyManager2 {
       } catch (err) {
         log.error(`Failed to ${what} policy ${pid}`, err);
       }
-    }, Math.max(seconds, 0) * 1000);
+    }, wait);
     this.invalidateExpireTimer(policy); // remove old one if exists
     this.enabledTimers[pid] = timer;
   }
@@ -2510,23 +2565,11 @@ class PolicyManager2 {
     }
   }
 
-  async unenforce(policy) {
+  // lifecycle: as in enforce(), only a call for the rule as a whole clears its timers
+  async unenforce(policy, { lifecycle = false } = {}) {
     try {
-      this.invalidateExpireTimer(policy) // invalidate timer if exists
-
-      if (policy.action === "bypass" && policy.expire && policy.autoDeleteWhenExpires == "1") {
-        const timeLeft = policy.getExpireDiffFromNow();
-        if (timeLeft > 0) {
-          const policyTimer = setTimeout(async () => {
-            await this.deletePolicy(policy.pid);
-            delete this.enabledTimers[policy.pid];
-          }, timeLeft * 1000);
-           this.enabledTimers[policy.pid] = policyTimer;
-        } else {
-          // already expired, delete immediately
-          await this.deletePolicy(policy.pid);
-        }
-      }
+      if (lifecycle)
+        this.invalidateExpireTimer(policy);
 
       if (policy.cronTime) {
         return scheduler.deregisterPolicy(policy)
@@ -2535,7 +2578,8 @@ class PolicyManager2 {
         return PolicyDisturbManager.deregisterPolicy(policy);
       } else if (this.needAppTimeUsageRegister(policy)) {
         // this is an app time usage policy, use AppTimeUsageManager to manage it
-        return AppTimeUsageManager.deregisterPolicy(policy);
+        // the shape it was registered with: teardown is built from it
+        return AppTimeUsageManager.deregisterPolicy(this._timeUsageCopy(policy));
       } else {
         this.notifyPolicyDeactivated(policy);
         return this._unenforce(policy) // regular unenforce

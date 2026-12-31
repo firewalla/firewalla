@@ -26,6 +26,9 @@ const sysManager = require('../net2/SysManager.js');
 const { execFile } = require('child-process-promise');
 const { spawnQuiet } = require('../util/util.js');
 
+// far above the 2-3 rounds seen on boxes, a steady flow of new rules goes back to the queuing timer after that
+const MAX_INIT_ROUNDS = 10;
+
 // BlockControl class coordinates multiple modules (ipset, iptables, tlsset) to apply networking rules efficiently.
 // It maintains a state machine to align changes across modules
 class BlockControl {
@@ -159,15 +162,14 @@ class BlockControl {
   }
 
   /**
-   * Refresh the queuing state timer
+   * Start the queuing state timer
    */
   refreshQueuingTimer() {
-    // Clear existing timer
-    if (this.queuingTimer) {
-      clearTimeout(this.queuingTimer);
-    }
+    // a pending timer is not pushed back, a steady flow of rules would keep the queued ones waiting
+    if (this.queuingTimer)
+      return;
 
-    // Only refresh timer if not in processing, initializing, or autonomous state
+    // Only start timer if not in processing, initializing, or autonomous state
     if (this.state === 'processing' || this.state === 'initializing' || this.state === 'autonomous')
       return
     
@@ -212,6 +214,25 @@ class BlockControl {
 
     const totalTimeSec = (Date.now() / 1000 - sysManager.startTS).toFixed(2);
     log.info(`======= Initialization completed, took ${totalTimeSec}s from service start =======`);
+
+    // not awaited, a slow round must not hold the rest of the startup
+    this.drainInitialQueue().catch(err => log.error('Failed to drain the rule queues', err.message));
+  }
+
+  /**
+   * Process the rules queued while the first round ran right away instead of on the queuing timer:
+   * OSIPlugin holds the protected devices until the queues are drained, i.e. the autonomous phase
+   */
+  async drainInitialQueue() {
+    let rounds = 1;
+    while (this.state === 'queuing' && rounds < MAX_INIT_ROUNDS) {
+      await this.enterProcessingState();
+      rounds++;
+    }
+    if (this.state === 'queuing')
+      log.warn(`Rules are still being queued after ${rounds} rounds, leaving them to the queuing timer`);
+    else
+      log.info(`Rule queues are drained after ${rounds} round(s)`);
   }
 
   /**
