@@ -1245,11 +1245,7 @@ class PolicyManager2 {
 
   async getHighImpactfulRules() {
     const policies = await this.loadActivePoliciesAsync();
-    return policies.filter((x) => {
-      return x.isRouteRuleToVPN() ||
-        x.isBlockingInternetRule() ||
-        x.isBlockingIntranetRule();
-    });
+    return policies.filter(x => x.isHighImpactful());
   }
 
   async enforceAllPolicies() {

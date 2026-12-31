@@ -400,6 +400,13 @@ class Policy {
       ["outbound", "bidirection"].includes(this.direction);
   }
 
+  // OSI holds the targets of these rules at startup until the rules are in effect
+  isHighImpactful() {
+    return this.isRouteRuleToVPN() ||
+      this.isBlockingInternetRule() ||
+      this.isBlockingIntranetRule();
+  }
+
   isInboundInternetBlockRule() {
     return this.action == "block" &&
       this.direction === "inbound" &&
