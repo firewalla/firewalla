@@ -89,7 +89,7 @@ const BLOCK_MARKER_MAX_AGE = 600;
 const httpFlow = require('../extension/flow/HttpFlow.js');
 const NetworkProfileManager = require('./NetworkProfileManager.js')
 const _ = require('lodash');
-const fsp = require('fs').promises;
+const wanCounter = require('../util/wanCounter.js');
 
 const {formulateHostname, isDomainValid, delay} = require('../util/util.js');
 const { getUniqueTs, extractIP } = require('./FlowUtil.js')
@@ -229,7 +229,7 @@ class BroDetect {
       this._activeMacHeartbeat();
     }, 60000);
 
-    this.timeSeriesCache = { }
+    this.timeSeriesCache = { ts: Date.now() / 1000 }
     this.tsWriteInterval = config.conn.tsWriteInterval || 10000
     this.recordTrafficTask = setInterval(() => {
       this.writeTrafficCache().catch(err => {
@@ -2185,35 +2185,17 @@ class BroDetect {
   }
 
   async getWanNicStats() {
-    const wanIntfs = sysManager.getWanInterfaces();
     const result = {};
-    for (const wanIntf of wanIntfs) {
-      const name = wanIntf.name;
-      const uuid = wanIntf.uuid;
-      if (!wanIntf.ip_address || !wanIntf.gateway)
+    for (const {name, uuid, ip_address, gateway} of sysManager.getWanInterfaces()) {
+      if (!ip_address || !gateway)
         continue;
-      let rxBytes = await fsp.readFile(`/sys/class/net/${name}/statistics/rx_bytes`, 'utf8').then((result) => Number(result.trim())).catch((err) => {
-        log.error(`Failed to read rx_bytes of ${name} in /sys/class/net`);
-        return null;
-      });
-      let txBytes = await fsp.readFile(`/sys/class/net/${name}/statistics/tx_bytes`, 'utf8').then((result) => Number(result.trim())).catch((err) => {
-        log.error(`Failed to read tx_bytes of ${name} in /sys/class/net`);
-        return null;
-      });
-      if (rxBytes === null || txBytes === null)
-        continue;
-      const files = await fsp.readdir(`/sys/class/net/${name}`).catch((err) => {
-        log.error(`Failed to read directory of ${name} in /sys/class/net`);
-        return [];
-      });
-      for (const file of files) {
-        // exclude bytes from upper vlan interfaces
-        if (file.startsWith(`upper_${name}.`)) {
-          rxBytes -= await fsp.readFile(`/sys/class/net/${name}/${file}/statistics/rx_bytes`, 'utf8').then((result) => Number(result.trim())).catch((err) => 0);
-          txBytes -= await fsp.readFile(`/sys/class/net/${name}/${file}/statistics/tx_bytes`, 'utf8').then((result) => Number(result.trim())).catch((err) => 0);
-        }
+      try {
+        const sample = await wanCounter.sample(name);
+        result[name] = {...sample, uuid};
+      } catch (err) {
+        // Drop this baseline. Skip the next interval after a failed read.
+        log.error('Failed to sample WAN counters for', name, err);
       }
-      result[name] = {rxBytes: Math.max(0, rxBytes), txBytes: Math.max(0, txBytes), uuid};
     }
     return result;
   }
@@ -2233,11 +2215,12 @@ class BroDetect {
     const threshold = config.threshold;
     const maxBytes = threshold.maxSpeed / 8 * duration;
     for (const iface of Object.keys(wanNicStats)) {
-      if (this.wanNicStatsCache && this.wanNicStatsCache[iface]) {
-        const uuid = wanNicStats[iface].uuid;
-        // 1 mega bytes buffer in case there are multiple VLANs on a physical WAN port and bytes deduction may result in a negative result because statistics on different interfaces are not read at the same time
-        let rxBytes = wanNicStats[iface].rxBytes >= this.wanNicStatsCache[iface].rxBytes - 1000000 ? Math.max(0, wanNicStats[iface].rxBytes - this.wanNicStatsCache[iface].rxBytes) : wanNicStats[iface].rxBytes;
-        let txBytes = wanNicStats[iface].txBytes >= this.wanNicStatsCache[iface].txBytes - 1000000 ? Math.max(0, wanNicStats[iface].txBytes - this.wanNicStatsCache[iface].txBytes) : wanNicStats[iface].txBytes;
+      const previous = this.wanNicStatsCache && this.wanNicStatsCache[iface];
+      const current = wanNicStats[iface];
+      if (previous && previous.uuid === current.uuid) {
+        const uuid = current.uuid;
+        // Use the same logical byte deltas as live stats for both WAN and global totals.
+        let {rx: rxBytes, tx: txBytes} = wanCounter.delta(previous, current).logical;
         if (rxBytes >= maxBytes) {
           log.warn('WAN rx exceeded', uuid, rxBytes, '>', threshold.maxSpeed, '/', duration);
           rxBytes = 0;

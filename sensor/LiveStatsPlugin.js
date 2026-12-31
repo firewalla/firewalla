@@ -16,6 +16,7 @@
 
 const log = require('../net2/logger.js')(__filename)
 
+const wanCounter = require('../util/wanCounter.js')
 const Sensor = require('./Sensor.js').Sensor
 const extensionManager = require('./ExtensionManager.js')
 const f = require('../net2/Firewalla.js')
@@ -232,7 +233,7 @@ class LiveStatsPlugin extends Sensor {
               throw new Error(`Invalid Interface ${target}`)
             }
             const name = intf.name
-            response.throughput = [ Object.assign( {name, target, type}, await this.getIntfThroughput(name) ) ]
+            response.throughput = [ Object.assign( {name, target, type}, await this.getIntfThroughput(name, true) ) ]
             break
           }
           case 'system': {
@@ -255,7 +256,7 @@ class LiveStatsPlugin extends Sensor {
             }
 
             for (const intf of response.throughput) {
-              Object.assign(intf, await this.getIntfThroughput(intf.name))
+              Object.assign(intf, await this.getIntfThroughput(intf.name, intf.type === 'intf'))
             }
 
             if (queries.throughput.devices) {
@@ -297,7 +298,7 @@ class LiveStatsPlugin extends Sensor {
         const intfs = fireRouter.getLogicIntfNames();
         const intfStats = [];
         const promises = intfs.map( async (intf) => {
-          const rate = await this.getIntfThroughput(intf);
+          const rate = await this.getIntfThroughput(intf, true);
           intfStats.push(rate);
         });
         promises.push(delay(1000)); // at least wait for 1 sec
@@ -752,36 +753,47 @@ class LiveStatsPlugin extends Sensor {
     return { intf: intfUUID, devices: _.mapValues(cache.devices, d => { return { tx: d.tx, rx: d.rx } } ) }
   }
 
-  async getIntfThroughput(intf) {
+  async getIntfThroughput(intf, logical = false) {
     let intfCache = this.streamingCache[intf]
     const interval = 2 // get nic stats every 2 sec to align with iftop
     if (!intfCache) {
       intfCache = this.streamingCache[intf] = {}
       intfCache.prev = await this.getIntfStats(intf)
       intfCache.interval = setInterval(async () => {
+        if (intfCache.sampling) return
+        intfCache.sampling = true
         try {
-          const c = await this.getIntfStats(intf)
-          const p = intfCache.prev || { tx: 0, rx: 0 }
-          Object.assign(intfCache, {
-            name: intf,
-            rx: c.rx > p.rx ? (c.rx - p.rx) / interval : 0,
-            tx: c.tx > p.tx ? (c.tx - p.tx) / interval : 0,
-            prev: c
-          })
+          const current = await this.getIntfStats(intf)
+          const rates = this.intfRates(intfCache.prev, current)
+          Object.assign(intfCache, rates, { name: intf, prev: current })
         } catch (err) {
           log.error('failed to fetch stats for', intf, err.message)
+        } finally {
+          intfCache.sampling = false
         }
       }, interval * 1000)
     }
     intfCache.ts = Math.floor(Date.now() / 1000)
 
-    return { name: intf, rx: intfCache.rx || 0, tx: intfCache.tx || 0 }
+    // A physical port and its logical WAN can be requested in either order.
+    const rate = logical && intfCache.logical || intfCache
+    return { name: intf, rx: rate.rx || 0, tx: rate.tx || 0 }
   }
 
   async getIntfStats(intf) {
-    const rx = await fsp.readFile(`/sys/class/net/${intf}/statistics/rx_bytes`, 'utf8').catch(() => 0);
-    const tx = await fsp.readFile(`/sys/class/net/${intf}/statistics/tx_bytes`, 'utf8').catch(() => 0);
-    return {rx: Number(rx), tx: Number(tx)};
+    return wanCounter.sample(intf, (fireRouter.getWanIntfNames() || []).includes(intf), fsp)
+  }
+
+  intfRates(previous, current) {
+    const interval = current.timestamp - previous.timestamp
+    if (interval <= 0) return { rx: 0, tx: 0, logical: { rx: 0, tx: 0 } }
+    const bytes = wanCounter.delta(previous, current)
+    const elapsed = previous.direct && current.direct
+      ? (current.direct.timestamp - previous.direct.timestamp) / 1000 : interval
+    return {
+      rx: bytes.rx / interval, tx: bytes.tx / interval,
+      logical: elapsed > 0 ? { rx: bytes.logical.rx / elapsed, tx: bytes.logical.tx / elapsed } : { rx: 0, tx: 0 }
+    }
   }
 
   async getPortsThroughput() {
