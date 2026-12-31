@@ -33,7 +33,7 @@ const maxV6Addr = 8;
 
 const asyncNative = require('../util/asyncNative.js');
 
-const {getPreferredBName,getPreferredName} = require('../util/util.js')
+const {getPreferredBName,getPreferredName,delay} = require('../util/util.js')
 const firewalla = require('./Firewalla.js');
 
 const LRU = require('lru-cache')
@@ -849,6 +849,21 @@ class HostTool {
   async deleteWirelessDeviceTagCandidate(mac) {
     const key = `${Constants.REDIS_KEY_WIRELESS_TAG_CANDIDATE}${mac}`;
     await rclient.delAsync(key);
+  }
+
+  // the group or user a new device joins by its SSID, personal key or RADIUS credential. Such a device
+  // gets no New Device alarm and is not quarantined (help article New Device Quarantine). candidate is
+  // the raw cached value, "null" for an SSID without a group
+  async getAssignedGroups(hostObj) {
+    const TagManager = require('./TagManager.js');
+    if (!_.isEmpty(await TagManager.getPolicyTags(Constants.POLICY_KEY_SSID_PSK)))
+      // fwapc updates a new station's SSID status every 2 s in its first 10 minutes
+      await delay(10000);
+    const tags = await hostObj.getTags();
+    const userTags = await hostObj.getTags(Constants.TAG_TYPE_USER);
+    const candidate = await this.getWirelessDeviceTagCandidate(hostObj.o.mac);
+    const assigned = !_.isEmpty(tags) || !_.isEmpty(userTags) || !_.isEmpty(candidate) && candidate !== "null";
+    return { tags, userTags, candidate, assigned };
   }
 }
 
