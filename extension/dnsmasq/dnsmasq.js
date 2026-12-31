@@ -823,6 +823,16 @@ module.exports = class DNSMASQ {
     return `redis_${hash ? "hash_" : ""}match:${uid}`;
   }
 
+  // devices a route rule on the category applies to carry this tag, see createCategoryMappingFile
+  _getCategoryRouteTag(category) {
+    return `${category}_route`;
+  }
+
+  // tag conditions use $ separator (not comma); comma would make parse_labels() treat "allow," as the tag name and never match
+  _getCategoryRedisIpsetLine(category, ipsets, labels = []) {
+    return `redis-ipset=/${this._getRedisMatchKey(category, false)}/${ipsets.join(',')}${labels.map(l => `$${l}`).join('')}`;
+  }
+
   async addPolicyCategoryFilterEntry(options) {
     await lock.acquire(LOCK_OPS, async () => {
       options = options || {};
@@ -837,6 +847,9 @@ module.exports = class DNSMASQ {
       if (options.action === "route") {
         if (!options.wanUUID)
           return;
+      }
+      // a port-qualified route only tags its devices for _dm learning, its DNS stays on the default upstream
+      if (options.action === "route" && !options.routeLearnOnly) {
         if (options.wanUUID.startsWith(Constants.ACL_VIRT_WAN_GROUP_PREFIX)) {
           const dnsMarkTag = VirtWanGroup.getDnsMarkTag(options.wanUUID.substring(Constants.ACL_VIRT_WAN_GROUP_PREFIX.length));
           const routeConfPath = `${VirtWanGroup.getPBRDNSRouteConfDir(options.wanUUID.substring(Constants.ACL_VIRT_WAN_GROUP_PREFIX.length), options.routeType || "hard")}/policy_${options.pid}.conf`;
@@ -878,7 +891,10 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "route": {
-                  entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%${mac}$policy_${options.pid}&${options.pid}`);
+                  if (!options.routeLearnOnly)
+                    entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%${mac}$policy_${options.pid}&${options.pid}`);
+                  if (!options.dnsmasqOnly)
+                    entries.push(`mac-address-tag=%${mac}$${this._getCategoryRouteTag(category)}&${options.pid}`);
                   break;
                 }
               }
@@ -908,7 +924,10 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "route": {
-                  entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%00:00:00:00:00:00$policy_${options.pid}&${options.pid}`);
+                  if (!options.routeLearnOnly)
+                    entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%00:00:00:00:00:00$policy_${options.pid}&${options.pid}`);
+                  if (!options.dnsmasqOnly)
+                    entries.push(`mac-address-tag=%00:00:00:00:00:00$${this._getCategoryRouteTag(category)}&${options.pid}`);
                   break;
                 }
               }  
@@ -938,7 +957,10 @@ module.exports = class DNSMASQ {
                   break;
                 }
                 case "route": {
-                  entries.push(`group-tag=/@${this._getRedisMatchKey(category, false)}/@${tag}$policy_${options.pid}&${options.pid}`);
+                  if (!options.routeLearnOnly)
+                    entries.push(`group-tag=/@${this._getRedisMatchKey(category, false)}/@${tag}$policy_${options.pid}&${options.pid}`);
+                  if (!options.dnsmasqOnly)
+                    entries.push(`group-tag=@${tag}$${this._getCategoryRouteTag(category)}&${options.pid}`);
                   break;
                 }
               }
@@ -971,7 +993,10 @@ module.exports = class DNSMASQ {
                     break;
                   }
                   case "route": {
-                    entries.push(`group-tag=/@${this._getRedisMatchKey(category, false)}/@${identityClass.getEnforcementDnsmasqGroupId(uid)}$policy_${options.pid}&${options.pid}`);
+                    if (!options.routeLearnOnly)
+                      entries.push(`group-tag=/@${this._getRedisMatchKey(category, false)}/@${identityClass.getEnforcementDnsmasqGroupId(uid)}$policy_${options.pid}&${options.pid}`);
+                    if (!options.dnsmasqOnly)
+                      entries.push(`group-tag=@${identityClass.getEnforcementDnsmasqGroupId(uid)}$${this._getCategoryRouteTag(category)}&${options.pid}`);
                     break;
                   }
                 }
@@ -986,10 +1011,15 @@ module.exports = class DNSMASQ {
           let path = this._getRuleGroupConfigPath(options.pid, uuid);
           const entries = [];
           for (const category of options.categories) {
-            entries.push(`redis-match${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${this._getRedisMatchKey(category, false)}/${options.action === "block" ? "" : "#"}$${this._getRuleGroupPolicyTag(uuid)}`);
-            entries.push(`redis-hash-match${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${this._getRedisMatchKey(category, true)}/${options.action === "block" ? "" : "#"}$${this._getRuleGroupPolicyTag(uuid)}`);
+            if (!options.routeLearnOnly) {
+              entries.push(`redis-match${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${this._getRedisMatchKey(category, false)}/${options.action === "block" ? "" : "#"}$${this._getRuleGroupPolicyTag(uuid)}`);
+              entries.push(`redis-hash-match${options.seq === Constants.RULE_SEQ_HI ? "-high" : ""}=/${this._getRedisMatchKey(category, true)}/${options.action === "block" ? "" : "#"}$${this._getRuleGroupPolicyTag(uuid)}`);
+            }
+            if (options.action === "route" && !options.dnsmasqOnly)
+              entries.push(`tag-tag=$${this._getRuleGroupPolicyTag(uuid)}$${this._getCategoryRouteTag(category)}`);
           }
-          await this.writeConfig(path, entries);
+          // the bf companions are appended, they must not replace the original category's lines
+          await this.writeConfig(path, entries, options && options.append);
         }
       } else {
         // global effective policy
@@ -1009,7 +1039,10 @@ module.exports = class DNSMASQ {
               break;
             }
             case "route": {
-              entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%${systemLevelMac}$policy_${options.pid}&${options.pid}`);
+              if (!options.routeLearnOnly)
+                entries.push(`mac-address-tag=/@${this._getRedisMatchKey(category, false)}/%${systemLevelMac}$policy_${options.pid}&${options.pid}`);
+              if (!options.dnsmasqOnly)
+                entries.push(`mac-address-tag=%${systemLevelMac}$${this._getCategoryRouteTag(category)}&${options.pid}`);
               break;
             }
           }
@@ -1275,7 +1308,10 @@ module.exports = class DNSMASQ {
       `redis-hash-match=/${this._getRedisMatchKey(category, true)}/#$${category}_allow`,
       `redis-match-high=/${this._getRedisMatchKey(category, false)}/#$${category}_allow_high`,
       `redis-hash-match-high=/${this._getRedisMatchKey(category, true)}/#$${category}_allow_high`,
-      `redis-ipset=/${this._getRedisMatchKey(category, false)}/${ipsets.join(',')}$${category}_allow$${category}_allow_high` // tag conditions use $ separator (not comma); comma would make parse_labels() treat "allow," as the tag name and never match
+      // labels on one line are ORed, so a device both allowed and routed adds the set pair once.
+      // $@ matches a tag the query carries: a route rule sets no matched label, so its devices are
+      // tagged instead (addPolicyCategoryFilterEntry). dnsmasq without ipset-qtag never matches it
+      this._getCategoryRedisIpsetLine(category, ipsets, [`${category}_allow`, `${category}_allow_high`, `@${this._getCategoryRouteTag(category)}`])
     ];
 
     // Append regex members of the target list as dnsmasq re-match directives.

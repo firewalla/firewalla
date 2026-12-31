@@ -570,7 +570,7 @@ class CategoryUpdateSensor extends Sensor {
           log.warn(`No bf meta for any part of category ${category}, keep current dns filter config`);
         }
       } else {
-        await dnsmasq.createCategoryMappingFile(category, [categoryUpdater.getIPSetName(category), `${categoryUpdater.getIPSetNameForIPV6(category)}`]);
+        await dnsmasq.createCategoryMappingFile(category, categoryUpdater.getDomainIPSetNames(category));
       }
       // A config reload makes dnsmasq re-read these conf files, but not the bf data they point at:
       // it keeps one filter per file path for the lifetime of the process and reuses it on every
