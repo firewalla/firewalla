@@ -792,6 +792,44 @@ describe('Test _unenforce/_enforce/_applyBypass teardown when a rule\'s tag no l
   });
 });
 
+describe('Test _unenforce keeps a shared box-wide block entry another rule needs', function() {
+  this.timeout(5000);
+
+  const target = '198.51.100.48';
+  const rule = (pid, props) => new Policy(Object.assign({ pid, type: 'ip', action: 'block', target }, props));
+
+  // targets removed from the shared set when a one-time rule stops while the other rules are active
+  async function unblockedWith(...others) {
+    const Block = require('../control/Block.js');
+    const pm2 = new PolicyManager2();
+    const expiringRule = rule('testSharedExpiringPid', { expire: '90' });
+    const unblocked = [];
+    const origUnblock = Block.unblock;
+    Block.unblock = async (t, set) => { unblocked.push({ target: t, set }); };
+    pm2.loadActivePoliciesAsync = async () => [expiringRule, ...others];
+    pm2._removeActivatedTime = async () => {};
+    try {
+      await pm2._unenforce(expiringRule);
+    } finally {
+      Block.unblock = origUnblock;
+    }
+    return unblocked;
+  }
+
+  it('does not unblock the target while another active rule still blocks it', async () => {
+    expect(await unblockedWith(rule('testSharedAlwaysPid'))).to.deep.equal([]);
+  });
+
+  it('unblocks the target when no other rule needs the shared entry', async () => {
+    const entry = [{ target, set: 'block_ip_set' }];
+    expect(await unblockedWith()).to.deep.equal(entry);
+    expect(await unblockedWith(rule('testOtherTargetPid', { target: '198.51.100.49' }))).to.deep.equal(entry);
+    expect(await unblockedWith(rule('testDevicePid', { scope: ['AA:BB:CC:DD:EE:FF'] }))).to.deep.equal(entry);
+    expect(await unblockedWith(rule('testAllowPid', { action: 'allow' }))).to.deep.equal(entry);
+    expect(await unblockedWith(rule('testExpiredPid', { expire: '90', timestamp: 1000, activatedTime: 1000 }))).to.deep.equal(entry);
+  });
+});
+
 describe('Test rule input validation', function() {
   this.timeout(5000);
 
