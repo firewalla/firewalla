@@ -31,7 +31,9 @@ class PcapSuricataPlugin extends PcapPlugin {
     // may not exist until the deferred restart prepares the assets
     if (this.deferWhileApplying())
       return false;
-    await suricataControl.tryUpdateSuricataBinary();
+    // it downloads from the cloud, so not again on every retry of a failed restart
+    if (!this.failedRestarts)
+      await suricataControl.tryUpdateSuricataBinary();
     // the role switched off or an apply started during the binary update: the
     // watchers wait for a restart that prepares the assets
     const result = await this._restart();
@@ -49,6 +51,7 @@ class PcapSuricataPlugin extends PcapPlugin {
       this.restartTask = setTimeout(async () => {
         await this._restart().catch((err) => {
           log.error(`Failed to restart suricata`, err.message);
+          this.retryFailedRestart();
         });
       }, 5000);
     });

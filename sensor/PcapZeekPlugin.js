@@ -49,6 +49,12 @@ class PcapZeekPlugin extends PcapPlugin {
     if (this.deferWhileApplying())
       return false;
     const zeekOptions = await this.calculateZeekOptions();
+    if (_.isEmpty(zeekOptions.listenInterfaces)) {
+      // e.g. bridges lose their IP while the uplink is down, the network change that brings it back restarts zeek
+      log.warn("No interface to listen on, stopping zeek until the network changes");
+      await this.stop();
+      return;
+    }
     if (platform.isFireRouterManaged())
       await broControl.writeClusterConfig(zeekOptions);
 

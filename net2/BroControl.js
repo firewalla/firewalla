@@ -146,7 +146,7 @@ class BroControl {
       // could run zeek and zssids against the same spool
       log.warn('Flow engine configuration is not applied, not starting brofish');
       // false: refused because of the hold, so the caller can try again once
-      // an apply in progress is over (the retry below returns this too)
+      // an apply in progress is over
       return false;
     }
     if (this.restarting) {
@@ -169,10 +169,9 @@ class BroControl {
       this.restarting = false
       log.info('Restart complete')
     } catch (err) {
-      log.error('Failed to restart brofish, will try again', err.toString())
+      // PcapPlugin retries, a retry here would keep starting brofish on the same config
       this.restarting = false;
-      await delay(5000)
-      return this.restart()
+      throw err;
     }
   }
 

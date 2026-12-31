@@ -32,6 +32,9 @@ const _ = require('lodash');
 const Constants = require('../net2/Constants.js');
 const FlowEngine = require('../net2/FlowEngine.js');
 
+const RETRY_DELAY_MIN = 5000;
+const RETRY_DELAY_MAX = 300000;
+
 class PcapPlugin extends Sensor {
 
   async apiRun() {
@@ -57,10 +60,11 @@ class PcapPlugin extends Sensor {
     }
     this.enabled = false;
     this.listenInterfaces = [];
+    this.failedRestarts = 0;
     this.hookFeature(this.getFeatureName());
     // the job runs with no args, so it keeps at most one run pending; a caller that must restart
     // whatever the inputs say requests a force on the gate, which the next run reads
-    this.restartJob = new scheduler.UpdateJob(() => this.restartGate.run(() => this.restart()), 5000);
+    this.restartJob = new scheduler.UpdateJob(() => this.runRestart(), 5000);
     this.restartGate = new scheduler.ChangeGate(this.getFeatureName(), () => this.captureInputs(), () => sysManager.isInputGateOn());
     await this.initLogProcessing();
     sem.on(Message.MSG_PCAP_RESTART_NEEDED, (event) => {
@@ -126,6 +130,32 @@ class PcapPlugin extends Sensor {
     return true;
   }
 
+  async runRestart() {
+    clearTimeout(this.failedRestartTask);
+    try {
+      await this.restartGate.run(() => this.restart());
+      this.failedRestarts = 0;
+    } catch (err) {
+      // switched off meanwhile, stopping the service may be what failed the restart
+      if (!this.roleOn())
+        return;
+      log.error(`Failed to restart ${this.getFeatureName()}`, err.message);
+      this.retryFailedRestart();
+    }
+  }
+
+  // goes through restartJob so the config is calculated again, and waits outside of it so a
+  // network change in the meantime restarts the capture right away
+  retryFailedRestart() {
+    const retryDelay = Math.min(RETRY_DELAY_MIN * Math.pow(2, this.failedRestarts), RETRY_DELAY_MAX);
+    this.failedRestarts++;
+    log.info(`Will retry restarting ${this.getFeatureName()} in ${retryDelay / 1000} seconds`);
+    clearTimeout(this.failedRestartTask);
+    // forced from now on, so a run before the retry is not skipped on unchanged inputs
+    this.restartGate.requestForce();
+    this.failedRestartTask = setTimeout(() => this.restartJob.exec(), retryDelay);
+  }
+
   // Whether a restart about to run is still wanted. A queued or retried restart
   // can run after the role was switched off, and during the first globalOn()
   // the feature listener is not hooked yet, so `enabled` alone can miss that:
@@ -156,6 +186,7 @@ class PcapPlugin extends Sensor {
 
   async globalOn() {
     this.enabled = true;
+    this.failedRestarts = 0;
     log.info(`Pcap plugin ${this.getFeatureName()} is enabled`);
     this.restartGate.requestForce();
     await this.restartJob.exec().catch((err) => {
@@ -165,13 +196,15 @@ class PcapPlugin extends Sensor {
 
   async globalOff() {
     this.enabled = false;
+    clearTimeout(this.failedRestartTask);
     log.info(`Pcap plugin ${this.getFeatureName()} is disabled`);
     await this.stop().catch((err) => {
       log.error(`Failed to stop ${this.constructor.name}`, err.message);
     });
   }
 
-  // resolves false when it did not restart: the role is off, or it was deferred or refused
+  // resolves false when it did not restart: the role is off, or it was deferred or refused.
+  // rejects when the service failed to start
   async restart() {
 
   }
