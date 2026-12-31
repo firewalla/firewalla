@@ -23,11 +23,16 @@ const sem = require('../sensor/SensorEventManager.js').getInstance();
 const VirtWanGroup = require('./VirtWanGroup.js');
 const _ = require('lodash');
 const Message = require('./Message.js');
+const Constants = require('./Constants.js');
 
 const AsyncLock = require('../vendor_lib/async-lock');
 const lock = new AsyncLock();
 const LOCK_REFRESH_WAN_GROUPS = "LOCK_REFRESH_VWGS";
 const scheduler = require('../util/scheduler.js');
+const fc = require('./config.js');
+
+// DataMigrationSensor code name of the uuid set's rebuild
+const MIGRATION_INDEX = "virt_wan_group_index";
 
 class VirtWanGroupManager {
   constructor() {
@@ -102,11 +107,14 @@ class VirtWanGroupManager {
     if (!o.uuid) {
       o.uuid = require('uuid').v4();
     }
-    await rclient.hmsetAsync(VirtWanGroup.getRedisKeyName(o.uuid), this.redisfy(o));
+    const multi = rclient.multi();
+    multi.hmset(VirtWanGroup.getRedisKeyName(o.uuid), this.redisfy(o));
     if (!o.hasOwnProperty("failback"))
-      await rclient.hdelAsync(VirtWanGroup.getRedisKeyName(o.uuid), "failback");
+      multi.hdel(VirtWanGroup.getRedisKeyName(o.uuid), "failback");
     if (!o.hasOwnProperty("strictVPN"))
-      await rclient.hdelAsync(VirtWanGroup.getRedisKeyName(o.uuid), "strictVPN");
+      multi.hdel(VirtWanGroup.getRedisKeyName(o.uuid), "strictVPN");
+    multi.sadd(Constants.REDIS_KEY_VIRT_WAN_GROUPS, o.uuid);
+    await multi.execAsync();
     const event = {
       type: Message.MSG_VIRT_WAN_GROUP_UPDATED
     };
@@ -114,7 +122,7 @@ class VirtWanGroupManager {
   }
 
   async removeVirtWanGroup(uuid) {
-    await rclient.delAsync(VirtWanGroup.getRedisKeyName(uuid));
+    await this._deleteGroupRecord(uuid);
     const event = {
       type: Message.MSG_VIRT_WAN_GROUP_UPDATED
     };
@@ -124,16 +132,51 @@ class VirtWanGroupManager {
     sem.sendEventToAll(event);
   }
 
+  // uuids of the groups in redis. the uuid set is complete once DataMigrationSensor has rebuilt it after this
+  // version was installed, which it tells every process with MSG_VIRT_WAN_GROUP_UPDATED. before that the group
+  // keys are listed
+  async _listGroupUuids() {
+    if (await fc.isMigrationRecorded(MIGRATION_INDEX))
+      return rclient.smembersAsync(Constants.REDIS_KEY_VIRT_WAN_GROUPS);
+    return this._scanGroupUuids();
+  }
+
+  async _scanGroupUuids() {
+    const prefix = VirtWanGroup.getRedisKeyName("");
+    return (await rclient.keysAsync(prefix + "*")).map(key => key.substring(prefix.length));
+  }
+
+  // a group's config and its entry in the uuid set go together
+  async _deleteGroupRecord(uuid) {
+    await rclient.multi()
+      .unlink(VirtWanGroup.getRedisKeyName(uuid))
+      .srem(Constants.REDIS_KEY_VIRT_WAN_GROUPS, uuid)
+      .execAsync();
+  }
+
+  // rebuilds the uuid set from the group keys, run by DataMigrationSensor as the version is installed. a
+  // downgraded version leaves the set as it was while it creates and removes groups, and its DataMigrationSensor
+  // drops the record of this migration, so it runs again on the next upgrade. a uuid is only added, or removed
+  // once its key is gone, so a group written meanwhile stays in the set
+  async rebuildIndex() {
+    const found = await this._scanGroupUuids();
+    if (found.length)
+      await rclient.saddAsync(Constants.REDIS_KEY_VIRT_WAN_GROUPS, found);
+    for (const uuid of await rclient.smembersAsync(Constants.REDIS_KEY_VIRT_WAN_GROUPS)) {
+      if (!await rclient.existsAsync(VirtWanGroup.getRedisKeyName(uuid)))
+        await rclient.sremAsync(Constants.REDIS_KEY_VIRT_WAN_GROUPS, uuid);
+    }
+    log.info(`Indexed ${found.length} virtual wan groups`);
+  }
+
   async refreshVirtWanGroups() {
     await lock.acquire(LOCK_REFRESH_WAN_GROUPS, async () => {
       const markMap = {};
-      const keys = await rclient.keysAsync("virt_wan_group:*");
-      for (const key of keys) {
-        const data = await rclient.hgetallAsync(key);
+      for (const uuid of await this._listGroupUuids()) {
+        const data = await rclient.hgetallAsync(VirtWanGroup.getRedisKeyName(uuid));
         if (!data)
           continue;
         const o = this.parse(data);
-        const uuid = key.substring(15);
         if (!this.virtWanGroups[uuid]) {
           const vwg = new VirtWanGroup(o);
           this.virtWanGroups[uuid] = vwg;
@@ -161,7 +204,7 @@ class VirtWanGroupManager {
       const removedVwgs = Object.keys(this.virtWanGroups).filter(uuid => markMap[uuid] !== true).map(uuid => this.virtWanGroups[uuid]);
       for (const vwg of removedVwgs) {
         if (f.isMain()) {
-          await rclient.unlinkAsync(VirtWanGroup.getRedisKeyName(vwg.uuid));
+          await this._deleteGroupRecord(vwg.uuid);
           (async () => {
             await sysManager.waitTillIptablesReady()
             log.info(`Destroying environment for virtual wan group ${vwg.uuid} ...`);
