@@ -565,7 +565,8 @@ class VirtWanGroup {
     const name = vpnClient.getDisplayName();
     const protocol = vpnClient.constructor.getProtocol();
     const subtype = _.get(vpnClient, ["settings", "subtype"]);
-    const activeVPNs = Object.values(this.connState).filter(v => v.active).map(v => {
+    // the members in use now, active is not refreshed when the member of a single group goes down or up
+    const activeVPNs = Object.values(this.connState).filter(v => v.ready === true && (v.active || this.type === "single")).map(v => {
       const vc = VPNClient.getInstance(v.profileId)
       return vc && vc.getDisplayName();
     }).filter(n => !_.isEmpty(n));
