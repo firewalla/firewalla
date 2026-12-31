@@ -870,6 +870,14 @@ class PolicyManager2 {
     }
   }
 
+  // enabled route rules to the wan in the capped set enforcement loads, schedules not resolved
+  async countRouteRules(wanUUID) {
+    const routes = (await this.loadActivePoliciesAsync()).filter(rule => rule.action === 'route' && rule.wanUUID === wanUUID);
+    // split as Block.js enforces it, a rule without routeType is hard
+    const softRoutes = routes.filter(rule => rule.routeType === 'soft').length;
+    return { hardRoutes: routes.length - softRoutes, softRoutes };
+  }
+
   async deleteVpnClientRelatedPolicies(profileId) {
     const rules = await this.loadActivePoliciesAsync({ includingDisabled: 1 });
     const pidsToDelete = [];

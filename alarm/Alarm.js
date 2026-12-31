@@ -811,16 +811,55 @@ const VPN_PROTOCOL_SUFFIX_MAPPING = {
   "amneziawg": "awgvpn"
 };
 
+function setVpnAlarmFields(alarm, info) {
+  if (info && info["p.vpn.subtype"]) {
+    let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
+    alarm['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
+  }
+  if (alarm.timestamp) {
+    alarm["p.timestampTimezone"] = moment(alarm.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
+  }
+}
+
+const isTrue = (value) => value === true || value === 'true';
+
+// event label -> usage field under p.vpn.* or p.vwg.*, the fields come from HostManager.getVpnUsage
+const VPN_USAGE_LABELS = { devices: 'devicecount', hardRoutes: 'hardRoutes', softRoutes: 'softRoutes', doh: 'dohApplied', unbound: 'unboundApplied' };
+
+function vpnUsageFields(prefix, usage) {
+  const fields = {};
+  for (const field of Object.values(VPN_USAGE_LABELS))
+    fields[`p.${prefix}.${field}`] = usage[field];
+  return fields;
+}
+
+// a usage field missing on an alarm from an older version is left out, not reported as 0
+function vpnActionEvent(alarm, actionType, prefix, idLabels) {
+  const labels = Object.assign({ aid: String(alarm.aid) }, idLabels);
+  for (const [label, field] of Object.entries(VPN_USAGE_LABELS)) {
+    const value = alarm[`p.${prefix}.${field}`];
+    if (!_.isNil(value))
+      labels[label] = Number(value);
+  }
+  // same loose check as the alarm's own kill switch content
+  const strictVPN = alarm[`p.${prefix}.strictvpn`];
+  labels.strictVPN = (strictVPN == true || strictVPN == 'true') ? 1 : 0;
+  return { action_type: actionType, action_value: 1, labels };
+}
+
 class VPNRestoreAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_RESTORE", timestamp, device, info);
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
+  }
+
+  // an MSP-synced alarm is not checked against the knob before it gets here
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(Constants.FEATURE_VPN_RESTORE);
+  }
+
+  toActionEvent() {
+    return vpnActionEvent(this, 'alarm_vpn_restore', 'vpn', { vpn: this['p.vpn.profileid'], name: this['p.vpn.displayname'] });
   }
 
   keysToCompareForDedup() {
@@ -884,13 +923,15 @@ class VPNRestoreAlarm extends Alarm {
 class VPNDisconnectAlarm extends Alarm {
   constructor(timestamp, device, info) {
     super("ALARM_VPN_DISCONNECT", timestamp, device, info);
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
+  }
+
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(Constants.FEATURE_VPN_DISCONNECT);
+  }
+
+  toActionEvent() {
+    return vpnActionEvent(this, 'alarm_vpn_disconnect', 'vpn', { vpn: this['p.vpn.profileid'], name: this['p.vpn.displayname'] });
   }
 
   getI18NCategory() {
@@ -1016,6 +1057,8 @@ const NOTICE_TYPES_WITH_TITLE = new Set([
 // redis stores every field as a string, jsonToAlarm turns these back into numbers
 const numberKeys = new Set([
   'p.dest.asn',
+  'p.vpn.hardRoutes', 'p.vpn.softRoutes', 'p.vpn.dohApplied', 'p.vpn.unboundApplied',
+  'p.vwg.hardRoutes', 'p.vwg.softRoutes', 'p.vwg.dohApplied', 'p.vwg.unboundApplied',
 ]);
 
 class BroNoticeAlarm extends Alarm {
@@ -1729,10 +1772,14 @@ class DualWanAlarm extends Alarm {
     return fc.getTimingConfig('alarm.dual_wan.cooldown') || super.getExpirationTime();
   }
 
+  // a list here, a JSON string when read back from redis
+  getActiveWans() {
+    const wan = this["p.active.wans"];
+    return _.isString(wan) && validator.isJSON(wan) ? JSON.parse(wan) : wan;
+  }
+
   localizedNotificationContentArray() {
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
 
     return [
       this["p.iface.name"],
@@ -1743,9 +1790,7 @@ class DualWanAlarm extends Alarm {
   localizedNotificationContentKey() {
     let key = super.localizedNotificationContentKey();
 
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
 
     if (this["p.wan.type"] == "single") {
       if (this["p.ready"] == "false") {
@@ -1794,13 +1839,27 @@ class VWGConnAlarm extends DualWanAlarm {
     super(timestamp, device, info);
     this.type = "ALARM_VWG_CONN";
     this['p.showMap'] = false;
-    if (info && info["p.vpn.subtype"]) {
-      let subtype = (['s2s', 'cs', 'openvpn'].indexOf(info["p.vpn.subtype"]) !== -1) ? info["p.vpn.subtype"] : 'openvpn';
-      this['p.vpn.subtypename'] = i18n.__(`VPN_SUBTYPE_${subtype}`);
-    }
-    if (this.timestamp) {
-      this["p.timestampTimezone"] = moment(this.timestamp * 1000).tz(sysManager.getTimezone()).format("LT")
-    }
+    setVpnAlarmFields(this, info);
+  }
+
+  shouldGenerateEvent() {
+    return fc.isFeatureOn(isTrue(this["p.ready"]) ? Constants.FEATURE_VPN_RESTORE : Constants.FEATURE_VPN_DISCONNECT);
+  }
+
+  // the action type does not tell the direction, ready does
+  toActionEvent() {
+    const idLabels = {
+      vwg: this['p.vwg.uuid'],
+      name: this['p.vwg.name'],
+      vpn: this['p.vpn.profileid'],
+      ready: isTrue(this['p.ready']) ? 1 : 0,
+      switched: isTrue(this['p.wan.switched']) ? 1 : 0,
+    };
+    // left out, not 0, when the alarm has no wan list
+    const wans = this.getActiveWans();
+    if (Array.isArray(wans))
+      idLabels.activeWans = wans.length;
+    return vpnActionEvent(this, 'alarm_vwg_conn', 'vwg', idLabels);
   }
 
   getExpirationTime() {
@@ -1844,9 +1903,7 @@ class VWGConnAlarm extends DualWanAlarm {
     }
     key += "." + this["p.vpn.subtype"];
 
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
     if (wan.length == 0 && (this["p.vwg.strictvpn"] == false || this["p.vwg.strictvpn"] == "false")) {
       key += ".FALLBACK";
     }
@@ -2107,5 +2164,6 @@ module.exports = {
   NetworkMonitorLossrateAlarm,
   alarmType2alias, alias2alarmType, isSecurityAlarm,
   numberKeys,
+  vpnUsageFields,
   mapping: classMapping
 }

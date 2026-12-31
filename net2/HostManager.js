@@ -3094,6 +3094,28 @@ module.exports = class HostManager extends Monitorable {
 
   }
 
+  // what is bound directly to a VPN client profileId or 'VWG:<uuid>', for its connectivity alarms
+  async getVpnUsage(id) {
+    const start = Date.now();
+    const usage = { devicecount: await this.getVpnActiveDeviceCount(id) };
+    try {
+      const wanUUID = id.startsWith(Constants.ACL_VIRT_WAN_GROUP_PREFIX) ? id : `${Constants.ACL_VPN_CLIENT_WAN_PREFIX}${id}`;
+      const routes = await policyManager2.countRouteRules(wanUUID);
+      const dnscrypt = require('../extension/dnscrypt/dnscrypt.js');
+      const unbound = require('../extension/unbound/unbound.js');
+      // bound as dnscrypt.setOutgoingFWMarkKey and unbound.prepareConfigFile read it
+      const boundHere = (vpnClient) => vpnClient && vpnClient.state && vpnClient.profileId === id ? 1 : 0;
+      const dohApplied = fc.isFeatureOn('doh') ? boundHere((await dnscrypt.getSettings()).vpnClient) : 0;
+      const unboundApplied = fc.isFeatureOn('unbound') ? boundHere((await unbound.getConfig()).vpnClient) : 0;
+      Object.assign(usage, routes, { dohApplied, unboundApplied });
+    } catch (err) {
+      // fail open, the alarm and the reconnect after it matter more than these counts
+      log.error(`Failed to read usage of VPN ${id}`, err.message);
+    }
+    log.verbose(`Usage of VPN ${id} read in ${Date.now() - start} ms`, usage);
+    return usage;
+  }
+
   async getVpnActiveDeviceCount(profileId) {
     let activeHosts = this.getActiveHosts();
     let iCount = 0;
