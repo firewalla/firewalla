@@ -7,7 +7,8 @@ var EventEmitter = require('events').EventEmitter
 var serviceName = require('multicast-dns-service-types')
 var dnsEqual = require('dns-equal')
 var dnsTxt = require('dns-txt')
-var TokenBucket = require('multicast-dns/token-bucket')
+// relative: webpack resolves neither the vendored node_modules nor this subpath
+var TokenBucket = require('../node_modules/multicast-dns/token-bucket')
 
 var TLD = '.local'
 var WILDCARD = '_services._dns-sd._udp' + TLD
