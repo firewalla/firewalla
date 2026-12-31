@@ -196,7 +196,7 @@ class SuricataControl {
     if (FlowEngine.applyHeld()) {
       log.warn('Flow engine configuration is not applied, not starting suricata');
       // false: refused because of the hold, so the caller can try again once
-      // an apply in progress is over (the retry below returns this too)
+      // an apply in progress is over
       return false;
     }
     if (this.restarting) {
@@ -219,10 +219,9 @@ class SuricataControl {
       this.restarting = false
       log.info('Restart suricata complete')
     } catch (err) {
-      log.error('Failed to restart suricata, will try again', err.message)
+      // PcapPlugin retries, a retry here would keep starting suricata on the same config
       this.restarting = false;
-      await delay(5000)
-      return this.restart()
+      throw err;
     }
   }
 
