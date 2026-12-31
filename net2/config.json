@@ -788,7 +788,8 @@
         "flow_inline_intel",
         "subdomains_zset",
         "flow_inline_intel_cc",
-        "new_device_tag_undecided"
+        "new_device_tag_undecided",
+        "virt_wan_group_index"
       ]
     },
     "FlowCompressionSensor": {

@@ -28,8 +28,11 @@ const ActionOp = require('../lib/ActionOp.js');
 // Trace() is captured through the module boundary, the RecordAction event through sem, so the
 // split recordTracelog makes between the two sinks can be asserted (#9465)
 const traced = [];
+const errors = [];
+const nop = () => {};
 const ControllerBot = proxyquire('../lib/ControllerBot.js', {
-  '../util/audit.js': (mtype, item, target, tracelog) => traced.push({ mtype, item, target, tracelog })
+  '../util/audit.js': (mtype, item, target, tracelog) => traced.push({ mtype, item, target, tracelog }),
+  '../net2/logger.js': () => ({ error: (...args) => errors.push(args), warn: nop, info: nop, debug: nop, verbose: nop, silly: nop })
 });
 
 describe('Test ControllerBot.recordTracelog msp.data', function () {
@@ -455,5 +458,99 @@ describe('Test ControllerBot.recordTracelog op data', function () {
     }, { code: 200 });
     expect(events.find(e => e.type === 'RecordAction').action.action.op).to.deep.equal(op);
     expect(traced[0].tracelog.action.op).to.deep.equal({ id: 'eid-1', name: 'rules.rule.created', v: 1 });
+  });
+});
+
+describe('Test ControllerBot.recordTracelog get', function () {
+  const appInfo = { eid: 'test-eid', appID: 'test-app', platform: 'ios', version: '1' };
+  const op = { id: 'eid-1', name: 'vpn.openvpn.reset', v: 1 };
+  let events;
+  let originalEmit;
+
+  before(() => {
+    originalEmit = sem.emitEvent;
+    sem.emitEvent = (event) => { events.push(event); };
+  });
+  after(() => { sem.emitEvent = originalEmit; });
+
+  // netbot notes a get before running it, the vpnreset handler then renames the request's item
+  const record = async (item, extra = { op }) => {
+    const msg = { id: `tracelog-test-get-${item}`, mtype: 'get', target: '0.0.0.0', appInfo,
+      data: ActionOp.normalize(Object.assign({ item, value: {} }, extra)) };
+    const bot = Object.create(ControllerBot.prototype);
+    events = [];
+    bot.noteRecordedGet(msg);
+    if (item === 'vpnreset') msg.data.item = 'device';
+    await bot.recordTracelog(msg, { code: 200 });
+    return events.filter(e => e.type === 'RecordAction').map(e => e.action);
+  };
+
+  it('records get vpnreset with its op in action:history', async () => {
+    const actions = await record('vpnreset');
+    expect(actions).to.have.lengthOf(1);
+    expect(actions[0].action).to.deep.equal({ mtype: 'get', item: 'vpnreset', value: {}, op });
+    expect(actions[0].success).to.equal(true);
+  });
+
+  it('records no get vpnreset without a named op', async () => {
+    for (const extra of [{}, { op: { id: 'eid-1' } }, { op: { id: 'eid-1', name: '' } }, { op: 'eid-1' }])
+      expect(await record('vpnreset', extra), JSON.stringify(extra)).to.have.lengthOf(0);
+  });
+
+  it('logs only the request item when recording a get fails', async () => {
+    const msg = { id: 'tracelog-test-get-fail', mtype: 'get', target: '0.0.0.0', appInfo,
+      data: { item: 'vpnreset', value: {}, op } };
+    const bot = Object.create(ControllerBot.prototype);
+    bot.noteRecordedGet(msg);
+    msg.data.item = 'device';
+    const emit = sem.emitEvent;
+    sem.emitEvent = () => { throw new Error('emit failed'); };
+    errors.length = 0;
+    try {
+      await bot.recordTracelog(msg, { code: 200, data: { ovpnfile: 'sample-profile-text', password: 'sample-phrase' } });
+    } finally {
+      sem.emitEvent = emit;
+    }
+    const logged = require('util').inspect(errors, { depth: Infinity });
+    expect(errors).to.have.lengthOf(1);
+    expect(logged).to.include('emit failed').and.include('vpnreset');
+    expect(logged).to.not.include('sample-profile-text');
+    expect(logged).to.not.include('sample-phrase');
+  });
+
+  it('records no later get on a request object reused after a vpnreset', async () => {
+    const msg = { id: 'tracelog-test-get-reused', mtype: 'get', target: '0.0.0.0', appInfo,
+      data: ActionOp.normalize({ item: 'vpnreset', value: {}, op }) };
+    const bot = Object.create(ControllerBot.prototype);
+    bot.noteRecordedGet(msg);
+    msg.data.item = 'device';
+    events = [];
+    await bot.recordTracelog(msg, { code: 200 });
+    expect(events.filter(e => e.type === 'RecordAction')).to.have.lengthOf(1);
+    // a stream hands the same object back with the next get
+    events = [];
+    bot.noteRecordedGet(msg);
+    await bot.recordTracelog(msg, { code: 500 });
+    expect(events.filter(e => e.type === 'RecordAction')).to.have.lengthOf(0);
+  });
+
+  it('records no later get answered before netbot notes it on a reused request', async () => {
+    const msg = { id: 'tracelog-test-get-early', mtype: 'get', target: '0.0.0.0', appInfo,
+      data: ActionOp.normalize({ item: 'vpnreset', value: {}, op }) };
+    const bot = Object.create(ControllerBot.prototype);
+    bot.noteRecordedGet(msg);
+    msg.data.item = 'device';
+    events = [];
+    await bot.recordTracelog(msg, { code: 200 });
+    expect(events.filter(e => e.type === 'RecordAction')).to.have.lengthOf(1);
+    // the next get on the same object is refused (401) before the get case runs
+    events = [];
+    await bot.recordTracelog(msg, { code: 401 });
+    expect(events.filter(e => e.type === 'RecordAction')).to.have.lengthOf(0);
+  });
+
+  it('records no other get', async () => {
+    for (const item of ['vpn', 'device', 'host', 'policy', 'flows', 'shadowsocksResetConfig'])
+      expect(await record(item), item).to.have.lengthOf(0);
   });
 });

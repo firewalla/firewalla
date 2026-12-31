@@ -1245,6 +1245,10 @@ class VPNClient {
         if (f.isMain()) {
           // check connectivity and emit link_state_change later, before which routes are already added and ping test using fwmark will work properly
           this._scheduleStartCheck();
+          // on every start, first or again: a rebuilt interface loses its routes in other tables, e.g. a VPN group's,
+          // and only VPN groups listen
+          if (sem.listenerCount("VPNClient:Established") > 0)
+            sem.emitLocalEvent({ type: "VPNClient:Established", profileId: this.profileId, suppressEventLogging: true });
         }
         if (!f.isMain()) {
           sem.emitEvent({
