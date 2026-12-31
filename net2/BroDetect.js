@@ -59,6 +59,8 @@ const mode = require('../net2/Mode.js')
 
 const ndpTrigger = require('../util/NDPTrigger.js');
 
+const { initialLongConn } = require('../util/LongConn.js');
+
 const l2 = require('../util/Layer2.js');
 
 const CategoryUpdater = require('../control/CategoryUpdater.js')
@@ -151,6 +153,9 @@ function limitDnsAnswers(answers) {
     return nameCount <= MAX_DNS_NAMES;
   });
 }
+
+// process start in seconds, activeLongConns is lost on restart
+const PROCESS_START_TS = Date.now() / 1000
 
 class BroDetect {
 
@@ -1268,7 +1273,7 @@ class BroDetect {
         // zeek has a bug that stales connection and keeps popping them in conn_long.log
         if (obj.ts + obj.duration < Date.now() / 1000 - config.connLong.expires) return
 
-        const previous = this.activeLongConns.get(uid) || { ts: obj.ts, orig_bytes:0, resp_bytes: 0, duration: 0, lastTick: obj.ts}
+        const previous = this.activeLongConns.get(uid) || initialLongConn(obj, PROCESS_START_TS)
 
         // already aggregated
         if (previous.duration > obj.duration) return;
