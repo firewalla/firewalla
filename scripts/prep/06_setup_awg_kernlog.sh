@@ -60,19 +60,7 @@ function setup_ddc_wg(){
 }
 
 function setup_rsyslog_wg(){
-    if [[ ! -f "${FIREWALLA_HOME}/etc/rsyslog.d/42-amneziawg.conf" ]];then
-        err "amneziawg rsyslog conf not found, skip"
-        return
-    fi
-
-    if [[ -f "/etc/rsyslog.d/42-amneziawg.conf" ]];then
-        if cmp -s "${FIREWALLA_HOME}/etc/rsyslog.d/42-amneziawg.conf" "/etc/rsyslog.d/42-amneziawg.conf"; then
-            return;
-        fi
-    fi
-
-    sudo cp ${FIREWALLA_HOME}/etc/rsyslog.d/42-amneziawg.conf /etc/rsyslog.d/
-    sudo systemctl restart rsyslog
+    install_rsyslog_conf 42-amneziawg.conf
 }
 
 setup_ddc_wg

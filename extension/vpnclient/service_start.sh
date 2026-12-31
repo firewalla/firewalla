@@ -72,3 +72,6 @@ RC=${PIPESTATUS[0]}
 if [[ -n $THIRD_PARTY && $BIN == "$FW_OVPN_ASSET" && $RC -ne 0 ]] && (( $(date +%s) - START < 15 )) && use_system new_openvpn_start_failed; then
   echo "$(date '+%F %T') static openvpn refused the profile, using $FW_OVPN_SYSTEM from now on" | sudo tee -a "$LOG_FILE" >/dev/null
 fi
+
+# the exit status of openvpn, not of tee, so systemd sees a failed start
+exit $RC
