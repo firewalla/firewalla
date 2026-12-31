@@ -129,6 +129,69 @@ describe('ActionHistoryOps.collapse', () => {
     expect(entries[1]).to.not.have.property('objectId');
   });
 
+  // a long flow's marker row
+  const marker = (ts, op, item, value) => {
+    const r = row(ts, op);
+    r.action = { item, mtype: 'cmd', value: Object.assign({ activityId: 'a-1', kind: 'import' }, value), op };
+    return r;
+  };
+  const flow = (more) => Object.assign({ id: 'op-3', name: 'activity.import', v: 1 }, more);
+
+  it('collapse gives a finished flow the result of its end marker', () => {
+    const rows = [marker(T - 30, flow(), 'activity:begin'), row(T - 20, flow()), marker(T - 10, flow(), 'activity:end', { result: 'success' })];
+    const [e] = ActionHistoryOps.collapse(rows, {});
+    expect(e.end).to.eql({ result: 'success' });
+    expect(e.action).to.eql(Object.assign({}, rows[0].action, { op: flow() }));
+  });
+
+  it('collapse keeps the failed parts of an end marker as stored', () => {
+    const failed = { items: ['groups'], total: 1 };
+    const rows = [marker(T - 30, flow(), 'activity:begin'), marker(T - 10, flow(), 'activity:end', { result: 'success', failed })];
+    expect(ActionHistoryOps.collapse(rows, { reverse: true })[0].end).to.eql({ result: 'success', failed });
+  });
+
+  it('collapse takes no end from a failed or non-cmd end marker', () => {
+    const failedRow = marker(T - 10, flow(), 'activity:end', { result: 'success' });
+    failedRow.success = false;
+    const setRow = marker(T - 10, flow(), 'activity:end', { result: 'success' });
+    setRow.action.mtype = 'set';
+    for (const end of [failedRow, setRow]) {
+      const [e] = ActionHistoryOps.collapse([marker(T - 30, flow(), 'activity:begin'), end], {});
+      expect(e, JSON.stringify(end)).to.not.have.property('end');
+    }
+  });
+
+  it('collapse takes no end from a marker whose result is not a string', () => {
+    for (const result of [null, '', 3, { a: 1 }, ['success']]) {
+      const [e] = ActionHistoryOps.collapse([marker(T - 30, flow(), 'activity:begin'), marker(T - 10, flow(), 'activity:end', { result })], {});
+      expect(e, JSON.stringify(result)).to.not.have.property('end');
+    }
+  });
+
+  it('collapse takes no end from a marker with malformed failed parts', () => {
+    for (const failed of [null, 'groups', ['groups'], { items: 'groups', total: 1 }, { items: ['groups', 3], total: 2 }, { items: ['groups'] }, { items: ['groups', 'rules'], total: 1 }]) {
+      const [e] = ActionHistoryOps.collapse([marker(T - 30, flow(), 'activity:begin'), marker(T - 10, flow(), 'activity:end', { result: 'success', failed })], {});
+      expect(e, JSON.stringify(failed)).to.not.have.property('end');
+    }
+  });
+
+  it('collapse gives a flow without an end marker no end', () => {
+    const [e] = ActionHistoryOps.collapse([marker(T - 30, flow(), 'activity:begin'), row(T - 20, flow())], {});
+    expect(e).to.not.have.property('end');
+  });
+
+  it('collapse gives an op that is no flow no end', () => {
+    const [e] = ActionHistoryOps.collapse([row(T - 20, op1({ data: { device } })), row(T - 10, op1())], {});
+    expect(e).to.not.have.property('end');
+  });
+
+  it('collapse gives no end to an op that is no flow but holds an activity:end row', () => {
+    const rows = [row(T - 20, op1({ data: { device } })), marker(T - 10, op1(), 'activity:end', { result: 'failed' })];
+    const [e] = ActionHistoryOps.collapse(rows, {});
+    expect(e.opCount).to.equal(2);
+    expect(e).to.not.have.property('end');
+  });
+
   it('collapse drops rows without op name', () => {
     const rows = [
       row(T - 50),

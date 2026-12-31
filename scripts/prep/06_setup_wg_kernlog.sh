@@ -60,19 +60,7 @@ function setup_ddc_wg(){
 }
 
 function setup_rsyslog_wg(){
-    if [[ ! -f "${FIREWALLA_HOME}/etc/rsyslog.d/41-wireguard.conf" ]];then
-        err "wireguard rsyslog conf not found, skip"
-        return
-    fi
-
-    if [[ -f "/etc/rsyslog.d/41-wireguard.conf" ]];then
-        if cmp -s "${FIREWALLA_HOME}/etc/rsyslog.d/41-wireguard.conf" "/etc/rsyslog.d/41-wireguard.conf"; then
-            return;
-        fi
-    fi
-
-    sudo cp ${FIREWALLA_HOME}/etc/rsyslog.d/41-wireguard.conf /etc/rsyslog.d/
-    sudo systemctl restart rsyslog
+    install_rsyslog_conf 41-wireguard.conf
 }
 
 setup_ddc_wg
