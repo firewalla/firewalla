@@ -1727,10 +1727,14 @@ class DualWanAlarm extends Alarm {
     return fc.getTimingConfig('alarm.dual_wan.cooldown') || super.getExpirationTime();
   }
 
+  // a list here, a JSON string when read back from redis
+  getActiveWans() {
+    const wan = this["p.active.wans"];
+    return _.isString(wan) && validator.isJSON(wan) ? JSON.parse(wan) : wan;
+  }
+
   localizedNotificationContentArray() {
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
 
     return [
       this["p.iface.name"],
@@ -1741,9 +1745,7 @@ class DualWanAlarm extends Alarm {
   localizedNotificationContentKey() {
     let key = super.localizedNotificationContentKey();
 
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
 
     if (this["p.wan.type"] == "single") {
       if (this["p.ready"] == "false") {
@@ -1836,9 +1838,7 @@ class VWGConnAlarm extends DualWanAlarm {
     }
     key += "." + this["p.vpn.subtype"];
 
-    let wan = this["p.active.wans"];
-    if (_.isString(wan) && validator.isJSON(wan))
-      wan = JSON.parse(this["p.active.wans"]);
+    const wan = this.getActiveWans();
     if (wan.length == 0 && (this["p.vwg.strictvpn"] == false || this["p.vwg.strictvpn"] == "false")) {
       key += ".FALLBACK";
     }
