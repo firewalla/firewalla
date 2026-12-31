@@ -326,6 +326,12 @@ function isMigrationComplete(codeName) {
   return migrations[codeName];
 }
 
+// read from redis rather than the cache above, which is loaded asynchronously at startup.
+// value is the epoch seconds when the migration ran (legacy value was "1"); any non-empty value means done
+async function isMigrationRecorded(codeName) {
+  return !!(await rclient.getAsync("migration:" + codeName));
+}
+
 async function syncHashsetConfig() {
   try {
     hashsetConfig = JSON.parse(await rclient.getAsync('sys:bone:config:features'))
@@ -570,6 +576,7 @@ module.exports = {
   getTimingConfig: getTimingConfig,
   isFeatureOn: isFeatureOn,
   isMigrationComplete,
+  isMigrationRecorded,
   getFeatures,
   getDynamicFeatures,
   enableDynamicFeature: enableDynamicFeature,
