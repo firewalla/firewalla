@@ -184,9 +184,12 @@ module.exports = {
   NOTIF_CATEGORY_TIME_LIMITS: "com.firewalla.category.time_limits",
   NOTIF_CATEGORY_PHONE_PAIRED: "com.firewalla.category.phone_paired",
   NOTIF_CATEGORY_CAPTIVE_PORTAL_LOGIN: "com.firewalla.category.captive_portal_login",
+  NOTIF_CATEGORY_NETWORK_EVENT: "com.firewalla.category.network_event",
 
   STATE_EVENT_DNS_SERVICE: "dns_service",
   STATE_EVENT_NIC_SPEED: "nic_speed",
+
+  REDIS_KEY_MONITOR_BAD_SINCE: "metric:monitor:bad_since",
 
   ACL_VPN_CLIENT_WAN_PREFIX: "VC:",
   ACL_VIRT_WAN_GROUP_PREFIX: "VWG:",

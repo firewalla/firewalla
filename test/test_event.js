@@ -51,6 +51,23 @@ describe('Test event api', async () => {
   });
 });
 
+describe('Test event id', () => {
+  it('should give events of the same ts different ids', async () => {
+    const ts = Date.now();
+    await eventapi.addEvent({"event_type":"action", "action_type":"test"}, ts);
+    await eventapi.addEvent({"event_type":"action", "action_type":"test"}, ts);
+
+    const ids = (await eventapi.listEvents(ts, ts)).map(e => e.id);
+    await rclient.zremrangebyscoreAsync("event:log", ts, ts);
+    await rclient.hdelAsync("event:last:cache", 'action::["test"]');
+
+    expect(ids).to.have.length(2);
+    expect(ids[0]).to.match(/^[0-9a-f]{8}$/);
+    expect(ids[1]).to.match(/^[0-9a-f]{8}$/);
+    expect(ids[0]).to.not.equal(ids[1]);
+  });
+});
+
 describe('Test event handler state event', function() {
   this.timeout(10000);
 
@@ -270,6 +287,14 @@ describe('Test latest state events', function() {
     expect(Object.keys(all).length).to.equal(201);
     expect(types(all).has("ping")).to.be.false;
     expect(types(all).has("dap_state")).to.be.true;
+  });
+
+  it('should list every state event of the given types without the cap', async () => {
+    for (let i = 50; i < 300; i++)
+      hashes["event:state:cache"][`switch_port_state:20:6D:31:A0:01:5F_${i}`] = entry("switch_port_state", `x_${i}`, Date.now() - 1000 * i)[1];
+    const events = await eventapi.listStateEvents(["switch_port_state", "bridge_port_stp_state"]);
+    expect(Object.keys(events).length).to.equal(310);
+    expect([...types(events)]).to.have.members(["switch_port_state", "bridge_port_stp_state"]);
   });
 
   it('should fall back to default when filter is malformed', async () => {

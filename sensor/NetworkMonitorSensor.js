@@ -344,6 +344,19 @@ class NetworkMonitorSensor extends Sensor {
     return cfgValue;
   }
 
+  // resolves to the error result of a test on an interface without carrier or internet, otherwise null
+  async checkIntfReady(monitorType, name) {
+    if (!await this.isCarrierOn(name)) {
+      log.error(`Carrier of interface ${name} is not on, skip ${monitorType} test on it`);
+      return {status: `ERROR: carrier of interface ${name} is not on`, data: {}};
+    }
+    if (!_.get(sysManager.getInterface(name), "ready")) {
+      log.error(`Interface ${name} is not ready, skip ${monitorType} test on it`);
+      return {status: `ERROR: interface ${name} is not ready`, data: {}};
+    }
+    return null;
+  }
+
   async samplePing(target, cfg, opts) {
     log.debug(`sample PING to ${target}`, opts);
     log.debug("config: ", cfg);
@@ -366,14 +379,8 @@ class NetworkMonitorSensor extends Sensor {
           log.error(`Cannot find rtid of interface ${opts.intf}, skip ping test on it`);
           return {status: `ERROR: interface ${opts.intf} is not found`, data: {}};
         }
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
-        if (!_.has(intf, "ready") || !intf.ready) {
-          log.error(`Interface ${opts.intf} is not ready, skip ping test on it`);
-          return {status: `ERROR: interface ${opts.intf} is not ready`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_PING, opts.intf);
+        if (notReady) return notReady;
 
         rtid = intf.rtid;
       }
@@ -410,10 +417,8 @@ class NetworkMonitorSensor extends Sensor {
       cfg.sampleCount = this.getCfgNumber(cfg,'sampleCount',5,1);
       let bindIP = null;
       if (opts.intf) {
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_DNS, opts.intf);
+        if (notReady) return notReady;
         bindIP = sysManager.myIp(opts.intf);
         if (!bindIP) {
           log.error(`Cannot find IP address to bind on interface ${opts.intf}, skip dns test on it`);
@@ -452,6 +457,9 @@ class NetworkMonitorSensor extends Sensor {
         }
       };
       const results = await Promise.all(cfg.groupTargets.map(sampleFn));
+      // no target could be tested, e.g. the WAN is down, that is not a loss
+      if (results.every(result => result.status !== "OK"))
+        return results[0];
 
       let combinedLossrate = 1;
       let bestData = [];
@@ -494,10 +502,8 @@ class NetworkMonitorSensor extends Sensor {
       cfg.sampleCount = this.getCfgNumber(cfg,'sampleCount',5,1);
       let bindIP = null;
       if (opts.intf) {
-        if (!await this.isCarrierOn(opts.intf)) {
-          log.error(`Carrier of interface ${opts.intf} is not on, skip ping test on it`);
-          return {status: `ERROR: carrier of interface ${opts.intf} is not on`, data: {}};
-        }
+        const notReady = await this.checkIntfReady(MONITOR_HTTP, opts.intf);
+        if (notReady) return notReady;
         bindIP = sysManager.myIp(opts.intf);
         if (!bindIP) {
           log.error(`Cannot find IP address to bind on interface ${opts.intf}, skip http test on it`);
@@ -751,7 +757,23 @@ class NetworkMonitorSensor extends Sensor {
     return [ mean, mdev ];
   }
 
-  async checkRTT(monitorType, target, cfg, mean, intfObj) {
+  // When the current run of bad samples started, kept in redis to survive a restart. Tests started
+  // from the app neither start, extend nor end a run
+  async trackBadRun(isBad, metric, monitorType, target, cfg, intfObj, opts) {
+    if (opts.manual) return null;
+    const key = `${Constants.REDIS_KEY_MONITOR_BAD_SINCE}:${monitorType}:${target}${intfObj ? `:${intfObj.uuid}` : ""}:${metric}`;
+    if (!isBad) {
+      await rclient.delAsync(key);
+      return null;
+    }
+    // samples further apart than this are not one run. 300s more, as a restart delays the next sample by minutes
+    const ttl = Math.ceil(2.5 * cfg.sampleInterval) + 300;
+    await rclient.setAsync(key, Date.now(), "NX", "EX", ttl);
+    await rclient.expireAsync(key, ttl);
+    return Number(await rclient.getAsync(key));
+  }
+
+  async checkRTT(monitorType, target, cfg, mean, intfObj, opts) {
     const statRediskey = `${KEY_PREFIX_STAT}:${monitorType}:${target}${intfObj ? `:${intfObj.uuid}` : ""}`;
     const alertKey = statRediskey+":rtt";
     try {
@@ -803,12 +825,16 @@ class NetworkMonitorSensor extends Sensor {
         if ( monitorType === 'dns' ) {
           labels.lookupName = cfg.lookupName;
         }
+        const badSince = await this.trackBadRun(true, "rtt", monitorType, target, cfg, intfObj, opts);
+        if (badSince)
+          labels.bad_since = badSince;
         era.addActionEvent(`${monitorType}_RTT`,1,labels);
       } else {
         if (this.alerts.hasOwnProperty(alertKey)) {
           clearTimeout(this.alerts[alertKey]);
           delete this.alerts[alertKey];
         }
+        await this.trackBadRun(false, "rtt", monitorType, target, cfg, intfObj, opts);
       }
 
     } catch (err) {
@@ -816,7 +842,7 @@ class NetworkMonitorSensor extends Sensor {
     }
   }
 
-  async checkLossrate(monitorType, target, cfg, lossrate, intfObj) {
+  async checkLossrate(monitorType, target, cfg, lossrate, intfObj, opts) {
     const alertKey = `${KEY_PREFIX_STAT}:${monitorType}:${target}:lossrate${intfObj ? `:${intfObj.uuid}` : ""}`;
     try {
       log.debug(`Checking lossrate(${lossrate}) against lossrateLimit(${cfg.lossrateLimit}) with alertKey(${alertKey}) ${intfObj ? `on ${intfObj.name}` : ""}`);
@@ -857,12 +883,16 @@ class NetworkMonitorSensor extends Sensor {
         if ( monitorType === 'dns' ) {
           labels.lookupName = cfg.lookupName;
         }
+        const badSince = await this.trackBadRun(true, "lossrate", monitorType, target, cfg, intfObj, opts);
+        if (badSince)
+          labels.bad_since = badSince;
         era.addActionEvent(`${monitorType}_lossrate`,1,labels);
       } else {
         if (this.alerts.hasOwnProperty(alertKey)) {
           clearTimeout(this.alerts[alertKey]);
           delete this.alerts[alertKey];
         }
+        await this.trackBadRun(false, "lossrate", monitorType, target, cfg, intfObj, opts);
       }
     } catch (err) {
       log.error(`failed to check loss rate of ${monitorType}:${target},`,err);
@@ -891,7 +921,7 @@ class NetworkMonitorSensor extends Sensor {
         // no data, 100% loss (or combined lossrate if overridden)
         const lossrate = (lossrateOverride !== undefined) ? parseFloat(lossrateOverride.toFixed(4)) : 1;
         if (!opts || opts.saveResult !== false)
-          this.checkLossrate(monitorType, target, cfg, lossrate, intfObj);
+          this.checkLossrate(monitorType, target, cfg, lossrate, intfObj, opts);
         result = {
           "data": data,
           "manual": (opts && opts.manual) ? opts.manual : false,
@@ -902,12 +932,12 @@ class NetworkMonitorSensor extends Sensor {
       } else {
         const [mean,mdev] = this.getMeanMdev(data);
         if (!opts || opts.saveResult !== false)
-          this.checkRTT(monitorType, target, cfg, mean, intfObj);
+          this.checkRTT(monitorType, target, cfg, mean, intfObj, opts);
         const lossrate = (lossrateOverride !== undefined)
           ? parseFloat(lossrateOverride.toFixed(4))
           : parseFloat(Number((count-data.length)/count).toFixed(4));
         if (!opts || opts.saveResult !== false)
-          this.checkLossrate(monitorType, target, cfg, lossrate, intfObj);
+          this.checkLossrate(monitorType, target, cfg, lossrate, intfObj, opts);
         result = {
           "data": data,
           "manual": (opts && opts.manual) ? opts.manual : false,
