@@ -32,6 +32,7 @@ const Alarm = require('../alarm/Alarm.js');
 const AM2 = require('../alarm/AlarmManager2.js');
 const am2 = new AM2();
 const flowTool = require('./FlowTool.js')
+const flowStore = require('./FlowStore.js')
 const conntrack = require('../net2/Conntrack.js')
 
 const broNotice = require('../extension/bro/BroNotice.js');
@@ -204,6 +205,12 @@ class BroDetect {
       dns: { keys: new Set(['flow:dns:system']) }
     }
     this.lastRotate = { conn: Date.now() / 1000, local: Date.now() / 1000, dns: Date.now() / 1000 }
+    for (const type of ['conn', 'local', 'dns'])
+      flowStore.setMerge(type, {
+        interval: config[type].flowstashExpires,
+        descriptor: f => this.getFlowDescriptor(type, f),
+        merge: (flowspec, f) => this.mergeFlow(type, flowspec, f),
+      })
     this.rotateFlowstashTask = {}
     this.rotateFlowstashTask.conn = setInterval(async () => {
       this.rotateFlowStash('conn')
@@ -582,10 +589,9 @@ class BroDetect {
       if (!fc.isFeatureOn('dns_flow_record')) return;
       const key = "flow:dns:" + localMac;
       this.flowstash.dns.keys.add(key)
-      const commands = [ ['zadd', key, dnsFlow._ts, JSON.stringify(dnsFlow)] ]
+      const json = JSON.stringify(dnsFlow)
       dnsFlow.mac = localMac
-      commands.push(['zadd', `flow:dns:system`, dnsFlow._ts, JSON.stringify(dnsFlow)])
-      await rclient.pipelineAndLog(commands)
+      await flowStore.writeBatch([{ kind: 'flow:dns', mac: localMac, ts: dnsFlow._ts, json, systemJson: JSON.stringify(dnsFlow) }])
 
     } catch(err) {
       log.error('Error saving DNS flow', JSON.stringify(obj), err)
@@ -1643,7 +1649,6 @@ class BroDetect {
       let strdata = JSON.stringify(tmpspec);
 
       // beware that _ts is used as score in flow:conn:* zset, since _ts is always monotonically increasing
-      let redisObj = [key, tmpspec._ts, strdata];
       this.flowstash[localFlow ? 'local' : 'conn'].keys.add(key)
 
       // adding keys to flowstash (but not redis)
@@ -1654,19 +1659,21 @@ class BroDetect {
         this.recordOutPort(localMac, tmpspec);
       }
 
-      const multi = rclient.multi()
-      multi.zadd(redisObj)
-      // mac has been added to tmpspec here
-      if (!localFlow || !reverseLocal) {
-        const systemKey = localFlow ? 'flow:local:system' : 'flow:conn:system'
-        multi.zadd(systemKey, tmpspec._ts, JSON.stringify(tmpspec))
-      }
-      // no need to set ttl here, OldDataCleanSensor will take care of it
-      if (flowAggrTool.shouldUpdateDeviceLastFlowTs(localMac, now))
-        multi.zadd("deviceLastFlowTs", now, localMac);
-      await multi.execAsync().catch(
+      await flowStore.writeBatch([{
+        kind: localFlow ? 'flow:local' : `flow:conn:${tmpspec.fd || 'in'}`,
+        mac: localMac,
+        ts: tmpspec._ts,
+        json: strdata,
+        // mac has been added to tmpspec here
+        systemJson: (!localFlow || !reverseLocal) && JSON.stringify(tmpspec),
+      }]).catch(
         err => log.error("Failed to save tmpspec: ", tmpspec, err)
       )
+      // no need to set ttl here, OldDataCleanSensor will take care of it
+      if (flowAggrTool.shouldUpdateDeviceLastFlowTs(localMac, now))
+        await rclient.zaddAsync("deviceLastFlowTs", now, localMac).catch(
+          err => log.error("Failed to save last flow time of", localMac, err)
+        )
 
       if (localFlow) {
         // no need to go through DestIPFoundHook
@@ -1682,6 +1689,53 @@ class BroDetect {
     }
   }
 
+  // flows of one key with the same descriptor are merged into one record
+  getFlowDescriptor(type, f) {
+    return type == 'dns'
+      ? `${f.sh}:${f.dh}:${f.dn}`
+      : `${f.sh}:${f.dh}:${f.oIntf || ""}:${f.dp || ""}:${f.pr || ""}`
+  }
+
+  mergeFlow(type, flowspec, f) {
+    flowspec.ct += 1;
+    if (flowspec.ts > f.ts) {
+      // update start timestamp
+      flowspec.ts = f.ts;
+    }
+    // update last time updated
+    flowspec._ts = Math.max(flowspec._ts, f._ts);
+
+    if (type == 'dns') {
+      flowspec.as = _.union(flowspec.as, f.as)
+    } else {
+      flowspec.ob += f.ob;
+      flowspec.rb += f.rb;
+      // TBD: How to define and calculate the duration of flow?
+      //      The total time of network transfer?
+      //      Or the length of period from the beginning of the first to the end of last flow?
+      // Fow now, we use the length of period from to keep it consistent with app time usage calculation
+      const ets = Math.max(flowspec.ts + flowspec.du, f.ts + f.du)
+      flowspec.du = Math.round((ets - flowspec.ts) * 100) / 100;
+      const uid = f.uids && f.uids[0]
+      if (uid) {
+        if (!flowspec.uids)
+          flowspec.uids = [uid]
+        else if (!flowspec.uids.includes(uid))
+          flowspec.uids.push(uid)
+      }
+
+      if (f.sp) {
+        flowspec.sp = _.union(flowspec.sp, f.sp)
+      }
+      if (!_.isEmpty(f.sigs))
+        flowspec.sigs = _.union(flowspec.sigs, f.sigs);
+      if (f.af) {
+        if (!flowspec.af) flowspec.af = {}
+        Object.assign(flowspec.af, f.af);
+      }
+    }
+  }
+
   // flowstash no longer stores all flows being prcoessed, instead it just stores the redis key being touched
   // so we don't have to duplicate flows in Node, just read from redis on rotation is good enough
   async rotateFlowStash(type) {
@@ -1690,6 +1744,9 @@ class BroDetect {
     let end = Date.now() / 1000
     const start = this.lastRotate[type]
     this.lastRotate[type] = end
+
+    // the database merges its records itself when it closes an hour
+    if (await flowStore.isSqliteActive()) return
 
     // delay the whole process of read/remove/write so we have less memory footprint
     setTimeout(async () => {
@@ -1704,10 +1761,7 @@ class BroDetect {
           const f = JSON.parse(flowStr);
 
           // need to insert mac into flow descriptor for system flows
-          const descriptor = (systemFlow ? f.mac+':' : '')
-            + (type == 'dns'
-              ? `${f.sh}:${f.dh}:${f.dn}`
-              : `${f.sh}:${f.dh}:${f.oIntf || ""}:${f.dp || ""}:${f.pr || ""}`)
+          const descriptor = (systemFlow ? f.mac+':' : '') + this.getFlowDescriptor(type, f)
 
           if (type == 'conn' && f.uids && f.uids.length && f.fd === "in" && !f.af) try {
             // try resolve host info for previous flows again here
@@ -1728,43 +1782,7 @@ class BroDetect {
           if (!flowspec) {
             stashed[descriptor] = f;
           } else {
-            flowspec.ct += 1;
-            if (flowspec.ts > f.ts) {
-              // update start timestamp
-              flowspec.ts = f.ts;
-            }
-            // update last time updated
-            flowspec._ts = Math.max(flowspec._ts, f._ts);
-
-            if (type == 'dns') {
-              flowspec.as = _.union(flowspec.as, f.as)
-            } else {
-              flowspec.ob += f.ob;
-              flowspec.rb += f.rb;
-              // TBD: How to define and calculate the duration of flow?
-              //      The total time of network transfer?
-              //      Or the length of period from the beginning of the first to the end of last flow?
-              // Fow now, we use the length of period from to keep it consistent with app time usage calculation
-              const ets = Math.max(flowspec.ts + flowspec.du, f.ts + f.du)
-              flowspec.du = Math.round((ets - flowspec.ts) * 100) / 100;
-              const uid = f.uids && f.uids[0]
-              if (uid) {
-                if (!flowspec.uids)
-                  flowspec.uids = [uid]
-                else if (!flowspec.uids.includes(uid))
-                  flowspec.uids.push(uid)
-              }
-
-              if (f.sp) {
-                flowspec.sp = _.union(flowspec.sp, f.sp)
-              }
-              if (!_.isEmpty(f.sigs))
-                flowspec.sigs = _.union(flowspec.sigs, f.sigs);
-              if (f.af) {
-                if (!flowspec.af) flowspec.af = {}
-                Object.assign(flowspec.af, f.af);
-              }
-            }
+            this.mergeFlow(type, flowspec, f)
           }
         }
 

@@ -35,6 +35,7 @@ const Constants = require('../net2/Constants.js');
 const fc = require('../net2/config.js')
 const conntrack = require('../net2/Conntrack.js')
 const FlowAggrTool = require('../net2/FlowAggrTool')
+const flowStore = require('../net2/FlowStore.js')
 const flowAggrTool = new FlowAggrTool()
 const LogReader = require('../util/LogReader.js');
 const { delay } = require('../util/util.js');
@@ -82,6 +83,11 @@ class ACLAuditLogPlugin extends Sensor {
     this.buffer = {}
     this.touchedKeys = {'audit:drop:system': 1, 'audit:accept:system': 1, 'audit:local:drop:system': 1, 'audit:dns:system': 1};
     this.incTs = 0;
+    flowStore.setMerge('audit', {
+      interval: this.config.interval || 300,
+      descriptor: record => this.getDescriptor(record),
+      merge: (s, record) => this.mergeRecord(s, record),
+    })
   }
 
   hookFeature() {
@@ -125,16 +131,19 @@ class ACLAuditLogPlugin extends Sensor {
     if (!this.buffer[mac]) this.buffer[mac] = {}
     const descriptor = this.getDescriptor(record)
     if (this.buffer[mac][descriptor]) {
-      const s = this.buffer[mac][descriptor]
-      // _.min() and _.max() ignore non-number values
-      s.ts = _.min([s.ts, record.ts])
-      s._ts = _.max([s._ts, record._ts])
-      s.du = Math.round((_.max([s.ts + (s.du || 0), record.ts + (record.du || 0)]) - s.ts) * 100) / 100
-      s.ct += record.ct
-      if (s.sp) s.sp = _.union(s.sp, record.sp)
+      this.mergeRecord(this.buffer[mac][descriptor], record)
     } else {
       this.buffer[mac][descriptor] = record
     }
+  }
+
+  mergeRecord(s, record) {
+    // _.min() and _.max() ignore non-number values
+    s.ts = _.min([s.ts, record.ts])
+    s._ts = _.max([s._ts, record._ts])
+    s.du = Math.round((_.max([s.ts + (s.du || 0), record.ts + (record.du || 0)]) - s.ts) * 100) / 100
+    s.ct += record.ct
+    if (s.sp) s.sp = _.union(s.sp, record.sp)
   }
 
   isAdblockTlsAuditRecord(record) {
@@ -825,6 +834,7 @@ class ACLAuditLogPlugin extends Sensor {
 
       for (const mac in buffer) {
         const multi = rclient.multi()
+        const entries = []
         for (const descriptor in buffer[mac]) {
           const record = buffer[mac][descriptor];
           const { type, ac, _ts, ct, fd, dir } = record
@@ -993,15 +1003,12 @@ class ACLAuditLogPlugin extends Sensor {
           delete record.dir
           if (type == 'ntp') delete record.dp
 
-          if (dir != 'L' || fd == 'in') {
-            const systemKey = this._getAuditKey('system', type, dir, block)
-            multi.zadd(systemKey, _ts, JSON.stringify(record));
-          }
+          const systemJson = (dir != 'L' || fd == 'in') && JSON.stringify(record)
 
           const key = this._getAuditKey(mac, type, dir, block)
           delete record.mac
           const recordJson = JSON.stringify(record);
-          multi.zadd(key, _ts, recordJson);
+          entries.push({ kind: key.slice(0, -mac.length - 1), mac, ts: _ts, json: recordJson, systemJson })
           if (!mac.startsWith(Constants.NS_INTERFACE + ":") && flowAggrTool.shouldUpdateDeviceLastFlowTs(mac, _ts))
             multi.zadd("deviceLastFlowTs", _ts, mac);
           this.touchedKeys[key] = 1;
@@ -1042,6 +1049,7 @@ class ACLAuditLogPlugin extends Sensor {
             });
           }
         }
+        await flowStore.writeBatch(entries)
         await multi.execAsync()
       }
       timeSeries.exec()
@@ -1061,6 +1069,8 @@ class ACLAuditLogPlugin extends Sensor {
       const start = startOpt || end - this.config.interval
       const auditKeys = Object.keys(this.touchedKeys);
       this.touchedKeys = {'audit:drop:system': 1, 'audit:accept:system': 1, 'audit:local:drop:system': 1, 'audit:dns:system': 1};
+      // the database merges its records itself when it closes an hour
+      if (await flowStore.isSqliteActive()) return
       log.verbose('Start merging', start, end, 'Key(mac) count: ', auditKeys.length)
       for (const key of auditKeys) {
         const records = await rclient.zrangebyscoreAsync(key, '('+start, end)
@@ -1074,13 +1084,7 @@ class ACLAuditLogPlugin extends Sensor {
             const descriptor = (systemLog ? record.mac+':' : '') + this.getDescriptor(record)
 
             if (stash[descriptor]) {
-              const s = stash[descriptor]
-              // _.min() and _.max() will ignore non-number values
-              s.ts = _.min([s.ts, record.ts])
-              s._ts = _.max([s._ts, record._ts])
-              s.du = Math.round((_.max([s.ts + (s.du || 0), record.ts + (record.du || 0)]) - s.ts) * 100) / 100
-              s.ct += record.ct
-              if (s.sp) s.sp = _.union(s.sp, record.sp)
+              this.mergeRecord(stash[descriptor], record)
             } else {
               stash[descriptor] = record
             }

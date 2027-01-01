@@ -27,6 +27,7 @@ var instance = null;
 const QUERY_MAX_FLOW = 10000;
 
 const flowTool = require('./FlowTool');
+const flowStore = require('./FlowStore.js');
 
 const IntelTool = require('../net2/IntelTool.js')
 const intelTool = new IntelTool()
@@ -356,7 +357,7 @@ module.exports = class FlowManager {
     let sorted = [];
     try {
       const key = direction == 'local' ? `flow:local:${mac}` : `flow:conn:${direction}:${mac}`
-      const result = await rclient.zrevrangebyscoreAsync([key, end, start, "LIMIT", 0, QUERY_MAX_FLOW]);
+      const result = await flowStore.range(key, { min: start, max: end, count: QUERY_MAX_FLOW });
       let conndb = {};
 
       if (result != null && result.length > 0)
@@ -629,6 +630,7 @@ module.exports = class FlowManager {
     ]);
 
     await rclient.unlinkAsync(keys);
+    await flowStore.removeDevices(macs);
     return;
   }
 }

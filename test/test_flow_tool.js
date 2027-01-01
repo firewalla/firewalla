@@ -309,3 +309,92 @@ describe('enrichWithIntel security category', function() {
     expect(f.cc).to.be.undefined
   })
 });
+
+describe('log feeds when only the flow database is read', function() {
+  const flowStore = require('../net2/FlowStore.js')
+  const macs = ['00:00:5E:00:53:0A', '00:00:5E:00:53:0B']
+  const original = {}
+  let reads
+
+  // a feed source that records what it is asked for and has no logs
+  const base = {
+    getDeviceLogs: async options => { reads.push({mac: options.mac, count: options.count}); return [] },
+    isLogValid: () => true,
+  }
+  const sqliteOnly = value => { flowStore.isSqliteOnly = async () => value }
+
+  beforeEach(() => {
+    reads = []
+    original.isSqliteOnly = flowStore.isSqliteOnly
+    original.logFeeder = flowTool.logFeeder
+    original.getValidGlobalTS = flowTool.getValidGlobalTS
+  })
+
+  afterEach(() => {
+    flowStore.isSqliteOnly = original.isSqliteOnly
+    flowTool.logFeeder = original.logFeeder
+    flowTool.getValidGlobalTS = original.getValidGlobalTS
+  })
+
+  it('should join feeds that differ only in the device', () => {
+    const feeds = flowTool.joinFeeds(flowTool.optionsToFeeds({regular: true, local: true}, macs))
+    expect(feeds.map(feed => [feed.options.direction, feed.options.local, feed.options.mac])).to.deep.equal([
+      ['in', undefined, macs],
+      ['out', undefined, macs],
+      [undefined, true, macs],
+    ])
+  })
+
+  it('should leave a feed alone that has no other device to join', () => {
+    const feeds = flowTool.optionsToFeeds({regular: true}, macs.slice(0, 1))
+    expect(flowTool.joinFeeds(feeds)).to.deep.equal(feeds)
+    expect(feeds.map(feed => feed.options.mac)).to.deep.equal([macs[0], macs[0]])
+  })
+
+  it('should read the devices of a feed in one go', async () => {
+    sqliteOnly(true)
+    await flowTool.logFeeder({count: 200}, macs.map(mac => ({base, options: {mac, direction: 'in'}})))
+    expect(reads).to.deep.equal([{mac: macs, count: 100}])
+  })
+
+  it('should read device by device while redis is still read', async () => {
+    sqliteOnly(false)
+    await flowTool.logFeeder({count: 200}, macs.map(mac => ({base, options: {mac, direction: 'in'}})))
+    expect(reads.map(read => read.mac)).to.deep.equal(macs)
+  })
+
+  it('should limit the first read when one log is asked for', async () => {
+    await flowTool.logFeeder({count: 1}, [{base, options: {mac: macs[0], direction: 'in'}}])
+    expect(reads).to.deep.equal([{mac: macs[0], count: 1}])
+  })
+
+  it('should answer a box wide query from the system feeds alone', async () => {
+    sqliteOnly(true)
+    const calls = []
+    flowTool.getValidGlobalTS = async () => { throw new Error('the system feeds have no limit') }
+    flowTool.logFeeder = async (options, feeds, global) => {
+      calls.push({macs: feeds.map(feed => feed.options.mac), global})
+      return []
+    }
+
+    await flowTool.prepareRecentFlows({count: 10, regular: true, audit: true})
+
+    // fewer logs than asked for does not start a read of every device
+    expect(calls).to.deep.equal([{macs: ['system', 'system'], global: false}])
+  })
+
+  it('should keep the limit of the system feeds while redis is still read', async () => {
+    sqliteOnly(false)
+    const calls = []
+    const now = Date.now() / 1000
+    flowTool.getValidGlobalTS = async () => now - 60
+    flowTool.logFeeder = async (options, feeds, global) => {
+      calls.push({ets: options.ets, global})
+      return new Array(10).fill({ts: now - 1})
+    }
+
+    await flowTool.prepareRecentFlows({count: 10, regular: true, ts: now})
+
+    expect(calls).to.deep.equal([{ets: now - 60, global: true}])
+  })
+});
