@@ -16,6 +16,7 @@
 
 const net = require('net')
 const dgram = require('dgram')
+const os = require('os')
 
 const log = require('../net2/logger.js')(__filename);
 
@@ -44,6 +45,24 @@ const MDNS_MULTICAST_ADDR = '224.0.0.251';
 // per source address, packets/s and burst
 const MDNS_RATE_LIMIT = { rate: 20, burst: 200 };
 const MAX_QUERY_QUEUE = 2000;
+const OWN_IP_REFRESH_MS = 10 * 1000;
+
+// The box's own IPv4 addresses, all interfaces. The mDNS reflector re-sends every
+// packet from these, one copy per network; the originals are heard directly.
+let ownIPs = new Set();
+let ownIPsAt = 0;
+function isOwnIP(address) {
+  const now = Date.now();
+  if (now - ownIPsAt >= OWN_IP_REFRESH_MS || now < ownIPsAt) {
+    ownIPsAt = now;
+    try {
+      ownIPs = new Set(_.flatten(Object.values(os.networkInterfaces())).filter(a => a.family === 'IPv4' || a.family === 4).map(a => a.address));
+    } catch (err) {
+      log.warn('Failed to list own IP addresses', err.message);
+    }
+  }
+  return ownIPs.has(address);
+}
 
 // BonjourSensor is used to two purposes:
 // 1. Discover new device
@@ -130,7 +149,7 @@ class BonjourSensor extends Sensor {
         drain();
       });
 
-      const instance = Bonjour({socket, bind: "0.0.0.0", interface: ifaceIPs[0], rateLimit: MDNS_RATE_LIMIT});
+      const instance = Bonjour({socket, bind: "0.0.0.0", interface: ifaceIPs[0], rateLimit: MDNS_RATE_LIMIT, ignoreSource: isOwnIP});
       const mdns = instance._server.mdns;
       mdns.on('warning', (err) => log.warn("Warning from mDNS server", err));
       mdns.on('error', (err) => log.error("Error from mDNS server", err));
