@@ -293,7 +293,7 @@ class DockerDNS {
               if (policy && policy.state === false)
                 this.networkSettings[uuid] = 0;
               if (policy && policy.state === null)
-                this.networkettings[uuid] = -1;
+                this.networkSettings[uuid] = -1;
               await this.applyNetwork(uuid);
             }
             break;
