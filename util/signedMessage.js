@@ -24,6 +24,7 @@ const SIG_START = ',"sig":';
 const RSA_HEAD = Buffer.from('30820122300d06092a864886f70d01010105000382010f003082010a02820101', 'hex');
 const RSA_TAIL = Buffer.from('0203010001', 'hex');
 const RSA_DER_LENGTH = 294;
+const PKCS1_START = 24; // where the key in PKCS#1 form starts in it
 
 // what gets signed: each field with its length in front, a number as 8 bytes
 function encodeFields(fields) {
@@ -78,4 +79,15 @@ function verifyMessage(text, gid) {
   return { eid, ts, id };
 }
 
-module.exports = { encodeFields, verifyMessage };
+// The member's public key as PEM, if the one from the cloud is the one the eid was made from. Throws otherwise.
+// Encrypt with the result and not with what the cloud sent, as that could hold more than the key checked here.
+function checkMemberKey(publicKey, eid) {
+  let der = Buffer.from(String(publicKey).replace(/-----[^-]*-----|\s/g, ''), 'base64');
+  // boxes set up by early Node 12 releases have theirs in PKCS#1, which is the same without the first bytes
+  if (der.length === RSA_DER_LENGTH - PKCS1_START) der = Buffer.concat([RSA_HEAD.slice(0, PKCS1_START), der]);
+  const { eid: actual, pem } = readPublicKey(der.toString('base64'));
+  if (actual !== eid) throw new Error(`public key belongs to ${actual}, not ${eid}`);
+  return pem;
+}
+
+module.exports = { encodeFields, verifyMessage, checkMemberKey };
