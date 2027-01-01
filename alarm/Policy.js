@@ -210,6 +210,22 @@ class Policy {
     return this.isDeviceResolveRule() && isDnsServer(this.resolver);
   }
 
+  // dnsmasq drops its whole config over a server it can't parse: a resolve rule takes an IP[#port],
+  // or "#" (the default upstream) for a domain
+  hasBadResolver() {
+    if (this.action !== "resolve") return false;
+    if (this.isDeviceResolveRule()) return !this.isDeviceUpstreamRule();
+    if (this.type === "dns" || this.type === "domain") return this.resolver !== "#" && !isDnsServer(this.resolver);
+    return false;
+  }
+
+  // a domain, and the names under it, looked up at a DNS server for every device
+  isDomainForwardRule() {
+    return this.action === "resolve" && (this.type === "dns" || this.type === "domain") && isDnsServer(this.resolver) &&
+      _.isEmpty(this.getDeviceScope()) && _.isEmpty(this.guids) && _.isEmpty(this.tag) && !this.parentRgId &&
+      this.matchType !== "re" && !this.isDisabled();
+  }
+
   isSchedulingPolicy() {
     return this.expire || this.expireTs || this.cronTime;
   }

@@ -374,7 +374,9 @@ module.exports = class HostManager extends Monitorable {
       alarmMoreItems: true,
       ignoreAlarm: true,
       reportAlarm: true,
-      [ActionOpData.APP_FEATURE]: true
+      [ActionOpData.APP_FEATURE]: true,
+      // a dns resolve rule with an IP resolver forwards the domain, also for the box's own lookups
+      domainForward: true
     }
 
     json.runtimeFeatures = fc.getFeatures()

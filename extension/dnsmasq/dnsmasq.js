@@ -49,7 +49,7 @@ const LEGACY_FILTER_DIR = f.getUserConfigFolder() + "/dns";
 const systemLevelMac = "FF:FF:FF:FF:FF:FF";
 
 const UPSTREAM_SERVER_FILE = FILTER_DIR + "/upstream_server.conf";
-const { isHashDomain } = require('../../util/util.js');
+const { isHashDomain, isDnsServer } = require('../../util/util.js');
 const dnsHealth = require('../../util/DNSUpstreamHealthCheck.js');
 
 const FILTER_FILE = {
@@ -584,8 +584,8 @@ module.exports = class DNSMASQ {
   }
 
   _policyDirectiveLine(directive, domain, options, tag) {
-    // a device's own upstream goes high to beat doh, unbound and family protect
-    const high = options.seq === Constants.RULE_SEQ_HI || options.deviceUpstream;
+    // a device's own upstream and a domain forwarded to a DNS server go high to beat vpn client dns, doh, unbound and family protect
+    const high = options.seq === Constants.RULE_SEQ_HI || options.deviceUpstream || options.action === "resolve" && isDnsServer(options.resolver);
     const line = (d, value) => `${directive}${high ? "-high" : ""}=/${d}/${value}$${tag}`;
     // an empty domain is dnsmasq's no-dots server, which skips block/allow arbitration for single-label names; "#" matches all names
     const filterDomain = domain === "" ? "#" : domain;
