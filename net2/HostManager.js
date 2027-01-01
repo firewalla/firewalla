@@ -86,6 +86,7 @@ const HostTool = require('../net2/HostTool.js')
 const hostTool = new HostTool()
 
 const tokenManager = require('../util/FWTokenManager.js');
+const Bone = require('../lib/Bone.js');
 const country = require('../extension/country/country.js');
 const VPNClient = require('../extension/vpnclient/VPNClient.js');
 const vpnClientEnforcer = require('../extension/vpnclient/VPNClientEnforcer.js');
@@ -433,6 +434,10 @@ module.exports = class HostManager extends Monitorable {
       json.license = license.getLicense()
     }
     json.ept = sysManager.ept;
+    // The encipher (ept) token itself is stripped from init (Bone.getSysept); the
+    // app only needs its type to tell the legacy scheme from the new kid-based one.
+    const eptTokenType = Bone.getEptTokenType();
+    if (eptTokenType) json.eptTokenType = eptTokenType;
     if (sysManager.publicIp) {
       json.publicIp = sysManager.publicIp;
     }
