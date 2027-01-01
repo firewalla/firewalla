@@ -1450,7 +1450,8 @@ class VPNClient {
     await lock.acquire(`VC_ENFORCE_${uid}`, async () => {
       if (!uid)
         return;
-      if (envCreatedMap[uid])
+      // own properties only: a name that every object inherits, such as "constructor", is not an environment that exists
+      if (Object.prototype.hasOwnProperty.call(envCreatedMap, uid))
         return;
       const hardRouteIpsetName = VPNClient.getRouteIpsetName(uid);
       await Ipset.create(hardRouteIpsetName, 'list:set', false, { skbinfo: true });

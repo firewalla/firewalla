@@ -555,9 +555,9 @@ class netBot extends ControllerBot {
 
   async _portforward(target, msg) {
     log.info("_portforward", msg);
-    // reject an invalid schedule here, the message bus gives no feedback to the app
+    // reject an invalid request here, the message bus gives no feedback to the app
     const PortForward = require('../extension/portforward/portforward.js');
-    const err = PortForward.validateSchedule(msg);
+    const err = !PortForward.isRemoval(msg) && (PortForward.validateFields(msg) || PortForward.validateSchedule(msg));
     if (err)
       throw { code: 400, msg: err };
     this.messageBus.publish("FeaturePolicy", "Extension:PortForwarding", null, msg);
@@ -1145,7 +1145,7 @@ class netBot extends ControllerBot {
             const PortForward = require('../extension/portforward/portforward.js');
             const config = await rclient.getAsync('extension.portforward.config').then(JSON.parse).catch(() => null);
             const maps = _.isArray(_.get(config, "maps")) ? config.maps : [];
-            pfChange = portForwardChange(value.portforward, maps, pf => PortForward.prototype.find.call({ config: { maps } }, pf));
+            pfChange = portForwardChange(value.portforward, maps, PortForward);
           }
           // origin is recorded as stored; a key never stored is no change when the request sends its default.
           // The system setter merges some keys into the stored object (HostManager setPolicyAsync()); the forwards
@@ -3771,6 +3771,7 @@ class netBot extends ControllerBot {
             "toMac": "*",
             "toGuid": "*",
             "toPort": "*",
+            "_type": "*",
             "state": false
           });
         }

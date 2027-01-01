@@ -280,7 +280,9 @@ class IdentityManager {
   }
 
   getIdentity(ns, uid) {
-    return this.allIdentities[ns] && this.allIdentities[ns][uid];
+    // own properties only: a name that every object inherits, such as "constructor", is not an identity
+    const own = Object.prototype.hasOwnProperty;
+    return own.call(this.allIdentities, ns) && own.call(this.allIdentities[ns], uid) ? this.allIdentities[ns][uid] : undefined;
   }
 
   isGUID(str) {

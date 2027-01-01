@@ -71,6 +71,7 @@ class IptablesControl extends ModuleControl {
   /**
    * Add a rule to the iptables queue
    * @param {Rule} rule - The Rule object representing an iptables rule
+   * @returns {Promise<false|undefined>} false if the rule was run at once and its command failed
    */
   async addRule(rule) {
     if (!(rule instanceof Rule)) {
@@ -78,8 +79,7 @@ class IptablesControl extends ModuleControl {
     }
 
     if (this.phase === 'autonomous') {
-      await this._execOne(rule);
-      return;
+      return this._execOne(rule);
     }
 
     if (!f.isMain()) {
@@ -91,8 +91,7 @@ class IptablesControl extends ModuleControl {
     // leaves the payload no way to make re-adding idempotent. Apply the rule directly
     // instead: Rule.toCmd() guards -A/-I and -D with a -C check.
     if (!this.isFWChain(rule.chain)) {
-      await this._execOne(rule);
-      return;
+      return this._execOne(rule);
     }
 
     // init phase: queue for batch processing
@@ -120,8 +119,9 @@ class IptablesControl extends ModuleControl {
    */
   async _execOne(rule) {
     if (!(rule instanceof Rule)) rule = new Rule().from(rule);
-    await rule.exec().catch(err => {
+    return rule.exec().catch(err => {
       log.error(`Failed to execute iptables rule`, err.stack);
+      return false;
     });
   }
 

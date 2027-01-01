@@ -206,33 +206,48 @@ describe('ruleUpdateDifference', () => {
 });
 
 describe('portForwardChange', () => {
-  // the forwarder's own match, by dport alone here
-  const find = maps => m => _.findIndex(maps, s => _.isPlainObject(s) && s.dport === m.dport);
+  // the forwarder's own matches, by dport alone here. A removal may leave it out
+  const match = {
+    isSameEntry: (saved, m) => saved.dport === m.dport,
+    isRemovedBy: (saved, m) => !m.dport || saved.dport === m.dport
+  };
   const enabled = { dport: '80', toPort: '80', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01', enabled: true, state: true };
-  const maps = [enabled, { dport: '81', toPort: '81', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01', enabled: false }];
+  const disabled = { dport: '81', toPort: '81', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01', enabled: false };
+  const maps = [enabled, disabled];
 
-  it('counts a request identical to an enabled stored forward as no change, addPort returns early', () => {
-    expect(portForwardChange(Object.assign({}, enabled), maps, find(maps))).to.eql({ change: 'updated', changed: false });
+  it('counts a request identical to a stored forward as no change', () => {
+    expect(portForwardChange(Object.assign({}, enabled), maps, match)).to.eql({ change: 'updated', changed: false });
+    expect(portForwardChange(Object.assign({}, disabled), maps, match)).to.eql({ change: 'updated', changed: false });
     // the processor takes a missing enabled as true
-    expect(portForwardChange(_.omit(enabled, 'enabled'), maps, find(maps))).to.eql({ change: 'updated', changed: false });
+    expect(portForwardChange(_.omit(enabled, 'enabled'), maps, match)).to.eql({ change: 'updated', changed: false });
+    // no description and an empty one read the same
+    expect(portForwardChange(Object.assign({}, enabled, { description: '' }), maps, match)).to.eql({ change: 'updated', changed: false });
   });
 
-  it('counts a changed enabled or schedule as an update and a forward the box lacks as a creation', () => {
-    expect(portForwardChange(Object.assign({}, enabled, { enabled: false }), maps, find(maps))).to.eql({ change: 'updated', changed: true });
-    expect(portForwardChange(Object.assign({}, enabled, { cronTime: '0 8 * * *', duration: 3600 }), maps, find(maps))).to.eql({ change: 'updated', changed: true });
-    expect(portForwardChange({ dport: '81', toPort: '81', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01' }, maps, find(maps))).to.eql({ change: 'updated', changed: true });
-    expect(portForwardChange({ dport: '82', toPort: '82', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01' }, maps, find(maps))).to.eql({ change: 'created', changed: true });
+  it('counts a changed enabled, schedule or description as an update and a forward the box lacks as a creation', () => {
+    expect(portForwardChange(Object.assign({}, enabled, { enabled: false }), maps, match)).to.eql({ change: 'updated', changed: true });
+    expect(portForwardChange(Object.assign({}, enabled, { cronTime: '0 8 * * *', duration: 3600 }), maps, match)).to.eql({ change: 'updated', changed: true });
+    expect(portForwardChange(Object.assign({}, enabled, { description: 'web' }), maps, match)).to.eql({ change: 'updated', changed: true });
+    expect(portForwardChange(_.omit(disabled, 'enabled'), maps, match)).to.eql({ change: 'updated', changed: true });
+    expect(portForwardChange({ dport: '82', toPort: '82', protocol: 'tcp', toMac: 'AA:BB:CC:DD:EE:01' }, maps, match)).to.eql({ change: 'created', changed: true });
+  });
+
+  it('counts a request that replaces several copies of one forward as an update', () => {
+    const copies = [disabled, Object.assign({}, disabled, { enabled: true })];
+    expect(portForwardChange(Object.assign({}, disabled), copies, match)).to.eql({ change: 'updated', changed: true });
   });
 
   it('takes a state the processor reads as false as a removal', () => {
     // portforward.js applyRequestJob: obj.state == false
     for (const state of [false, 0, '0', ''])
-      expect(portForwardChange(Object.assign({}, enabled, { state }), maps, find(maps)), JSON.stringify(state)).to.eql({ change: 'deleted', changed: true });
+      expect(portForwardChange(Object.assign({}, enabled, { state }), maps, match), JSON.stringify(state)).to.eql({ change: 'deleted', changed: true });
+    // a removal has its own match, wider than the one of an edit
+    expect(portForwardChange({ toMac: 'AA:BB:CC:DD:EE:01', state: false }, maps, match)).to.eql({ change: 'deleted', changed: true });
     // removePort() of a forward the forwarder does not have changes nothing
-    expect(portForwardChange({ dport: '82', state: '0' }, maps, find(maps))).to.eql({ change: 'deleted', changed: false });
+    expect(portForwardChange({ dport: '82', state: '0' }, maps, match)).to.eql({ change: 'deleted', changed: false });
   });
 
   it('reads nothing from a request that is no object', () => {
-    expect(portForwardChange(null, maps, find(maps))).to.equal(null);
+    expect(portForwardChange(null, maps, match)).to.equal(null);
   });
 });

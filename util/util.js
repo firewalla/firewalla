@@ -511,6 +511,24 @@ function isRuleProtocolValid(proto) {
   return /^[A-Za-z0-9][A-Za-z0-9.-]{0,15}$/.test(proto);
 }
 
+// a port from 1 to 65535, or a first and a last port joined by separator, given as a number or
+// as decimal text. text has no leading zero, which iptables reads as octal or as decimal
+// depending on the option and its version, and may have one "+" in front. returns the one plain
+// decimal spelling of the port or range, null for anything else
+function normalizePortRange(value, separator = ":") {
+  if (_.isNumber(value))
+    value = String(value);
+  if (!_.isString(value))
+    return null;
+  const ports = value.split(separator);
+  if (ports.length > 2 || !ports.every(port => /^\+?[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535))
+    return null;
+  const numbers = ports.map(Number);
+  if (numbers.length === 2 && numbers[0] > numbers[1])
+    return null;
+  return _.uniq(numbers).join(separator);
+}
+
 // the DSCP classes libxt_dscp knows, matched the way it reads them, without case. a numeric
 // value is not one of them: it would have to be given to "--dscp" instead
 function isDscpClassValid(dscpClass) {
@@ -977,6 +995,7 @@ module.exports = {
   isRuleIdValid,
   isRuleMatchValueValid,
   isRuleProtocolValid,
+  normalizePortRange,
   isDscpClassValid,
   isIpInSubnet,
   hasControlChar: objHasControlChar,
